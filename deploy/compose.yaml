@@ -1,0 +1,101 @@
+# Hardened Redline self-hosted stack: Caddy TLS + redline-web + redline-server + PostgreSQL 17.
+# Initialize secrets first with:
+#   sh scripts/setup-dev.sh
+name: redline
+
+services:
+  caddy:
+    image: caddy:2.9-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0
+    ports:
+      - "127.0.0.1:${REDLINE_HTTPS_PORT:-8443}:443"
+    environment:
+      REDLINE_DOMAIN: ${REDLINE_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - web_dist:/srv/web:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      redline-web:
+        condition: service_completed_successfully
+      redline-server:
+        condition: service_started
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  redline-web:
+    build:
+      context: ..
+      dockerfile: web/Dockerfile
+    image: ${REDLINE_WEB_IMAGE:-redline-web:local}
+    volumes:
+      - web_dist:/srv/web
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
+  redline-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    image: ${REDLINE_SERVER_IMAGE:-redline-server:local}
+    environment:
+      REDLINE_PORT: "9000"
+      DATABASE_URL: postgres://redline@db:5432/redline?sslmode=disable
+      DATABASE_PASSWORD_FILE: /run/secrets/db_password
+      REDLINE_API_TOKEN_FILE: /run/secrets/redline_token
+      REDLINE_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+      REDLINE_GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_private_key
+    volumes:
+      - advisories_data:/var/lib/redline/advisories:ro
+    secrets:
+      - db_password
+      - redline_token
+      - admin_password
+      - github_app_private_key
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    # Unexposed on host: reachable only through Caddy on the compose network.
+
+  db:
+    image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    environment:
+      POSTGRES_USER: redline
+      POSTGRES_DB: redline
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "redline", "-d", "redline"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    # Zero published host ports: reachable strictly on the internal compose network.
+
+secrets:
+  db_password:
+    file: ./secrets/db_password
+  redline_token:
+    file: ./secrets/redline_token
+  admin_password:
+    file: ./secrets/admin_password
+  github_app_private_key:
+    file: ./secrets/github_app_private_key
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
+  advisories_data:
+  web_dist:

@@ -1,0 +1,1507 @@
+/// Pure-Blood iterative TypeScript / JavaScript / JSX / TSX AST parser (`parsers/tsjs`).
+///
+/// Key grammar disambiguations handled iteratively (zero recursion):
+/// 1. Regex literal `/pat/flags` vs division `/` / `/=` using prior-token expression-end tracking.
+/// 2. JSX/TSX tags `<Comp a={x}>...</Comp>`, `<Icon />`, and fragments `<>...</>` vs TypeScript
+///    type arguments `<T>` and relational `<` comparisons.
+/// 3. Destructuring bindings (`const { a, b: c } = obj`, `let [x, y] = arr`), arrow functions
+///    (`(a: string): number => a.length`, `x => x + 1`), classes, interfaces, type aliases, enums,
+///    async/await, optional chaining `?.`, nullish coalescing `??`, and statement-level error recovery.
+namespace redline_core.domain.parsers.tsjs
+
+pub struct TsJsParseOutcome {
+    pub arena: redline_core.domain.IrArena
+    pub tokens: Vec<redline_core.domain.LexToken>
+    pub warnings: Vec<redline_core.shared.Warning>
+    pub parse_errors: u32
+    pub incomplete: bool
+}
+
+priv fn tok_text(src: str, tok: redline_core.domain.LexToken) -> str {
+    let s = std.num.min<u64>(tok.start.to_u64(), src.len())
+    let e = std.num.max<u64>(s, std.num.min<u64>(tok.end.to_u64(), src.len()))
+    let sub: view str = src[s..e]
+    sub.to_owned()
+}
+
+priv fn is_trivia(k: redline_core.domain.LexKind) -> bool {
+    k is .LineComment | .BlockComment
+}
+
+/// Context-aware pre-pass over raw `LexToken`s that merges `/regex/flags` literals when `/`
+/// appears in prefix position (after an operator, `(`, `[`, `{`, `,`, `;`, `return`, `=`, etc.)
+/// rather than after a value expression (`Ident`, `Number`, `StringLit`, `)`, `]`, `}`).
+pub fn retokenize_tsjs_regex(src: str, raw_tokens: [redline_core.domain.LexToken]) -> Vec<redline_core.domain.LexToken> {
+    let out: Vec<redline_core.domain.LexToken> = Vec.with_capacity(raw_tokens.len())
+    let bytes: [u8] = src
+    let n = bytes.len()
+    let prev_can_end_expr = false
+    let prev_non_trivia_txt: str = ""
+    let i: u64 = 0
+
+    while i < raw_tokens.len() {
+        let tok = raw_tokens[i]
+        if is_trivia(tok.kind) {
+            out.push(tok)
+            i += 1
+            continue
+        }
+        // In JSX text (`<p>It's working</p>`), an unclosed apostrophe `'` before newline is JSX prose:
+        // re-lex `src[tok.start + 1 .. tok.end]` so closing `</p>` tags on the same line are preserved!
+        if (tok.kind is .Invalid) && tok.start.to_u64() < n && bytes[tok.start.to_u64()] == '\'' {
+            let apos_start = tok.start.to_u64()
+            let apos_end = std.num.min<u64>(tok.end.to_u64(), n)
+            let one_byte = bytes[apos_start..apos_start + 1]
+            out.push(redline_core.domain.LexToken {
+                kind: .Ident
+                start: tok.start
+                end: (apos_start + 1).to_u32()
+                line: tok.line
+                col: tok.col
+                hash: redline_core.shared.fnv1a_token(redline_core.domain.LexKind.Ident.tag(), one_byte)
+            })
+            if apos_start + 1 < apos_end {
+                let tail_v: view str = src[apos_start + 1..apos_end]
+                let sub_toks = redline_core.domain.tokenize_source(
+                    tail_v.to_owned(),
+                    redline_core.domain.LexerOptions {
+                        nested_block_comments: false
+                        allow_dollar_ident: true
+                        allow_backtick_strings: true
+                        allow_hash_line_comments: false
+                    },
+                )
+                let base_off = (apos_start + 1).to_u32()
+                for st in sub_toks {
+                    if !(st.kind is .Eof) {
+                        out.push(redline_core.domain.LexToken {
+                            kind: if st.kind is .Invalid { .Ident } else { st.kind }
+                            start: base_off + st.start
+                            end: base_off + st.end
+                            line: tok.line
+                            col: tok.col + 1 + st.col
+                            hash: st.hash
+                        })
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        let txt = tok_text(src, tok)
+        let is_jsx_slash = prev_non_trivia_txt == "<"
+            || (tok.start.to_u64() + 1 < n && bytes[tok.start.to_u64() + 1] == '>')
+        if !prev_can_end_expr && !is_jsx_slash && (tok.kind is .Operator) && (txt == "/" || txt == "/=") {
+            // Attempt single-line regex literal scan `/body/flags` without crossing unescaped `\n`.
+            let p = tok.start.to_u64() + 1
+            let in_class = false
+            let closed_at: Option<u64> = .None
+            while p < n {
+                let c = bytes[p]
+                if c == '\n' || c == '\r' { break }
+                if c == '\\' && p + 1 < n {
+                    p += 2
+                    continue
+                }
+                if c == '[' {
+                    in_class = true
+                    p += 1
+                    continue
+                }
+                if c == ']' && in_class {
+                    in_class = false
+                    p += 1
+                    continue
+                }
+                if c == '/' && !in_class {
+                    p += 1
+                    while p < n && ((bytes[p] >= 'a' && bytes[p] <= 'z') || (bytes[p] >= 'A' && bytes[p] <= 'Z')) {
+                        p += 1
+                    }
+                    closed_at = .Some(p)
+                    break
+                }
+                p += 1
+            }
+            if closed_at is .Some(end_byte) {
+                let slice = bytes[tok.start.to_u64()..end_byte]
+                out.push(redline_core.domain.LexToken {
+                    kind: .StringLit
+                    start: tok.start
+                    end: end_byte.to_u32()
+                    line: tok.line
+                    col: tok.col
+                    hash: redline_core.shared.fnv1a_token(redline_core.domain.LexKind.StringLit.tag(), slice)
+                })
+                prev_can_end_expr = true
+                prev_non_trivia_txt = ""
+                while i < raw_tokens.len() && raw_tokens[i].start.to_u64() < end_byte && !(raw_tokens[i].kind is .Eof) {
+                    i += 1
+                }
+                continue
+            }
+        }
+
+        // Update `prev_can_end_expr` for the next non-trivia token.
+        prev_non_trivia_txt = txt.clone()
+        prev_can_end_expr = match tok.kind {
+            .Ident => {
+                txt != "return" && txt != "throw" && txt != "case" && txt != "typeof"
+                    && txt != "void" && txt != "delete" && txt != "new" && txt != "await"
+                    && txt != "yield" && txt != "in" && txt != "of" && txt != "instanceof"
+                    && txt != "else" && txt != "do"
+            }
+            .Number | .StringLit | .TemplateLit => true
+            .Punct => txt == ")" || txt == "]" || txt == "}"
+            .Operator => txt == "++" || txt == "--"
+            _ => false
+        }
+        out.push(tok)
+        i += 1
+    }
+    out
+}
+
+priv fn next_non_trivia(tokens: [redline_core.domain.LexToken], from: u64) -> u64 {
+    let idx = from
+    while idx < tokens.len() && is_trivia(tokens[idx].kind) {
+        idx += 1
+    }
+    idx
+}
+
+/// Scans past a balanced delimiter pair `( ... )`, `{ ... }`, `[ ... ]`, or `< ... >` iteratively.
+priv fn skip_balanced(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    open_idx: u64,
+    open_str: str,
+    close_str: str,
+    mut budget: redline_core.domain.AnalysisBudget,
+) -> Result<u64, redline_core.shared.Warning> {
+    let depth: u32 = 0
+    let idx = open_idx
+    while idx < tokens.len() {
+        if budget.tick() is .Some(w) { return .Err(w) }
+        let tok = tokens[idx]
+        if tok.kind is .Eof { break }
+        if !is_trivia(tok.kind) {
+            let t = tok_text(src, tok)
+            if t == open_str {
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                depth += 1
+            } else if t == close_str {
+                if depth > 0 {
+                    depth -= 1
+                    budget.leave_nesting()
+                }
+                if depth == 0 {
+                    return .Ok(idx + 1)
+                }
+            }
+        }
+        idx += 1
+    }
+    .Ok(idx)
+}
+
+/// Extracts all identifier names bound inside a parameter or destructuring pattern (`a`, `{ x, y: z }`, `[p, q = 1]`).
+priv fn extract_pattern_param_nodes(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    from_idx: u64,
+    to_idx: u64,
+    mut arena: redline_core.domain.IrArena,
+) -> Vec<redline_core.domain.NodeId> {
+    let out: Vec<redline_core.domain.NodeId> = []
+    let idx = from_idx
+    let type_depth: u32 = 0
+    let in_type_annot = false
+    let in_default_val = false
+    let brace_depth: u32 = 0
+
+    while idx < to_idx && idx < tokens.len() {
+        let tok = tokens[idx]
+        if is_trivia(tok.kind) {
+            idx += 1
+            continue
+        }
+        let t = tok_text(src, tok)
+        if t == "{" || t == "[" || t == "(" {
+            if !in_type_annot && !in_default_val && t == "{" {
+                brace_depth += 1
+            } else if in_type_annot || in_default_val {
+                type_depth += 1
+            }
+            idx += 1
+            continue
+        }
+        if t == "}" || t == "]" || t == ")" {
+            if type_depth > 0 {
+                type_depth -= 1
+            } else if brace_depth > 0 && t == "}" {
+                brace_depth -= 1
+            }
+            idx += 1
+            continue
+        }
+        if type_depth == 0 && t == "," {
+            in_type_annot = false
+            in_default_val = false
+            idx += 1
+            continue
+        }
+        if type_depth == 0 && !in_default_val && t == ":" {
+            if brace_depth > 0 {
+                // Inside object destructuring `{ prop: alias }`: the identifier AFTER `:` is the binding!
+                idx += 1
+                continue
+            }
+            in_type_annot = true
+            idx += 1
+            continue
+        }
+        if type_depth == 0 && t == "=" {
+            in_default_val = true
+            idx += 1
+            continue
+        }
+        if in_type_annot && !in_default_val && (tok.kind is .Ident) && t == "any" {
+            let tid = arena.alloc(.TypeAnnotation, tok.start, tok.end, [])
+            arena.set_ext(tid, "type", "any", 0)
+            out.push(tid)
+            idx += 1
+            continue
+        }
+        if !in_type_annot && !in_default_val && (tok.kind is .Ident) {
+            if t != "readonly" && t != "public" && t != "private" && t != "protected" && t != "override" {
+                // Inside `{ prop: alias }`, skip `prop` when followed immediately by `:`.
+                let next_i = next_non_trivia(tokens, idx + 1)
+                let is_obj_key = brace_depth > 0 && next_i < to_idx && tok_text(src, tokens[next_i]) == ":"
+                if !is_obj_key {
+                    let pid = arena.alloc(.Param, tok.start, tok.end, [])
+                    arena.set_ext(pid, "name", t, 1)
+                    out.push(pid)
+                }
+            }
+        }
+        idx += 1
+    }
+    out
+}
+
+priv struct JsxOpenFrame {
+    pub start_byte: u32
+    pub tag_name: str
+    pub children: Vec<redline_core.domain.NodeId>
+}
+
+/// Parses a single JSX/TSX element (`<Tag attr="1" onClick={fn}>...</Tag>` or `<>...</>`) iteratively
+/// using an explicit `JsxOpenFrame` stack so every nested tag produces its own `.JsxElement` node.
+priv fn parse_jsx_element(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    start_idx: u64,
+    mut arena: redline_core.domain.IrArena,
+    mut budget: redline_core.domain.AnalysisBudget,
+) -> Result<(redline_core.domain.NodeId, u64), redline_core.shared.Warning> {
+    let idx = next_non_trivia(tokens, start_idx)
+    let start_byte = if idx < tokens.len() { tokens[idx].start } else { 0 }
+    if budget.enter_nesting() is .Some(w) { return .Err(w) }
+
+    let frames: Vec<JsxOpenFrame> = []
+    while idx < tokens.len() {
+        if budget.tick() is .Some(w) {
+            budget.leave_nesting()
+            return .Err(w)
+        }
+        let tok = tokens[idx]
+        if tok.kind is .Eof { break }
+        let t = tok_text(src, tok)
+
+        // Parse embedded `{ expr }` inside JSX children!
+        if (tok.kind is .Punct) && t == "{" && !frames.is_empty() {
+            let block_end = skip_balanced(src, tokens, idx, "{", "}", mut budget)?
+            let expr_start = next_non_trivia(tokens, idx + 1)
+            if expr_start + 1 < block_end && tok_text(src, tokens[expr_start]) != "}" {
+                let (expr_id, _) = parse_tsjs_expr_until(
+                    src,
+                    tokens,
+                    expr_start,
+                    mut arena,
+                    mut budget,
+                )?
+                let top_i = frames.len() - 1
+                frames[top_i].children.push(expr_id)
+            }
+            idx = block_end
+            continue
+        }
+
+        if (tok.kind is .Operator) && t == "<" {
+            let n1 = next_non_trivia(tokens, idx + 1)
+            if n1 < tokens.len() && tok_text(src, tokens[n1]) == "/" {
+                // Closing tag `</Tag>` or `</>`
+                let close_end = skip_balanced(src, tokens, idx, "<", ">", mut budget)?
+                let end_b = if close_end > 0 && close_end <= tokens.len() {
+                    tokens[close_end - 1].end
+                } else {
+                    tok.end
+                }
+                if (try frames.pop()) is .Ok(done) {
+                    let jsx_id = arena.alloc(.JsxElement, done.start_byte, end_b, done.children.view_of())
+                    arena.set_ext(jsx_id, "tag", done.tag_name, 0)
+                    if frames.is_empty() {
+                        budget.leave_nesting()
+                        return .Ok((jsx_id, close_end))
+                    }
+                    let parent_i = frames.len() - 1
+                    frames[parent_i].children.push(jsx_id)
+                } else {
+                    budget.leave_nesting()
+                    let jsx_id = arena.alloc(.JsxElement, start_byte, end_b, [])
+                    return .Ok((jsx_id, close_end))
+                }
+                idx = close_end
+                continue
+            } else {
+                // Opening tag `<Tag ...>` or `<Tag ... />` or `<>`
+                let tag_name: str = if n1 < tokens.len() && (tokens[n1].kind is .Ident) {
+                    tok_text(src, tokens[n1])
+                } else {
+                    "fragment"
+                }
+                let attr_children: Vec<redline_core.domain.NodeId> = []
+                // Start scanning attributes AFTER the tag name (or at `>` for `<>`)
+                let scan_i: u64 = if n1 < tokens.len() && (tokens[n1].kind is .Ident) {
+                    n1 + 1
+                } else {
+                    n1
+                }
+                let self_closing = false
+                while scan_i < tokens.len() && !(tokens[scan_i].kind is .Eof) {
+                    let st = tokens[scan_i]
+                    let st_txt = tok_text(src, st)
+                    if (st.kind is .Punct) && st_txt == "{" {
+                        let attr_end = skip_balanced(src, tokens, scan_i, "{", "}", mut budget)?
+                        let expr_s = next_non_trivia(tokens, scan_i + 1)
+                        if expr_s + 1 < attr_end && tok_text(src, tokens[expr_s]) != "}" {
+                            let (attr_expr, _) = parse_tsjs_expr_until(
+                                src,
+                                tokens,
+                                expr_s,
+                                mut arena,
+                                mut budget,
+                            )?
+                            attr_children.push(attr_expr)
+                        }
+                        scan_i = attr_end
+                        continue
+                    }
+                    if st.kind is .Ident {
+                        let aid = arena.alloc(.Attribute, st.start, st.end, [])
+                        arena.set_ext(aid, "attr", st_txt, 0)
+                        attr_children.push(aid)
+                    }
+                    if st_txt == "/" {
+                        let after_slash = next_non_trivia(tokens, scan_i + 1)
+                        if after_slash < tokens.len() && tok_text(src, tokens[after_slash]) == ">" {
+                            self_closing = true
+                            scan_i = after_slash + 1
+                            break
+                        }
+                    }
+                    if st_txt == ">" {
+                        scan_i += 1
+                        break
+                    }
+                    scan_i += 1
+                }
+                if self_closing {
+                    let end_b = if scan_i > 0 && scan_i <= tokens.len() {
+                        tokens[scan_i - 1].end
+                    } else {
+                        tok.end
+                    }
+                    let jsx_id = arena.alloc(.JsxElement, tok.start, end_b, attr_children.view_of())
+                    arena.set_ext(jsx_id, "tag", tag_name, 0)
+                    if frames.is_empty() {
+                        budget.leave_nesting()
+                        return .Ok((jsx_id, scan_i))
+                    }
+                    let parent_i = frames.len() - 1
+                    frames[parent_i].children.push(jsx_id)
+                } else {
+                    frames.push(JsxOpenFrame {
+                        start_byte: tok.start
+                        tag_name
+                        children: attr_children
+                    })
+                }
+                idx = scan_i
+                continue
+            }
+        }
+        idx += 1
+    }
+
+    budget.leave_nesting()
+    let end_b = if idx < tokens.len() { tokens[idx].end } else { src.len().to_u32() }
+    let fallback_children: Vec<redline_core.domain.NodeId> = if !frames.is_empty() {
+        frames[0].children.clone()
+    } else {
+        []
+    }
+    let jsx_id = arena.alloc(.JsxElement, start_byte, end_b, fallback_children.view_of())
+    .Ok((jsx_id, idx))
+}
+
+/// Checks if `<` at `idx` in JSX/TSX mode starts a JSX element (`<Ident`, `<>`, `</`).
+priv fn looks_like_jsx_open(src: str, tokens: [redline_core.domain.LexToken], idx: u64) -> bool {
+    if idx >= tokens.len() { return false }
+    if tok_text(src, tokens[idx]) != "<" { return false }
+    let n1 = next_non_trivia(tokens, idx + 1)
+    if n1 >= tokens.len() { return false }
+    let t1 = tok_text(src, tokens[n1])
+    if t1 == ">" || t1 == "/" { return true }
+    if !(tokens[n1].kind is .Ident) { return false }
+    // Disambiguate `<T>(x: T) => x` generic arrow vs `<Button prop=...>` or `<div className=...>`:
+    let n2 = next_non_trivia(tokens, n1 + 1)
+    if n2 >= tokens.len() { return false }
+    let t2 = tok_text(src, tokens[n2])
+    if t2 == "," || t2 == "extends" || t2 == "=" {
+        // Note `<div id="x">` has `t1="div"`, `t2="id"` (Ident), NOT `=`; `<T = string>` has `t2="="`!
+        return false
+    }
+    if t2 == ">" {
+        // `<T>(...)` followed by `(` is a generic arrow/call, else `<div>...` is JSX!
+        let n3 = next_non_trivia(tokens, n2 + 1)
+        if n3 < tokens.len() && tok_text(src, tokens[n3]) == "(" {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an expression statement or initializer right-hand side up to `;`, `,`, `}`, or line end,
+/// supporting JSX elements, `new` / `await` / `typeof`, ternary `? :`, arrow functions `=>`,
+/// object/array literals, and `parse_pratt_expr`.
+priv fn parse_tsjs_expr_until(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    start_idx: u64,
+    mut arena: redline_core.domain.IrArena,
+    mut budget: redline_core.domain.AnalysisBudget,
+) -> Result<(redline_core.domain.NodeId, u64), redline_core.shared.Warning> {
+    let idx = next_non_trivia(tokens, start_idx)
+    if idx >= tokens.len() || (tokens[idx].kind is .Eof) {
+        let e = arena.alloc(.ErrorNode, src.len().to_u32(), src.len().to_u32(), [])
+        return .Ok((e, idx))
+    }
+
+    if looks_like_jsx_open(src, tokens, idx) {
+        return parse_jsx_element(src, tokens, idx, mut arena, mut budget)
+    }
+
+    let tok = tokens[idx]
+    let txt = tok_text(src, tok)
+
+    // Prefix keyword operators (`await`, `typeof`, `void`, `delete`, `new`, `yield`)
+    if (tok.kind is .Ident) && (txt == "await" || txt == "typeof" || txt == "void" || txt == "delete" || txt == "new" || txt == "yield") {
+        if budget.enter_nesting() is .Some(w) { return .Err(w) }
+        let (inner_id, next_i) = parse_tsjs_expr_until(src, tokens, idx + 1, mut arena, mut budget)?
+        budget.leave_nesting()
+        let end_b: u32 = match arena.node(inner_id) {
+            .Some(n) => n.end
+            .None => tok.end
+        }
+        let ch: [redline_core.domain.NodeId; 1] = [inner_id]
+        let kind: redline_core.shared.IrKind = if txt == "new" { .CallExpr } else { .UnaryExpr }
+        let nid = arena.alloc(kind, tok.start, end_b, ch)
+        arena.set_ext(nid, "op", txt, 1)
+        return .Ok((nid, next_i))
+    }
+
+    // Single-param arrow function `x => ...`
+    if tok.kind is .Ident {
+        let n1 = next_non_trivia(tokens, idx + 1)
+        if n1 < tokens.len() && tok_text(src, tokens[n1]) == "=>" {
+            let pid = arena.alloc(.Param, tok.start, tok.end, [])
+            arena.set_ext(pid, "name", txt, 1)
+            let plist_ch: [redline_core.domain.NodeId; 1] = [pid]
+            let plist = arena.alloc(.ParamList, tok.start, tok.end, plist_ch)
+            let body_start = next_non_trivia(tokens, n1 + 1)
+            let (body_id, after_body) = if body_start < tokens.len() && tok_text(src, tokens[body_start]) == "{" {
+                let end_blk = skip_balanced(src, tokens, body_start, "{", "}", mut budget)?
+                let sub_nodes = parse_stmt_range(src, tokens, body_start + 1, if end_blk > 0 { end_blk - 1 } else { body_start }, mut arena, mut budget)?
+                let bid = arena.alloc(.Block, tokens[body_start].start, if end_blk > 0 { tokens[end_blk - 1].end } else { tok.end }, sub_nodes.view_of())
+                (bid, end_blk)
+            } else {
+                parse_tsjs_expr_until(src, tokens, body_start, mut arena, mut budget)?
+            }
+            let end_b: u32 = match arena.node(body_id) {
+                .Some(n) => n.end
+                .None => tok.end
+            }
+            let fn_ch: [redline_core.domain.NodeId; 2] = [plist, body_id]
+            let cid = arena.alloc(.ClosureExpr, tok.start, end_b, fn_ch)
+            return .Ok((cid, after_body))
+        }
+    }
+
+    // Parenthesized arrow function `(a, b): Ret => { ... }`
+    if (tok.kind is .Punct) && txt == "(" {
+        let after_paren = skip_balanced(src, tokens, idx, "(", ")", mut budget)?
+        let scan_arrow = next_non_trivia(tokens, after_paren)
+        if scan_arrow < tokens.len() && tok_text(src, tokens[scan_arrow]) == ":" {
+            // Skip return type annotation up to `=>`
+            while scan_arrow < tokens.len() && tok_text(src, tokens[scan_arrow]) != "=>" && tok_text(src, tokens[scan_arrow]) != ";" && !(tokens[scan_arrow].kind is .Eof) {
+                scan_arrow += 1
+            }
+        }
+        if scan_arrow < tokens.len() && tok_text(src, tokens[scan_arrow]) == "=>" {
+            let params = extract_pattern_param_nodes(src, tokens, idx + 1, if after_paren > 0 { after_paren - 1 } else { idx + 1 }, mut arena)
+            let plist = arena.alloc(.ParamList, tok.start, tokens[if after_paren > 0 { after_paren - 1 } else { idx }].end, params.view_of())
+            let body_start = next_non_trivia(tokens, scan_arrow + 1)
+            let (body_id, after_body) = if body_start < tokens.len() && tok_text(src, tokens[body_start]) == "{" {
+                let end_blk = skip_balanced(src, tokens, body_start, "{", "}", mut budget)?
+                let sub_nodes = parse_stmt_range(src, tokens, body_start + 1, if end_blk > 0 { end_blk - 1 } else { body_start }, mut arena, mut budget)?
+                let bid = arena.alloc(.Block, tokens[body_start].start, if end_blk > 0 { tokens[end_blk - 1].end } else { tok.end }, sub_nodes.view_of())
+                (bid, end_blk)
+            } else {
+                parse_tsjs_expr_until(src, tokens, body_start, mut arena, mut budget)?
+            }
+            let end_b: u32 = match arena.node(body_id) {
+                .Some(n) => n.end
+                .None => tok.end
+            }
+            let fn_ch: [redline_core.domain.NodeId; 2] = [plist, body_id]
+            let cid = arena.alloc(.ClosureExpr, tok.start, end_b, fn_ch)
+            return .Ok((cid, after_body))
+        }
+        // Parenthesized JSX expression `return ( <> ... </> );`
+        let inner_p = next_non_trivia(tokens, idx + 1)
+        if looks_like_jsx_open(src, tokens, inner_p) {
+            let (jsx_id, _) = parse_jsx_element(src, tokens, inner_p, mut arena, mut budget)?
+            return .Ok((jsx_id, after_paren))
+        }
+    }
+
+    let (base_id, next_i) = redline_core.domain.parse_pratt_expr(src, tokens, idx, mut arena, mut budget)?
+    let post = next_non_trivia(tokens, next_i)
+
+    // Handle postfix index `base[idx]`, TS `as Type` / `satisfies Type`, and ternary `cond ? a : b`
+    let cur_id = base_id
+    let cur_i = post
+    while cur_i < tokens.len() {
+        let pt = tokens[cur_i]
+        let ptxt = tok_text(src, pt)
+        if (pt.kind is .Punct) && ptxt == "[" {
+            let end_idx = skip_balanced(src, tokens, cur_i, "[", "]", mut budget)?
+            let idx_start = next_non_trivia(tokens, cur_i + 1)
+            let ch: Vec<redline_core.domain.NodeId> = [cur_id]
+            if idx_start + 1 < end_idx {
+                let (sub_id, _) = redline_core.domain.parse_pratt_expr(src, tokens, idx_start, mut arena, mut budget)?
+                ch.push(sub_id)
+            }
+            let st: u32 = match arena.node(cur_id) { .Some(n) => n.start, .None => pt.start }
+            let en = if end_idx > 0 { tokens[end_idx - 1].end } else { pt.end }
+            cur_id = arena.alloc(.IndexExpr, st, en, ch.view_of())
+            cur_i = next_non_trivia(tokens, end_idx)
+            continue
+        }
+        if (pt.kind is .Ident) && (ptxt == "as" || ptxt == "satisfies") {
+            // Consume type identifier (plus optional `<...>`)
+            let ty_i = next_non_trivia(tokens, cur_i + 1)
+            if ty_i < tokens.len() {
+                let ty_tok = tokens[ty_i]
+                let ty_txt = tok_text(src, ty_tok)
+                let ty_id = arena.alloc(.TypeAnnotation, ty_tok.start, ty_tok.end, [])
+                arena.set_ext(ty_id, "type", ty_txt, 0)
+                let ch: [redline_core.domain.NodeId; 2] = [cur_id, ty_id]
+                let st: u32 = match arena.node(cur_id) { .Some(n) => n.start, .None => pt.start }
+                cur_id = arena.alloc(.BinaryExpr, st, ty_tok.end, ch)
+                arena.set_ext(cur_id, "op", ptxt, 2)
+                cur_i = next_non_trivia(tokens, ty_i + 1)
+                if cur_i < tokens.len() && tok_text(src, tokens[cur_i]) == "<" {
+                    cur_i = skip_balanced(src, tokens, cur_i, "<", ">", mut budget)?
+                }
+                continue
+            }
+        }
+        if (pt.kind is .Operator) && ptxt == "?" {
+            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+            let (then_id, after_then) = parse_tsjs_expr_until(src, tokens, cur_i + 1, mut arena, mut budget)?
+            let colon_i = next_non_trivia(tokens, after_then)
+            let else_start = if colon_i < tokens.len() && tok_text(src, tokens[colon_i]) == ":" {
+                colon_i + 1
+            } else {
+                colon_i
+            }
+            let (else_id, after_else) = parse_tsjs_expr_until(src, tokens, else_start, mut arena, mut budget)?
+            budget.leave_nesting()
+            let st: u32 = match arena.node(cur_id) { .Some(n) => n.start, .None => pt.start }
+            let en: u32 = match arena.node(else_id) { .Some(n) => n.end, .None => pt.end }
+            let ch: [redline_core.domain.NodeId; 3] = [cur_id, then_id, else_id]
+            cur_id = arena.alloc(.TernaryExpr, st, en, ch)
+            cur_i = next_non_trivia(tokens, after_else)
+            continue
+        }
+        break
+    }
+
+    .Ok((cur_id, cur_i))
+}
+
+/// Iteratively parses statements inside `tokens[from_idx..limit_idx)` into `Vec<NodeId>`.
+priv fn parse_stmt_range(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    from_idx: u64,
+    limit_idx: u64,
+    mut arena: redline_core.domain.IrArena,
+    mut budget: redline_core.domain.AnalysisBudget,
+) -> Result<Vec<redline_core.domain.NodeId>, redline_core.shared.Warning> {
+    let stmts: Vec<redline_core.domain.NodeId> = []
+    let idx = from_idx
+
+    while idx < limit_idx && idx < tokens.len() {
+        if budget.tick() is .Some(w) { return .Err(w) }
+        let tok = tokens[idx]
+        if tok.kind is .Eof { break }
+
+        // Preserve comment nodes in IR so rules (e.g., `@ts-ignore` checks) can inspect them.
+        if is_trivia(tok.kind) {
+            let cid = arena.alloc(.Comment, tok.start, tok.end, [])
+            arena.set_ext(cid, "comment", tok_text(src, tok), 0)
+            stmts.push(cid)
+            idx += 1
+            continue
+        }
+
+        let txt = tok_text(src, tok)
+        if txt == ";" {
+            idx += 1
+            continue
+        }
+
+        // Decorators `@decorator` / `@decorator(...)`
+        if (tok.kind is .Operator) && txt == "@" {
+            let n1 = next_non_trivia(tokens, idx + 1)
+            let end_i = if n1 < limit_idx && (tokens[n1].kind is .Ident) {
+                let n2 = next_non_trivia(tokens, n1 + 1)
+                if n2 < limit_idx && tok_text(src, tokens[n2]) == "(" {
+                    skip_balanced(src, tokens, n2, "(", ")", mut budget)?
+                } else {
+                    n1 + 1
+                }
+            } else {
+                idx + 1
+            }
+            let aid = arena.alloc(.Attribute, tok.start, tokens[end_i - 1].end, [])
+            stmts.push(aid)
+            idx = end_i
+            continue
+        }
+
+        // `import ... from "mod"`
+        if (tok.kind is .Ident) && txt == "import" {
+            let scan = idx + 1
+            let mod_spec: str = ""
+            let imported_names: Vec<redline_core.domain.NodeId> = []
+            while scan < limit_idx && !(tokens[scan].kind is .Eof) {
+                let st = tokens[scan]
+                let st_txt = tok_text(src, st)
+                if st_txt == ";" {
+                    scan += 1
+                    break
+                }
+                if st.kind is .StringLit {
+                    mod_spec = st_txt
+                    scan += 1
+                    if scan < limit_idx && tok_text(src, tokens[scan]) == ";" {
+                        scan += 1
+                    }
+                    break
+                }
+                if (st.kind is .Ident) && st_txt != "from" && st_txt != "as" && st_txt != "type" {
+                    let prev_i = if scan > idx + 1 { scan - 1 } else { idx }
+                    if tok_text(src, tokens[prev_i]) != "as" {
+                        // check if followed by `as alias`
+                        let n_as = next_non_trivia(tokens, scan + 1)
+                        if n_as + 1 < limit_idx && tok_text(src, tokens[n_as]) == "as" {
+                            let alias_tok = tokens[next_non_trivia(tokens, n_as + 1)]
+                            let id_node = arena.alloc(.Ident, alias_tok.start, alias_tok.end, [])
+                            arena.set_ext(id_node, "import_binding", tok_text(src, alias_tok), 0)
+                            imported_names.push(id_node)
+                            scan = next_non_trivia(tokens, n_as + 1) + 1
+                            continue
+                        }
+                        let id_node = arena.alloc(.Ident, st.start, st.end, [])
+                        arena.set_ext(id_node, "import_binding", st_txt, 0)
+                        imported_names.push(id_node)
+                    }
+                }
+                scan += 1
+            }
+            let end_b = if scan > idx && scan <= tokens.len() { tokens[scan - 1].end } else { tok.end }
+            let imp_id = arena.alloc(.ImportDecl, tok.start, end_b, imported_names.view_of())
+            arena.set_ext(imp_id, "module", mod_spec, imported_names.len().to_u32())
+            stmts.push(imp_id)
+            idx = scan
+            continue
+        }
+
+        // `export ...` (`export default ...`, `export * from ...`, `export [type] { ... } [from ...]`, `export decl`)
+        if (tok.kind is .Ident) && txt == "export" {
+            let next_i = next_non_trivia(tokens, idx + 1)
+            if next_i < limit_idx && tok_text(src, tokens[next_i]) == "*" {
+                let sc = next_i + 1
+                while sc < limit_idx && !(tokens[sc].kind is .Eof) {
+                    let st = tokens[sc]
+                    let st_t = tok_text(src, st)
+                    if st_t == ";" { sc += 1; break }
+                    if st.kind is .StringLit {
+                        sc += 1
+                        let sm = next_non_trivia(tokens, sc)
+                        if sm < limit_idx && tok_text(src, tokens[sm]) == ";" { sc = sm + 1 }
+                        break
+                    }
+                    sc += 1
+                }
+                let en = if sc > idx && sc <= tokens.len() { tokens[sc - 1].end } else { tok.end }
+                let exp_id = arena.alloc(.ExportDecl, tok.start, en, [])
+                stmts.push(exp_id)
+                idx = sc
+                continue
+            }
+            let after_mod = if next_i < limit_idx && tok_text(src, tokens[next_i]) == "default" {
+                next_non_trivia(tokens, next_i + 1)
+            } else if next_i < limit_idx && tok_text(src, tokens[next_i]) == "type" && next_non_trivia(tokens, next_i + 1) < limit_idx && tok_text(src, tokens[next_non_trivia(tokens, next_i + 1)]) == "{" {
+                next_non_trivia(tokens, next_i + 1)
+            } else {
+                next_i
+            }
+            if after_mod < limit_idx && tok_text(src, tokens[after_mod]) == "{" {
+                let end_br = skip_balanced(src, tokens, after_mod, "{", "}", mut budget)?
+                let post_br = next_non_trivia(tokens, end_br)
+                let final_e = if post_br < limit_idx && tok_text(src, tokens[post_br]) == "from" {
+                    let mod_i = next_non_trivia(tokens, post_br + 1)
+                    let after_m = if mod_i < limit_idx { mod_i + 1 } else { post_br + 1 }
+                    let sm = next_non_trivia(tokens, after_m)
+                    if sm < limit_idx && tok_text(src, tokens[sm]) == ";" { sm + 1 } else { after_m }
+                } else if post_br < limit_idx && tok_text(src, tokens[post_br]) == ";" {
+                    post_br + 1
+                } else {
+                    end_br
+                }
+                let exp_id = arena.alloc(.ExportDecl, tok.start, tokens[final_e - 1].end, [])
+                stmts.push(exp_id)
+                idx = final_e
+                continue
+            }
+            // Parse inner declaration/expression and wrap in `ExportDecl`
+            let inner_stmts = parse_OneStmt(src, tokens, after_mod, limit_idx, mut arena, mut budget)?
+            let ch: [redline_core.domain.NodeId; 1] = [inner_stmts.0]
+            let en: u32 = match arena.node(inner_stmts.0) { .Some(n) => n.end, .None => tok.end }
+            let exp_id = arena.alloc(.ExportDecl, tok.start, en, ch)
+            stmts.push(exp_id)
+            idx = inner_stmts.1
+            continue
+        }
+
+        let (one_id, next_pos) = parse_OneStmt(src, tokens, idx, limit_idx, mut arena, mut budget)?
+        stmts.push(one_id)
+        idx = if next_pos > idx { next_pos } else { idx + 1 }
+    }
+
+    .Ok(stmts)
+}
+
+/// Parses a single statement at `idx` (`function`, `class`, `interface`, `type`, `enum`, `const`/`let`/`var`,
+/// `if`, `switch`, `for`, `while`, `do`, `try`, `return`, `throw`, `with`, `debugger`, `{ ... }`, or expression).
+priv fn parse_OneStmt(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    idx: u64,
+    limit_idx: u64,
+    mut arena: redline_core.domain.IrArena,
+    mut budget: redline_core.domain.AnalysisBudget,
+) -> Result<(redline_core.domain.NodeId, u64), redline_core.shared.Warning> {
+    let i = next_non_trivia(tokens, idx)
+    if i >= limit_idx || i >= tokens.len() || (tokens[i].kind is .Eof) {
+        let e = arena.alloc(.ErrorNode, src.len().to_u32(), src.len().to_u32(), [])
+        return .Ok((e, i + 1))
+    }
+    let tok = tokens[i]
+    let txt = tok_text(src, tok)
+
+    // TypeScript ambient `declare ...` (`declare module`, `declare global`, `declare const/function/...`)
+    if (tok.kind is .Ident) && txt == "declare" {
+        let nx = next_non_trivia(tokens, i + 1)
+        if nx < limit_idx {
+            let ntxt = tok_text(src, tokens[nx])
+            if ntxt == "module" || ntxt == "namespace" || ntxt == "global" {
+                let sc = nx + 1
+                while sc < limit_idx && tok_text(src, tokens[sc]) != "{" && tok_text(src, tokens[sc]) != ";" && !(tokens[sc].kind is .Eof) {
+                    sc += 1
+                }
+                let end_d = if sc < limit_idx && tok_text(src, tokens[sc]) == "{" {
+                    skip_balanced(src, tokens, sc, "{", "}", mut budget)?
+                } else {
+                    sc + 1
+                }
+                let en = if end_d > i && end_d <= tokens.len() { tokens[end_d - 1].end } else { tok.end }
+                let mid = arena.alloc(.ModuleDecl, tok.start, en, [])
+                return .Ok((mid, end_d))
+            }
+            return parse_OneStmt(src, tokens, nx, limit_idx, mut arena, mut budget)
+        }
+    }
+
+    // Nested block `{ ... }`
+    if (tok.kind is .Punct) && txt == "{" {
+        if budget.enter_nesting() is .Some(w) { return .Err(w) }
+        let end_blk = skip_balanced(src, tokens, i, "{", "}", mut budget)?
+        let inner = parse_stmt_range(src, tokens, i + 1, if end_blk > 0 { end_blk - 1 } else { i }, mut arena, mut budget)?
+        budget.leave_nesting()
+        let end_b = if end_blk > 0 { tokens[end_blk - 1].end } else { tok.end }
+        let bid = arena.alloc(.Block, tok.start, end_b, inner.view_of())
+        return .Ok((bid, end_blk))
+    }
+
+    // `async function ...` or `function ...`
+    if (tok.kind is .Ident) && (txt == "function" || (txt == "async" && next_non_trivia(tokens, i + 1) < limit_idx && tok_text(src, tokens[next_non_trivia(tokens, i + 1)]) == "function")) {
+        let is_async = txt == "async"
+        let fn_kw_i = if is_async { next_non_trivia(tokens, i + 1) } else { i }
+        let cur = next_non_trivia(tokens, fn_kw_i + 1)
+        if cur < limit_idx && tok_text(src, tokens[cur]) == "*" {
+            cur = next_non_trivia(tokens, cur + 1)
+        }
+        let fn_name: str = if cur < limit_idx && (tokens[cur].kind is .Ident) {
+            let nm = tok_text(src, tokens[cur])
+            cur = next_non_trivia(tokens, cur + 1)
+            nm
+        } else {
+            "<anon>"
+        }
+        if cur < limit_idx && tok_text(src, tokens[cur]) == "<" {
+            cur = skip_balanced(src, tokens, cur, "<", ">", mut budget)?
+            cur = next_non_trivia(tokens, cur)
+        }
+        let params: Vec<redline_core.domain.NodeId> = []
+        let p_end_byte = tok.end
+        if cur < limit_idx && tok_text(src, tokens[cur]) == "(" {
+            let after_p = skip_balanced(src, tokens, cur, "(", ")", mut budget)?
+            params = extract_pattern_param_nodes(src, tokens, cur + 1, if after_p > 0 { after_p - 1 } else { cur }, mut arena)
+            p_end_byte = if after_p > 0 { tokens[after_p - 1].end } else { tok.end }
+            cur = next_non_trivia(tokens, after_p)
+        }
+        let plist = arena.alloc(.ParamList, tok.start, p_end_byte, params.view_of())
+        // Skip optional `: ReturnType` annotation (including `: { a: string; b: number }[]`) up to function body `{` or `;`
+        let ret_annot: Vec<redline_core.domain.NodeId> = []
+        if cur < limit_idx && tok_text(src, tokens[cur]) == ":" {
+            let ty_tok_i = next_non_trivia(tokens, cur + 1)
+            if ty_tok_i < limit_idx {
+                let ty_t = tokens[ty_tok_i]
+                let tid = arena.alloc(.TypeAnnotation, ty_t.start, ty_t.end, [])
+                arena.set_ext(tid, "type", tok_text(src, ty_t), 0)
+                ret_annot.push(tid)
+            }
+            cur = next_non_trivia(tokens, cur + 1)
+            let angle_d: u32 = 0
+            let paren_d: u32 = 0
+            while cur < limit_idx && !(tokens[cur].kind is .Eof) {
+                let rt = tok_text(src, tokens[cur])
+                if angle_d == 0 && paren_d == 0 && rt == ";" {
+                    break
+                }
+                if angle_d == 0 && paren_d == 0 && rt == "{" {
+                    // Distinguish object return type `{ a: string; b: number }` (followed by `[`, `|`, `&`, `{`, or `;`)
+                    // from the function body `{ ... }`!
+                    let after_obj = skip_balanced(src, tokens, cur, "{", "}", mut budget)?
+                    let peek_after = next_non_trivia(tokens, after_obj)
+                    let is_obj_return_type = peek_after < limit_idx && (
+                        tok_text(src, tokens[peek_after]) == "{"
+                        || tok_text(src, tokens[peek_after]) == "["
+                        || tok_text(src, tokens[peek_after]) == "|"
+                        || tok_text(src, tokens[peek_after]) == "&"
+                    )
+                    if is_obj_return_type {
+                        cur = peek_after
+                        continue
+                    }
+                    break
+                }
+                if rt == "<" { angle_d += 1 }
+                else if rt == ">" && angle_d > 0 { angle_d -= 1 }
+                else if rt == ">>" && angle_d >= 2 { angle_d -= 2 }
+                else if rt == "(" || rt == "[" { paren_d += 1 }
+                else if (rt == ")" || rt == "]") && paren_d > 0 { paren_d -= 1 }
+                cur += 1
+            }
+        }
+        let ch: Vec<redline_core.domain.NodeId> = [plist]
+        for ra in ret_annot { ch.push(ra) }
+        let end_pos = cur
+        let end_b = p_end_byte
+        if cur < limit_idx && tok_text(src, tokens[cur]) == "{" {
+            let (blk_id, after_blk) = parse_OneStmt(src, tokens, cur, limit_idx, mut arena, mut budget)?
+            ch.push(blk_id)
+            end_pos = after_blk
+            if arena.node(blk_id) is .Some(bn) { end_b = bn.end }
+        } else if cur < limit_idx && tok_text(src, tokens[cur]) == ";" {
+            end_pos = cur + 1
+        }
+        let fid = arena.alloc(.FunctionDecl, tok.start, end_b, ch.view_of())
+        arena.set_ext(fid, if is_async { "async_fn" } else { "fn" }, fn_name, params.len().to_u32())
+        return .Ok((fid, end_pos))
+    }
+
+    // `class`, `interface`, `type`, `enum`
+    if (tok.kind is .Ident) && (txt == "class" || txt == "interface" || txt == "type" || txt == "enum") {
+        let name_i = next_non_trivia(tokens, i + 1)
+        let decl_name: str = if name_i < limit_idx && (tokens[name_i].kind is .Ident) {
+            tok_text(src, tokens[name_i])
+        } else {
+            "<anon>"
+        }
+        let scan = name_i
+        if txt == "type" {
+            // `type Foo<T> = ...` (supports both semicolon-terminated and ASI semicolon-free files!)
+            let ch: Vec<redline_core.domain.NodeId> = []
+            let t_depth: u32 = 0
+            let saw_eq = false
+            let prev_non_triv_line = tok.line
+            let prev_non_triv_txt: str = txt.clone()
+            while scan < limit_idx && !(tokens[scan].kind is .Eof) {
+                let st_k = tokens[scan]
+                if is_trivia(st_k.kind) {
+                    scan += 1
+                    continue
+                }
+                let st_t = tok_text(src, st_k)
+                if t_depth == 0 && st_t == ";" {
+                    scan += 1
+                    break
+                }
+                // ASI newline termination after `=` when balanced and neither previous nor current token continues the type
+                if saw_eq && t_depth == 0 && st_k.line > prev_non_triv_line {
+                    let prev_continues = prev_non_triv_txt == "=" || prev_non_triv_txt == "|" || prev_non_triv_txt == "&"
+                        || prev_non_triv_txt == "?" || prev_non_triv_txt == ":" || prev_non_triv_txt == "=>" || prev_non_triv_txt == "extends"
+                    let curr_continues = st_t == "|" || st_t == "&" || st_t == "?" || st_t == ":" || st_t == "extends" || st_t == "["
+                    if !prev_continues && !curr_continues {
+                        break
+                    }
+                }
+                if (st_k.kind is .Ident) && st_t == "any" {
+                    let aid = arena.alloc(.TypeAnnotation, st_k.start, st_k.end, [])
+                    arena.set_ext(aid, "type", "any", 0)
+                    ch.push(aid)
+                }
+                if st_t == "{" || st_t == "(" || st_t == "[" || st_t == "<" {
+                    t_depth += 1
+                } else if (st_t == "}" || st_t == ")" || st_t == "]" || st_t == ">") && t_depth > 0 {
+                    t_depth -= 1
+                } else if st_t == ">>" && t_depth >= 2 {
+                    t_depth -= 2
+                } else if t_depth == 0 && st_t == "=" {
+                    saw_eq = true
+                }
+                prev_non_triv_line = st_k.line
+                prev_non_triv_txt = st_t
+                scan += 1
+            }
+            let en = if scan > i && scan <= tokens.len() { tokens[scan - 1].end } else { tok.end }
+            let tid = arena.alloc(.TypeAnnotation, tok.start, en, ch.view_of())
+            arena.set_ext(tid, "type_alias", decl_name, 0)
+            return .Ok((tid, scan))
+        }
+        while scan < limit_idx && tok_text(src, tokens[scan]) != "{" && !(tokens[scan].kind is .Eof) {
+            scan += 1
+        }
+        let members: Vec<redline_core.domain.NodeId> = []
+        let end_pos = scan
+        if scan < limit_idx && tok_text(src, tokens[scan]) == "{" {
+            let end_br = skip_balanced(src, tokens, scan, "{", "}", mut budget)?
+            if txt == "class" {
+                members = parse_class_members(src, tokens, scan + 1, if end_br > 0 { end_br - 1 } else { scan }, mut arena, mut budget)?
+            }
+            end_pos = end_br
+        }
+        let kind: redline_core.shared.IrKind = if txt == "class" {
+            .ClassDecl
+        } else if txt == "interface" {
+            .InterfaceDecl
+        } else {
+            .EnumDecl
+        }
+        let en = if end_pos > i { tokens[end_pos - 1].end } else { tok.end }
+        let cid = arena.alloc(kind, tok.start, en, members.view_of())
+        arena.set_ext(cid, txt, decl_name, members.len().to_u32())
+        return .Ok((cid, end_pos))
+    }
+
+    // `const`, `let`, `var` declarations (including `{ a, b } = expr` and `[x, y] = expr`)
+    if (tok.kind is .Ident) && (txt == "const" || txt == "let" || txt == "var") {
+        let pat_start = next_non_trivia(tokens, i + 1)
+        let scan = pat_start
+        let depth: u32 = 0
+        let eq_pos: Option<u64> = .None
+        let has_any_type = false
+        let any_tok_pos: Option<redline_core.domain.LexToken> = .None
+
+        while scan < limit_idx && !(tokens[scan].kind is .Eof) {
+            let st = tokens[scan]
+            let st_txt = tok_text(src, st)
+            if st_txt == "{" || st_txt == "[" || st_txt == "(" || st_txt == "<" {
+                depth += 1
+            } else if st_txt == "}" || st_txt == "]" || st_txt == ")" || (depth > 0 && st_txt == ">") {
+                if depth > 0 { depth -= 1 }
+            } else if depth == 0 && st_txt == "=" {
+                eq_pos = .Some(scan)
+                break
+            } else if depth == 0 && st_txt == ";" {
+                break
+            }
+            if (st.kind is .Ident) && st_txt == "any" {
+                has_any_type = true
+                any_tok_pos = .Some(st)
+            }
+            scan += 1
+        }
+
+        let pat_end = match eq_pos { .Some(ep) => ep, .None => scan }
+        let bound_params = extract_pattern_param_nodes(src, tokens, pat_start, pat_end, mut arena)
+        let ch: Vec<redline_core.domain.NodeId> = []
+        for bp in bound_params { ch.push(bp) }
+        if has_any_type {
+            if any_tok_pos is .Some(at) {
+                let tid = arena.alloc(.TypeAnnotation, at.start, at.end, [])
+                arena.set_ext(tid, "type", "any", 0)
+                ch.push(tid)
+            }
+        }
+        let end_pos = scan
+        if eq_pos is .Some(ep) {
+            let (init_id, after_init) = parse_tsjs_expr_until(src, tokens, ep + 1, mut arena, mut budget)?
+            ch.push(init_id)
+            end_pos = after_init
+        }
+        let semi_i = next_non_trivia(tokens, end_pos)
+        if semi_i < limit_idx && tok_text(src, tokens[semi_i]) == ";" {
+            end_pos = semi_i + 1
+        }
+        let en = if end_pos > i && end_pos <= tokens.len() { tokens[end_pos - 1].end } else { tok.end }
+        let vid = arena.alloc(.VarDecl, tok.start, en, ch.view_of())
+        let primary_name: str = if !bound_params.is_empty() {
+            match arena.get_ext(bound_params[0]) {
+                .Some(ext) => ext.text.clone()
+                .None => ""
+            }
+        } else {
+            ""
+        }
+        arena.set_ext(vid, txt, primary_name, bound_params.len().to_u32())
+        return .Ok((vid, end_pos))
+    }
+
+    // `if (...) stmt [else stmt]`
+    if (tok.kind is .Ident) && txt == "if" {
+        if budget.enter_nesting() is .Some(w) { return .Err(w) }
+        let p_open = next_non_trivia(tokens, i + 1)
+        let ch: Vec<redline_core.domain.NodeId> = []
+        let after_cond = p_open
+        if p_open < limit_idx && tok_text(src, tokens[p_open]) == "(" {
+            let p_close = skip_balanced(src, tokens, p_open, "(", ")", mut budget)?
+            let (cond_id, _) = parse_tsjs_expr_until(src, tokens, p_open + 1, mut arena, mut budget)?
+            ch.push(cond_id)
+            after_cond = p_close
+        }
+        let (then_id, after_then) = parse_OneStmt(src, tokens, after_cond, limit_idx, mut arena, mut budget)?
+        ch.push(then_id)
+        let end_pos = after_then
+        let else_i = next_non_trivia(tokens, after_then)
+        if else_i < limit_idx && tok_text(src, tokens[else_i]) == "else" {
+            let (else_body, after_else) = parse_OneStmt(src, tokens, else_i + 1, limit_idx, mut arena, mut budget)?
+            let ech: [redline_core.domain.NodeId; 1] = [else_body]
+            let e_end: u32 = match arena.node(else_body) { .Some(n) => n.end, .None => tokens[else_i].end }
+            let else_id = arena.alloc(.ElseClause, tokens[else_i].start, e_end, ech)
+            ch.push(else_id)
+            end_pos = after_else
+        }
+        budget.leave_nesting()
+        let en = if end_pos > i && end_pos <= tokens.len() { tokens[end_pos - 1].end } else { tok.end }
+        let if_id = arena.alloc(.IfStmt, tok.start, en, ch.view_of())
+        return .Ok((if_id, end_pos))
+    }
+
+    // `for (...) stmt` or `while (...) stmt` or `do stmt while (...)`
+    if (tok.kind is .Ident) && (txt == "for" || txt == "while") {
+        if budget.enter_nesting() is .Some(w) { return .Err(w) }
+        let cur = next_non_trivia(tokens, i + 1)
+        if txt == "for" && cur < limit_idx && tok_text(src, tokens[cur]) == "await" {
+            cur = next_non_trivia(tokens, cur + 1)
+        }
+        let ch: Vec<redline_core.domain.NodeId> = []
+        if cur < limit_idx && tok_text(src, tokens[cur]) == "(" {
+            let p_close = skip_balanced(src, tokens, cur, "(", ")", mut budget)?
+            let header_nodes = parse_stmt_range(src, tokens, cur + 1, if p_close > 0 { p_close - 1 } else { cur }, mut arena, mut budget)?
+            for hn in header_nodes { ch.push(hn) }
+            cur = p_close
+        }
+        let (body_id, after_body) = parse_OneStmt(src, tokens, cur, limit_idx, mut arena, mut budget)?
+        ch.push(body_id)
+        budget.leave_nesting()
+        let en = if after_body > i && after_body <= tokens.len() { tokens[after_body - 1].end } else { tok.end }
+        let k: redline_core.shared.IrKind = if txt == "for" { .ForStmt } else { .WhileStmt }
+        let lid = arena.alloc(k, tok.start, en, ch.view_of())
+        return .Ok((lid, after_body))
+    }
+
+    if (tok.kind is .Ident) && txt == "do" {
+        if budget.enter_nesting() is .Some(w) { return .Err(w) }
+        let (body_id, after_body) = parse_OneStmt(src, tokens, i + 1, limit_idx, mut arena, mut budget)?
+        let ch: Vec<redline_core.domain.NodeId> = [body_id]
+        let cur = next_non_trivia(tokens, after_body)
+        if cur < limit_idx && tok_text(src, tokens[cur]) == "while" {
+            let p_open = next_non_trivia(tokens, cur + 1)
+            if p_open < limit_idx && tok_text(src, tokens[p_open]) == "(" {
+                let p_close = skip_balanced(src, tokens, p_open, "(", ")", mut budget)?
+                let (cond_id, _) = parse_tsjs_expr_until(src, tokens, p_open + 1, mut arena, mut budget)?
+                ch.push(cond_id)
+                cur = p_close
+            }
+        }
+        if cur < limit_idx && tok_text(src, tokens[cur]) == ";" { cur += 1 }
+        budget.leave_nesting()
+        let en = if cur > i && cur <= tokens.len() { tokens[cur - 1].end } else { tok.end }
+        let did = arena.alloc(.DoWhileStmt, tok.start, en, ch.view_of())
+        return .Ok((did, cur))
+    }
+
+    // `switch (disc) { case X: ... default: ... }`
+    if (tok.kind is .Ident) && txt == "switch" {
+        if budget.enter_nesting() is .Some(w) { return .Err(w) }
+        let p_open = next_non_trivia(tokens, i + 1)
+        let ch: Vec<redline_core.domain.NodeId> = []
+        let cur = p_open
+        if p_open < limit_idx && tok_text(src, tokens[p_open]) == "(" {
+            let p_close = skip_balanced(src, tokens, p_open, "(", ")", mut budget)?
+            let (disc_id, _) = parse_tsjs_expr_until(src, tokens, p_open + 1, mut arena, mut budget)?
+            ch.push(disc_id)
+            cur = next_non_trivia(tokens, p_close)
+        }
+        if cur < limit_idx && tok_text(src, tokens[cur]) == "{" {
+            let end_sw = skip_balanced(src, tokens, cur, "{", "}", mut budget)?
+            let sw_limit = if end_sw > 0 { end_sw - 1 } else { cur }
+            let sc = next_non_trivia(tokens, cur + 1)
+            while sc < sw_limit {
+                let st_tok = tokens[sc]
+                let st_txt = tok_text(src, st_tok)
+                if st_txt == "case" || st_txt == "default" {
+                    let is_def = st_txt == "default"
+                    let case_ch: Vec<redline_core.domain.NodeId> = []
+                    let case_label: str = "default"
+                    let body_s = sc + 1
+                    if !is_def {
+                        let (c_expr, after_ce) = parse_tsjs_expr_until(src, tokens, sc + 1, mut arena, mut budget)?
+                        case_ch.push(c_expr)
+                        if arena.node(c_expr) is .Some(cn) {
+                            let ls: view str = src[cn.start.to_u64()..cn.end.to_u64()]
+                            case_label = ls.to_owned()
+                        }
+                        body_s = after_ce
+                    }
+                    let colon_p = next_non_trivia(tokens, body_s)
+                    if colon_p < sw_limit && tok_text(src, tokens[colon_p]) == ":" {
+                        body_s = colon_p + 1
+                    }
+                    // Collect statements until next top-level `case` or `default`
+                    let body_e = body_s
+                    let d_lvl: u32 = 0
+                    while body_e < sw_limit {
+                        let bt = tok_text(src, tokens[body_e])
+                        if bt == "{" || bt == "(" || bt == "[" { d_lvl += 1 }
+                        else if bt == "}" || bt == ")" || bt == "]" { if d_lvl > 0 { d_lvl -= 1 } }
+                        else if d_lvl == 0 && (bt == "case" || bt == "default") { break }
+                        body_e += 1
+                    }
+                    let case_stmts = parse_stmt_range(src, tokens, body_s, body_e, mut arena, mut budget)?
+                    for cs in case_stmts { case_ch.push(cs) }
+                    let c_end = if body_e > sc { tokens[body_e - 1].end } else { st_tok.end }
+                    let cid = arena.alloc(.SwitchCase, st_tok.start, c_end, case_ch.view_of())
+                    arena.set_ext(cid, if is_def { "default" } else { "case" }, case_label, 0)
+                    ch.push(cid)
+                    sc = next_non_trivia(tokens, body_e)
+                } else {
+                    sc += 1
+                }
+            }
+            cur = end_sw
+        }
+        budget.leave_nesting()
+        let en = if cur > i && cur <= tokens.len() { tokens[cur - 1].end } else { tok.end }
+        let sw_id = arena.alloc(.SwitchStmt, tok.start, en, ch.view_of())
+        return .Ok((sw_id, cur))
+    }
+
+    // `try { ... } catch (e) { ... } finally { ... }`
+    if (tok.kind is .Ident) && txt == "try" {
+        if budget.enter_nesting() is .Some(w) { return .Err(w) }
+        let (try_blk, after_try) = parse_OneStmt(src, tokens, i + 1, limit_idx, mut arena, mut budget)?
+        let ch: Vec<redline_core.domain.NodeId> = [try_blk]
+        let cur = next_non_trivia(tokens, after_try)
+        if cur < limit_idx && tok_text(src, tokens[cur]) == "catch" {
+            let c_tok = tokens[cur]
+            let c_cur = next_non_trivia(tokens, cur + 1)
+            let catch_ch: Vec<redline_core.domain.NodeId> = []
+            if c_cur < limit_idx && tok_text(src, tokens[c_cur]) == "(" {
+                let p_close = skip_balanced(src, tokens, c_cur, "(", ")", mut budget)?
+                let c_params = extract_pattern_param_nodes(src, tokens, c_cur + 1, if p_close > 0 { p_close - 1 } else { c_cur }, mut arena)
+                for cp in c_params { catch_ch.push(cp) }
+                c_cur = next_non_trivia(tokens, p_close)
+            }
+            let (c_blk, after_c) = parse_OneStmt(src, tokens, c_cur, limit_idx, mut arena, mut budget)?
+            catch_ch.push(c_blk)
+            let c_end: u32 = match arena.node(c_blk) { .Some(n) => n.end, .None => c_tok.end }
+            let catch_id = arena.alloc(.CatchClause, c_tok.start, c_end, catch_ch.view_of())
+            ch.push(catch_id)
+            cur = next_non_trivia(tokens, after_c)
+        }
+        if cur < limit_idx && tok_text(src, tokens[cur]) == "finally" {
+            let (fin_blk, after_fin) = parse_OneStmt(src, tokens, cur + 1, limit_idx, mut arena, mut budget)?
+            ch.push(fin_blk)
+            cur = after_fin
+        }
+        budget.leave_nesting()
+        let en = if cur > i && cur <= tokens.len() { tokens[cur - 1].end } else { tok.end }
+        let tid = arena.alloc(.TryStmt, tok.start, en, ch.view_of())
+        return .Ok((tid, cur))
+    }
+
+    // `return`, `throw`, `break`, `continue`, `debugger`, `with`
+    if (tok.kind is .Ident) && (txt == "return" || txt == "throw" || txt == "break" || txt == "continue" || txt == "debugger" || txt == "with") {
+        if txt == "debugger" {
+            let next_i = next_non_trivia(tokens, i + 1)
+            let end_i = if next_i < limit_idx && tok_text(src, tokens[next_i]) == ";" { next_i + 1 } else { i + 1 }
+            let did = arena.alloc(.Ident, tok.start, tok.end, [])
+            arena.set_ext(did, "keyword_stmt", "debugger", 0)
+            return .Ok((did, end_i))
+        }
+        if txt == "with" {
+            let p_open = next_non_trivia(tokens, i + 1)
+            let cur = if p_open < limit_idx && tok_text(src, tokens[p_open]) == "(" {
+                skip_balanced(src, tokens, p_open, "(", ")", mut budget)?
+            } else {
+                i + 1
+            }
+            let (body_id, after_b) = parse_OneStmt(src, tokens, cur, limit_idx, mut arena, mut budget)?
+            let ch: [redline_core.domain.NodeId; 1] = [body_id]
+            let wid = arena.alloc(.Block, tok.start, tokens[after_b - 1].end, ch)
+            arena.set_ext(wid, "keyword_stmt", "with", 0)
+            return .Ok((wid, after_b))
+        }
+        let next_i = next_non_trivia(tokens, i + 1)
+        let has_arg = next_i < limit_idx
+            && tok_text(src, tokens[next_i]) != ";"
+            && tok_text(src, tokens[next_i]) != "}"
+            && tokens[next_i].line == tok.line
+            && (txt == "return" || txt == "throw")
+        let ch: Vec<redline_core.domain.NodeId> = []
+        let end_i = next_i
+        if has_arg {
+            let (arg_id, after_arg) = parse_tsjs_expr_until(src, tokens, next_i, mut arena, mut budget)?
+            ch.push(arg_id)
+            end_i = after_arg
+        } else if (txt == "return" || txt == "throw") && next_i < limit_idx && tok_text(src, tokens[next_i]) != ";" && tok_text(src, tokens[next_i]) != "}" && (txt == "throw" || looks_like_jsx_open(src, tokens, next_i) || tok_text(src, tokens[next_i]) == "(") {
+            let (arg_id, after_arg) = parse_tsjs_expr_until(src, tokens, next_i, mut arena, mut budget)?
+            ch.push(arg_id)
+            end_i = after_arg
+        }
+        let semi_i = next_non_trivia(tokens, end_i)
+        if semi_i < limit_idx && tok_text(src, tokens[semi_i]) == ";" {
+            end_i = semi_i + 1
+        }
+        let kind: redline_core.shared.IrKind = if txt == "return" {
+            .ReturnStmt
+        } else if txt == "throw" {
+            .ThrowStmt
+        } else if txt == "break" {
+            .BreakStmt
+        } else {
+            .ContinueStmt
+        }
+        let en = if end_i > i && end_i <= tokens.len() { tokens[end_i - 1].end } else { tok.end }
+        let sid = arena.alloc(kind, tok.start, en, ch.view_of())
+        return .Ok((sid, end_i))
+    }
+
+    // Default: expression statement
+    let (expr_id, after_e) = parse_tsjs_expr_until(src, tokens, i, mut arena, mut budget)?
+    let semi_i = next_non_trivia(tokens, after_e)
+    let final_i = if semi_i < limit_idx && tok_text(src, tokens[semi_i]) == ";" {
+        semi_i + 1
+    } else if after_e > i {
+        after_e
+    } else {
+        i + 1
+    }
+    .Ok((expr_id, final_i))
+}
+
+/// Parses class methods, constructors, and field initializers inside `class Foo { ... }`.
+priv fn parse_class_members(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    from_idx: u64,
+    limit_idx: u64,
+    mut arena: redline_core.domain.IrArena,
+    mut budget: redline_core.domain.AnalysisBudget,
+) -> Result<Vec<redline_core.domain.NodeId>, redline_core.shared.Warning> {
+    let members: Vec<redline_core.domain.NodeId> = []
+    let idx = from_idx
+    while idx < limit_idx && idx < tokens.len() {
+        if budget.tick() is .Some(w) { return .Err(w) }
+        let tok = tokens[idx]
+        if is_trivia(tok.kind) {
+            idx += 1
+            continue
+        }
+        let txt = tok_text(src, tok)
+        if txt == ";" {
+            idx += 1
+            continue
+        }
+        let is_async = false
+        let cur = idx
+        while cur < limit_idx {
+            let mt = tok_text(src, tokens[cur])
+            if mt == "async" { is_async = true; cur = next_non_trivia(tokens, cur + 1) }
+            else if mt == "public" || mt == "private" || mt == "protected" || mt == "static" || mt == "readonly" || mt == "abstract" || mt == "override" || mt == "get" || mt == "set" {
+                cur = next_non_trivia(tokens, cur + 1)
+            } else {
+                break
+            }
+        }
+        if cur >= limit_idx { break }
+        let m_tok = tokens[cur]
+        let m_name = tok_text(src, m_tok)
+        let after_name = next_non_trivia(tokens, cur + 1)
+        if after_name < limit_idx && tok_text(src, tokens[after_name]) == "<" {
+            after_name = skip_balanced(src, tokens, after_name, "<", ">", mut budget)?
+            after_name = next_non_trivia(tokens, after_name)
+        }
+        if after_name < limit_idx && tok_text(src, tokens[after_name]) == "(" {
+            let after_p = skip_balanced(src, tokens, after_name, "(", ")", mut budget)?
+            let params = extract_pattern_param_nodes(src, tokens, after_name + 1, if after_p > 0 { after_p - 1 } else { after_name }, mut arena)
+            let plist = arena.alloc(.ParamList, m_tok.start, tokens[after_p - 1].end, params.view_of())
+            let b_cur = next_non_trivia(tokens, after_p)
+            while b_cur < limit_idx && tok_text(src, tokens[b_cur]) != "{" && tok_text(src, tokens[b_cur]) != ";" {
+                b_cur += 1
+            }
+            let ch: Vec<redline_core.domain.NodeId> = [plist]
+            let end_i = b_cur + 1
+            if b_cur < limit_idx && tok_text(src, tokens[b_cur]) == "{" {
+                let (blk_id, after_b) = parse_OneStmt(src, tokens, b_cur, limit_idx, mut arena, mut budget)?
+                ch.push(blk_id)
+                end_i = after_b
+            }
+            let en = if end_i > idx && end_i <= tokens.len() { tokens[end_i - 1].end } else { m_tok.end }
+            let mid = arena.alloc(.MethodDecl, tok.start, en, ch.view_of())
+            arena.set_ext(mid, if is_async { "async_method" } else { "method" }, m_name, params.len().to_u32())
+            members.push(mid)
+            idx = end_i
+            continue
+        }
+        // Field declaration `prop: Type = val` (with or without semicolon)
+        let f_cur = after_name
+        let f_ch: Vec<redline_core.domain.NodeId> = []
+        let f_depth: u32 = 0
+        let f_prev_line = m_tok.line
+        while f_cur < limit_idx && !(tokens[f_cur].kind is .Eof) {
+            let ftk = tokens[f_cur]
+            if is_trivia(ftk.kind) { f_cur += 1; continue }
+            let ft = tok_text(src, ftk)
+            if f_depth == 0 && (ft == ";" || ft == "=") { break }
+            if f_depth == 0 && f_cur > after_name && ftk.line > f_prev_line && ft != "|" && ft != "&" {
+                break
+            }
+            if ft == "{" || ft == "(" || ft == "[" || ft == "<" { f_depth += 1 }
+            else if (ft == "}" || ft == ")" || ft == "]" || ft == ">") && f_depth > 0 { f_depth -= 1 }
+            if (ftk.kind is .Ident) && ft == "any" {
+                let tid = arena.alloc(.TypeAnnotation, ftk.start, ftk.end, [])
+                arena.set_ext(tid, "type", "any", 0)
+                f_ch.push(tid)
+            }
+            f_prev_line = ftk.line
+            f_cur += 1
+        }
+        if f_cur < limit_idx && tok_text(src, tokens[f_cur]) == "=" {
+            let (init_id, after_init) = parse_tsjs_expr_until(src, tokens, f_cur + 1, mut arena, mut budget)?
+            f_ch.push(init_id)
+            f_cur = after_init
+        }
+        if f_cur < limit_idx && tok_text(src, tokens[f_cur]) == ";" { f_cur += 1 }
+        let fid = arena.alloc(.VarDecl, tok.start, if f_cur > idx { tokens[f_cur - 1].end } else { m_tok.end }, f_ch.view_of())
+        arena.set_ext(fid, "field", m_name, 0)
+        members.push(fid)
+        idx = if f_cur > idx { f_cur } else { idx + 1 }
+    }
+    .Ok(members)
+}
+
+/// Entry point: parses a `.ts`, `.tsx`, `.js`, or `.jsx` source string into a flat `IrArena`.
+pub fn parse_tsjs_source(
+    rel_path: str,
+    lang: redline_core.shared.Lang,
+    src: str,
+    guards: redline_core.domain.ResourceGuards,
+) -> TsJsParseOutcome {
+    let raw_tokens = redline_core.domain.tokenize_source(
+        src,
+        redline_core.domain.LexerOptions.for_lang(lang),
+    )
+    let tokens = retokenize_tsjs_regex(src, raw_tokens.view_of())
+    let arena = redline_core.domain.IrArena.new(lang)
+    let budget = redline_core.domain.AnalysisBudget.new(rel_path, guards)
+    let warnings: Vec<redline_core.shared.Warning> = []
+    let limit = if !tokens.is_empty() && (tokens[tokens.len() - 1].kind is .Eof) {
+        tokens.len() - 1
+    } else {
+        tokens.len()
+    }
+
+    match parse_stmt_range(src, tokens.view_of(), 0, limit, mut arena, mut budget) {
+        .Ok(top_stmts) => {
+            let root = arena.alloc(.SourceFile, 0, src.len().to_u32(), top_stmts.view_of())
+            arena.set_root(root)
+            let err_count: u32 = 0
+            for n in arena.nodes {
+                if n.kind is .ErrorNode { err_count += 1 }
+            }
+            for t in tokens {
+                if t.kind is .Invalid { err_count += 1 }
+            }
+            TsJsParseOutcome {
+                arena
+                tokens
+                warnings
+                parse_errors: err_count
+                incomplete: false
+            }
+        }
+        .Err(w) => {
+            warnings.push(w)
+            let root = arena.alloc(.SourceFile, 0, src.len().to_u32(), [])
+            arena.set_root(root)
+            TsJsParseOutcome {
+                arena
+                tokens
+                warnings
+                parse_errors: 1
+                incomplete: true
+            }
+        }
+    }
+}

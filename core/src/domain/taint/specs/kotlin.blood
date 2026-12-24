@@ -1,0 +1,68 @@
+/// Kotlin intra/cross-file taint specification (`taint/specs/kotlin`):
+/// Spring Boot (`HttpServletRequest`) and Ktor (`ApplicationCall`) sources, sanitizers, and sinks.
+namespace redline_core.domain.taint.specs
+
+pub fn match_kotlin_source(expr_txt: str) -> Option<str> {
+    let t = expr_txt.trim()
+    if t.starts_with("call.parameters[")
+        || t.starts_with("call.request.queryParameters[")
+        || t.starts_with("call.request.headers[")
+        || t.starts_with("request.getParameter(")
+        || t.starts_with("request.getHeader(")
+        || t == "request.queryString" {
+        return .Some("Kotlin HTTP request input `$t`")
+    }
+    .None
+}
+
+pub fn is_kotlin_sanitizer(callee: str, sink: Option<redline_core.domain.taint.SinkKind>) -> bool {
+    let c = callee.trim()
+    if c.ends_with(".toInt") || c.ends_with(".toLong") || c.ends_with(".toIntOrNull")
+        || c.ends_with(".toLongOrNull") || c == "Integer.parseInt" || c == "Long.parseLong" {
+        return true
+    }
+    if c == "HtmlUtils.htmlEscape" || c == "StringEscapeUtils.escapeHtml4" {
+        return match sink {
+            .Some(.Xss) | .None => true
+            _ => false
+        }
+    }
+    if c == "URLEncoder.encode" {
+        return match sink {
+            .Some(.Xss) | .Some(.Redirect) | .Some(.Ssrf) | .None => true
+            _ => false
+        }
+    }
+    if c == "FilenameUtils.getName" {
+        return match sink {
+            .Some(.Path) | .None => true
+            _ => false
+        }
+    }
+    false
+}
+
+pub fn match_kotlin_sink(callee: str) -> Option<(redline_core.domain.taint.SinkKind, u64)> {
+    let c = callee.trim()
+    if c == "jdbcTemplate.execute" || c == "jdbcTemplate.query" || c == "jdbcTemplate.queryForObject"
+        || c.ends_with(".executeQuery") || c.ends_with(".executeUpdate") || c == "statement.execute"
+        || c == "stmt.execute" || c.ends_with(".createNativeQuery") || c.ends_with(".prepareStatement") {
+        return .Some((.Sql, 0))
+    }
+    if c == "Runtime.getRuntime().exec" || c == "ProcessBuilder" {
+        return .Some((.Command, 0))
+    }
+    if c == "File" || c == "FileInputStream" || c == "Files.readString" || c == "Files.readAllBytes" {
+        return .Some((.Path, 0))
+    }
+    if c == "call.respondRedirect" || c == "response.sendRedirect" {
+        return .Some((.Redirect, 0))
+    }
+    if c == "httpClient.get" || c == "restTemplate.getForObject" || c == "URL" {
+        return .Some((.Ssrf, 0))
+    }
+    if c == "call.respondText" || c == "response.writer.write" || c == "response.writer.println" {
+        return .Some((.Xss, 0))
+    }
+    .None
+}

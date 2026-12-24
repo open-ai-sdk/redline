@@ -1,0 +1,145 @@
+/// TypeScript / JavaScript cross-file import & module resolver (`taint/resolvers/tsjs`).
+///
+/// Resolves ES module relative imports (`import { fn } from './service'`, `import { fn as alias } from '../repo.js'`,
+/// `import * as svc from './service'`, `import svc from './service'`) and CommonJS `require('./service')`
+/// against normalized project-relative file stems (including `/index.{ts,tsx,js,jsx}`).
+/// Ambiguous candidates (`!= 1` match) resolve to `.None` to eliminate false positives on common names.
+namespace redline_core.domain.taint.resolvers.tsjs
+
+/// Strips TS/JS file extensions (`.d.ts`, `.tsx`, `.ts`, `.jsx`, `.js`, `.mjs`, `.cjs`) and trailing `/index`.
+pub fn normalize_tsjs_module_stem(rel_path: str) -> str {
+    let p = rel_path.replace("\\", "/")
+    let no_ext: str = if p.ends_with(".d.ts") {
+        let v: view str = p[0..p.len() - 5]
+        v.to_owned()
+    } else if p.ends_with(".tsx") || p.ends_with(".jsx") || p.ends_with(".mjs") || p.ends_with(".cjs") {
+        let v: view str = p[0..p.len() - 4]
+        v.to_owned()
+    } else if p.ends_with(".ts") || p.ends_with(".js") {
+        let v: view str = p[0..p.len() - 3]
+        v.to_owned()
+    } else {
+        p
+    }
+    if no_ext.ends_with("/index") {
+        let v: view str = no_ext[0..no_ext.len() - 6]
+        return v.to_owned()
+    }
+    if no_ext == "index" {
+        return ""
+    }
+    no_ext
+}
+
+/// Resolves a relative module specifier (`./service`, `../repo/db.js`) against `caller_rel_path`'s directory.
+pub fn resolve_relative_tsjs_spec(caller_rel_path: str, module_spec: str) -> Option<str> {
+    let spec = module_spec.trim()
+    if !spec.starts_with("./") && !spec.starts_with("../") && spec != "." && spec != ".." {
+        return .None
+    }
+    let clean_caller = caller_rel_path.replace("\\", "/")
+    let parts = clean_caller.split("/")
+    let stack: Vec<str> = []
+    if parts.len() > 1 {
+        for i in 0..(parts.len() - 1) {
+            if !parts[i].is_empty() {
+                stack.push(parts[i].clone())
+            }
+        }
+    }
+    for seg in spec.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            let _ = try stack.pop()
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    let joined = std.text.join(stack, "/")
+    .Some(normalize_tsjs_module_stem(joined))
+}
+
+/// Resolves `(callee_name, arity)` called from `caller_facts` against all indexed TS/JS `summaries`,
+/// returning the unique `summary_idx` in `summaries` when unambiguous (`candidates.len() == 1`).
+pub fn resolve_tsjs_callee(
+    caller_rel_path: str,
+    imports: [redline_core.domain.taint.ImportBindingFact],
+    callee_name: str,
+    arity: u32,
+    summaries: [redline_core.domain.taint.FunctionTaintSummary],
+) -> Option<u64> {
+    let clean_callee = callee_name.trim()
+    if clean_callee.is_empty() { return .None }
+
+    // Separate optional `alias.member` vs bare `fnName`
+    let prefix_opt: Option<str> = .None
+    let member_name: str = clean_callee.clone()
+    if (try clean_callee.find(".")) is .Ok(dp) {
+        let pv: view str = clean_callee[0..dp]
+        let mv: view str = clean_callee[dp + 1..clean_callee.len()]
+        if !mv.contains(".") {
+            prefix_opt = .Some(pv.trim())
+            member_name = mv.trim()
+        } else {
+            return .None
+        }
+    }
+
+    let target_stem_opt: Option<str> = .None
+    let target_fn_name: str = member_name.clone()
+
+    match prefix_opt {
+        .Some(pref) => {
+            // Look for `import * as pref from './mod'`, `import pref from './mod'`, or `const pref = require('./mod')`
+            for imp in imports {
+                if imp.local_name == pref {
+                    if resolve_relative_tsjs_spec(caller_rel_path, imp.module_spec) is .Some(stem) {
+                        target_stem_opt = .Some(stem)
+                        target_fn_name = member_name.clone()
+                        break
+                    }
+                }
+            }
+        }
+        .None => {
+            for imp in imports {
+                if imp.local_name == clean_callee {
+                    if resolve_relative_tsjs_spec(caller_rel_path, imp.module_spec) is .Some(stem) {
+                        target_stem_opt = .Some(stem)
+                        if imp.imported_symbol != "*" && imp.imported_symbol != "default" && !imp.imported_symbol.is_empty() {
+                            target_fn_name = imp.imported_symbol.clone()
+                        } else {
+                            target_fn_name = clean_callee.clone()
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(target_stem) = target_stem_opt else {
+        return .None
+    }
+
+    let matched_idx: Option<u64> = .None
+    for idx in 0..summaries.len() {
+        let s = summaries[idx]
+        if !(s.lang is .TS | .JS) { continue }
+        if s.file_path == caller_rel_path { continue }
+        if s.arity != arity { continue }
+        if normalize_tsjs_module_stem(s.file_path) != target_stem { continue }
+        let name_ok = s.fn_name == target_fn_name
+            || (!s.receiver_type.is_empty() && "${s.receiver_type}.${s.fn_name}" == clean_callee)
+        if name_ok {
+            if matched_idx.is_some() {
+                // Ambiguous overload/duplicate -> fail closed to avoid false positives
+                return .None
+            }
+            matched_idx = .Some(idx)
+        }
+    }
+    matched_idx
+}

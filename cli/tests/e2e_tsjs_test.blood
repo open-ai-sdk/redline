@@ -1,0 +1,380 @@
+/// Phase 3 end-to-end CLI & security verification suite (`cli/tests/e2e_tsjs_test.blood`).
+namespace redline_cli
+
+priv fn run_git_setup(cwd: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, cwd)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn exercise_determinism_and_sbom(root: str) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { std.sys.IoError } {
+    let src_dir = std.path.join(root, "src")
+    std.sys.Fs.make_dir_all(src_dir)?
+
+    std.sys.write_text(
+        std.path.join(src_dir, "handler.ts"),
+        """
+export function getAccount(req: unknown, db: unknown) {
+  const id = req.query.id;
+  return db.query("SELECT * FROM accounts WHERE id = " + id);
+}
+""",
+    )?
+    std.sys.write_text(
+        std.path.join(src_dir, "clone_a.ts"),
+        """
+export function normalizeOrderRecordAlpha(items: number[], taxRate: number, discount: number) {
+  let subtotal = 0;
+  for (let i = 0; i < items.length; i++) {
+    subtotal += items[i] * (1 + taxRate) - discount;
+  }
+  return subtotal > 0 ? subtotal : 0;
+}
+""",
+    )?
+    std.sys.write_text(
+        std.path.join(src_dir, "clone_b.ts"),
+        """
+export function normalizeOrderRecordAlpha(items: number[], taxRate: number, discount: number) {
+  let subtotal = 0;
+  for (let i = 0; i < items.length; i++) {
+    subtotal += items[i] * (1 + taxRate) - discount;
+  }
+  return subtotal > 0 ? subtotal : 0;
+}
+""",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "package-lock.json"),
+        """
+{
+  "name": "e2e-app",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": { "solid-js": "^1.9.3" } },
+    "node_modules/solid-js": { "version": "1.9.3", "license": "MIT" }
+  }
+}
+""",
+    )?
+
+    let json_args: [str; 4] = ["scan", root.clone(), "--format", "json"]
+    let j1 = run_cli_args(json_args)
+    let j2 = run_cli_args(json_args)
+    assert j1.code == redline_core.domain.EXIT_GATE_FAILED
+    assert j2.code == redline_core.domain.EXIT_GATE_FAILED
+    assert redline_core.shared.sha256_hex(j1.stdout) == redline_core.shared.sha256_hex(j2.stdout)
+    assert j1.stdout.contains("js/sql-injection")
+    assert j1.stdout.contains("pkg:npm/solid-js@1.9.3")
+
+    let sarif_args: [str; 4] = ["scan", root.clone(), "--format", "sarif"]
+    let s1 = run_cli_args(sarif_args)
+    let s2 = run_cli_args(sarif_args)
+    assert s1.code == redline_core.domain.EXIT_GATE_FAILED
+    assert redline_core.shared.sha256_hex(s1.stdout) == redline_core.shared.sha256_hex(s2.stdout)
+    assert s1.stdout.contains("\"version\": \"2.1.0\"")
+    assert s1.stdout.contains("redlineFingerprint/v1")
+    assert s1.stdout.contains("codeFlows")
+
+    let cdx_args: [str; 4] = ["sbom", root.clone(), "--format", "cyclonedx"]
+    let cdx = run_cli_args(cdx_args)
+    assert cdx.code == 0
+    assert cdx.stdout.contains("\"specVersion\": \"1.6\"")
+    assert cdx.stdout.contains("pkg:npm/solid-js@1.9.3")
+
+    let spdx_args: [str; 4] = ["sbom", root.clone(), "--format", "spdx"]
+    let spdx = run_cli_args(spdx_args)
+    assert spdx.code == 0
+    assert spdx.stdout.contains("\"spdxVersion\": \"SPDX-2.3\"")
+    assert spdx.stdout.contains("pkg:npm/solid-js@1.9.3")
+}
+
+test "repeated redline scan json and sarif outputs have byte-identical SHA-256 plus SBOM export" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("redline-e2e-det-")?
+        let root = tmp.path()
+        let res = try exercise_determinism_and_sbom(root)
+        tmp.close()?
+        res?
+    }
+}
+
+priv fn exercise_git_hardening_and_monorepo(repo: str) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { std.sys.IoError, std.sys.Nonzero } {
+    let pkg_src = std.path.join(repo, "packages/web/src")
+    std.sys.Fs.make_dir_all(pkg_src)?
+
+    run_git_setup(repo, ["init", "-b", "main"])?
+    run_git_setup(repo, ["config", "user.email", "test@redline.invalid"])?
+    run_git_setup(repo, ["config", "user.name", "Redline Test"])?
+
+    let app_file = std.path.join(pkg_src, "app.ts")
+    std.sys.write_text(app_file, "export function boot() {\n  debugger;\n  return 1;\n}\n")?
+
+    let ln_cmd = std.sys.command("ln")
+    std.sys.in_dir(mut ln_cmd, pkg_src)
+    std.sys.arg(mut ln_cmd, "-s")
+    std.sys.arg(mut ln_cmd, "/etc/passwd")
+    std.sys.arg(mut ln_cmd, "evil_link.ts")
+    let _ = std.sys.Process.run(ln_cmd)?
+
+    run_git_setup(repo, ["add", "."])?
+    run_git_setup(repo, ["commit", "-m", "initial main"])?
+
+    let canary = std.path.join(repo, "canary_pwned")
+    run_git_setup(repo, ["checkout", "-b", "feat/clean-addition"])?
+    run_git_setup(repo, ["config", "core.fsmonitor", "touch $canary"])?
+    run_git_setup(repo, ["config", "diff.external", "touch $canary"])?
+    run_git_setup(repo, ["config", "filter.evil.clean", "touch $canary"])?
+    std.sys.write_text(std.path.join(repo, ".gitattributes"), "*.ts filter=evil diff=evil\n")?
+
+    std.sys.write_text(
+        app_file,
+        "export function boot() {\n  debugger;\n  const addedClean = 42;\n  return addedClean;\n}\n",
+    )?
+
+    let subpkg = std.path.join(repo, "packages/web")
+    let scan_args: [str; 6] = ["scan", subpkg.clone(), "--new-code", "main", "--format", "json"]
+    let res = run_cli_args(scan_args)
+
+    assert !(std.sys.Fs.exists(canary) ?? false)
+    assert res.code == 0
+    assert res.stdout.contains("\"is_new\": false")
+    assert !res.stdout.contains("evil_link.ts")
+
+    let bad_ref_args: [str; 4] = ["scan", subpkg, "--new-code", "-malicious-ref"]
+    let bad_ref = run_cli_args(bad_ref_args)
+    assert bad_ref.code == redline_core.domain.EXIT_ERROR
+    assert bad_ref.stderr.contains("must not start with '-'")
+
+    let fake_repo = std.path.join(repo, "fake_outside_git")
+    std.sys.Fs.make_dir_all(fake_repo)?
+    std.sys.write_text(std.path.join(fake_repo, ".git"), "gitdir: /etc\n")?
+    std.sys.write_text(std.path.join(fake_repo, "index.ts"), "export const x = 1;\n")?
+    let fake_args: [str; 4] = ["scan", fake_repo, "--new-code", "main"]
+    let fake_res = run_cli_args(fake_args)
+    assert fake_res.code == redline_core.domain.EXIT_ERROR
+    assert fake_res.stderr.contains("outside repository root")
+}
+
+test "hardened git new-code blocks fsmonitor/filters/leading-dash-ref/.git-escape/symlinks and handles monorepo --show-prefix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("redline-e2e-git-")?
+        let repo = tmp.path()
+        let ok: Option<()> = try { exercise_git_hardening_and_monorepo(repo)? }
+        tmp.close()?
+        assert ok.is_some()
+    }
+}
+
+priv fn exercise_baseline_and_partial_gate(root: str) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(root, "ok.ts"), "export const ok = 1;\n")?
+
+    let bl_path = std.path.join(root, "redline-baseline.json")
+    let su_path = std.path.join(root, "upload.json.gz")
+    let ban1: [str; 6] = ["scan", root.clone(), "--write-baseline", bl_path.clone(), "--save-upload", su_path]
+    let r_ban1 = run_cli_args(ban1)
+    assert r_ban1.code == redline_core.domain.EXIT_ERROR
+
+    let ban2: [str; 5] = ["scan", root.clone(), "--baseline", bl_path.clone(), "--upload"]
+    let r_ban2 = run_cli_args(ban2)
+    assert r_ban2.code == redline_core.domain.EXIT_ERROR
+
+    std.sys.write_text(std.path.join(root, "legacy.ts"), "export const bad = eval('1');\n")?
+    let wb_args: [str; 4] = ["scan", root.clone(), "--write-baseline", bl_path.clone()]
+    let wb_res = run_cli_args(wb_args)
+    assert wb_res.code == redline_core.domain.EXIT_GATE_FAILED
+
+    let use_bl_args: [str; 4] = ["scan", root.clone(), "--baseline", bl_path]
+    let bl_res = run_cli_args(use_bl_args)
+    assert bl_res.code == redline_core.domain.EXIT_OK
+
+    std.sys.write_text(
+        std.path.join(root, "redline.toml"),
+        "[scan]\nmax_file_bytes = 2048\n",
+    )?
+    let big_buf = std.bytes.Bytes.with_capacity(3000)
+    for _ in 0..3000u64 { big_buf.push_byte(' ') }
+    std.sys.write_text(std.path.join(root, "huge.ts"), big_buf.to_str() ?? "")?
+    std.sys.write_text(std.path.join(root, "legacy.ts"), "export const clean = 2;\n")?
+
+    let partial_default: [str; 4] = ["scan", root.clone(), "--format", "json"]
+    let pd_res = run_cli_args(partial_default)
+    assert pd_res.code == redline_core.domain.EXIT_OK
+    assert pd_res.stdout.contains("\"Partial\"")
+    assert pd_res.stderr.contains("PARTIAL")
+
+    let partial_strict: [str; 3] = ["scan", root.clone(), "--fail-on-incomplete"]
+    let ps_res = run_cli_args(partial_strict)
+    assert ps_res.code == redline_core.domain.EXIT_GATE_FAILED
+}
+
+test "baseline flags forbid upload, partial gate obeys --fail-on-incomplete, and terminal_safe strips ANSI/OSC" {
+    let hostile = "msg \x1b]52;c;cHdu\x07 and \x1b[2J\r\x08end"
+    let safe = redline_cli.report.terminal_safe(hostile)
+    assert !safe.contains("\x1b")
+    assert !safe.contains("\x07")
+    assert !safe.contains("\r")
+    assert safe.contains("\\x1b")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("redline-e2e-gate-")?
+        let root = tmp.path()
+        let res = try exercise_baseline_and_partial_gate(root)
+        tmp.close()?
+        res?
+    }
+}
+
+priv fn exercise_upload_saved_and_pull_rules(root: str) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    http.Client,
+    http.ClientStubCtrl,
+} fails { std.sys.IoError, std.compress.gzip.Error, std.Malformed, std.NotFound } {
+    std.sys.write_text(std.path.join(root, "app.ts"), "export const v = bannedHelper('secret');\n")?
+
+    let synced_dto = redline_core.shared.ProjectRulesSyncResponse {
+        project: "payments"
+        disabled_rules: []
+        custom_rules_toml: """
+[[rules]]
+id = "org/no-banned-helper"
+lang = "ts"
+severity = "blocker"
+category = "vulnerability"
+message = "bannedHelper() is prohibited"
+pattern = "bannedHelper($$X)"
+"""
+    }
+    http.ClientStubCtrl.on_json(.Get, "/api/v1/projects/payments/rules", 200, synced_dto)
+
+    let pull_args: [str; 10] = [
+        root.clone(),
+        "--pull-rules",
+        "--url", "https://redline.example.test",
+        "--token", "rl_tok_secret",
+        "--project", "payments",
+        "--format", "json",
+    ]
+    let pull_res = execute_scan_command_with_client(pull_args)
+    assert pull_res.code == redline_core.domain.EXIT_GATE_FAILED
+    assert pull_res.stdout.contains("org/no-banned-helper")
+
+    let saved_gz = std.path.join(root, "saved.json.gz")
+    let save_args: [str; 13] = [
+        root.clone(),
+        "--save-upload", saved_gz.clone(),
+        "--project", "attacker-spoofed-project",
+        "--branch", "attacker-branch",
+        "--commit", "deadbeef",
+        "--version", "9.9.9-spoofed",
+        "--repository", "attacker/evil-repo",
+    ]
+    let save_res = execute_scan_command_with_client(save_args)
+    assert save_res.code == 0
+
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on_post("/api/v1/uploads", 201, "{\"status\":\"accepted\"}")
+
+    let head_sha_40 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
+    let up_args: [str; 20] = [
+        "--saved", saved_gz,
+        "--url", "https://redline.example.test",
+        "--token", "rl_tok_trusted_ci",
+        "--project", "payments",
+        "--branch", "feat/pr-42",
+        "--commit", "1234567890abcdef",
+        "--repository", "AcmeOrg/Payments",
+        "--pull-request", "42",
+        "--pull-request-base", "main",
+        "--pull-request-head-sha", head_sha_40.clone(),
+    ]
+
+    let up_res = execute_upload_command_with_client(up_args)
+    assert up_res.code == 0
+    let sent_reqs = http.ClientStubCtrl.requests()
+    assert sent_reqs.len() == 1
+    let sent_gz: Vec<u8> = match sent_reqs[0].body {
+        .Bytes(b) => b.clone()
+        _ => []
+    }
+    let sent_json = std.compress.gzip.decompress(sent_gz.view_of(), 4_194_304)?
+    let verified = match redline_core.shared.decode_upload_payload_strict(sent_json.view_of()) {
+        .Ok(v) => v
+        .Err(_) => fail std.NotFound {}
+    }
+    assert verified.project == "payments"
+    assert verified.branch == "feat/pr-42"
+    assert verified.commit == "1234567890abcdef"
+    assert verified.version.is_none()
+    assert verified.repository == .Some("acmeorg/payments")
+    let pr = verified.pull_request ?? fail std.NotFound {}
+    assert pr.number == 42
+    assert pr.base == "main"
+    assert pr.head_sha == .Some(head_sha_40)
+    assert pr.repository == .Some("acmeorg/payments")
+
+    // Unknown JSON field inside `--saved` gzip MUST be rejected (`deny_unknown_fields`, exit 2)
+    let evil_json = std.text.from_utf8(sent_json)?.replace(
+        "\"project\":\"payments\"",
+        "\"project\":\"payments\",\"smuggled_admin_flag\":true",
+    )
+    let evil_gz_path = std.path.join(root, "evil_unknown.json.gz")
+    std.sys.Fs.write_atomic(evil_gz_path, std.compress.gzip.compress(evil_json).view_of())?
+    let evil_args: [str; 12] = [
+        "--saved", evil_gz_path,
+        "--url", "https://redline.example.test",
+        "--token", "rl_tok_trusted_ci",
+        "--project", "payments",
+        "--branch", "main",
+        "--commit", "1234567",
+    ]
+    let evil_res = execute_upload_command_with_client(evil_args)
+    assert evil_res.code == redline_core.domain.EXIT_ERROR
+    assert evil_res.stderr.contains("unknown field")
+}
+
+test "upload --saved enforces deny_unknown_fields and unconditionally overwrites tampered metadata plus --pull-rules" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("redline-e2e-upload-")?
+        let root = tmp.path()
+        let ok: Option<()> = try { exercise_upload_saved_and_pull_rules(root)? }
+        tmp.close()?
+        assert ok.is_some()
+    }
+}

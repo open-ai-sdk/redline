@@ -1,0 +1,190 @@
+/// PostgreSQL 17 connection helper, `pg_advisory_lock` transactional migration runner with SHA-256
+/// checksum verification, and `/readyz` probe (`server/src/db`).
+namespace redline_server
+
+pub const MIGRATION_ADVISORY_LOCK_KEY: str = "2612240400"
+
+/// Readiness probe service so HTTP route tests can inject healthy/unhealthy DB states while
+/// production `serve` probes live PostgreSQL 17 (`SELECT 1`).
+pub shareable service ReadinessProbe {
+    fn db_ready() -> bool
+}
+
+pub layer ReadinessProbe.Healthy: ReadinessProbe {
+    fn db_ready() -> bool { true }
+}
+
+pub layer ReadinessProbe.Unhealthy: ReadinessProbe {
+    fn db_ready() -> bool { false }
+}
+
+pub fn open_pg_conn(db_url: str) -> Result<pg.Conn, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if db_url.trim().is_empty() {
+        return .Err("DATABASE_URL is not configured")
+    }
+    let cfg = match try pg.Config.from_url(db_url) {
+        .Ok(c) => c
+        .Err(e) => return .Err("invalid DATABASE_URL: $e")
+    }
+    cfg.connect_timeout_ms = 3_000
+    match try pg.connect(cfg) {
+        .Ok(conn) => .Ok(conn)
+        .Err(e) => .Err("failed connecting to PostgreSQL: $e")
+    }
+}
+
+pub fn ping_postgres_once(db_url: str) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Ok(conn) = open_pg_conn(db_url) else { return false }
+    let ok = (try conn.simple_query("SELECT 1")).is_ok()
+    conn.close()
+    ok
+}
+
+pub layer ReadinessProbe.PostgresLive(move db_url: Option<str>): ReadinessProbe
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn db_ready() -> bool {
+        let .Some(url) = db_url else { return false }
+        ping_postgres_once(url)
+    }
+}
+
+pub fn cell_str(qr: pg.QueryResult, row_idx: u64, col_idx: u64) -> Option<str> {
+    if row_idx >= qr.rows.len() || col_idx >= qr.rows[row_idx].len() {
+        return .None
+    }
+    let .Some(bytes) = qr.rows[row_idx][col_idx].clone() else { return .None }
+    match try std.text.from_utf8(bytes) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+pub fn cell_i64(qr: pg.QueryResult, row_idx: u64, col_idx: u64) -> Option<i64> {
+    let .Some(s) = cell_str(qr, row_idx, col_idx) else { return .None }
+    let v: Option<i64> = try { std.num.parse_i64(s)? }
+    v
+}
+
+pub fn cell_bool(qr: pg.QueryResult, row_idx: u64, col_idx: u64) -> bool {
+    let .Some(s) = cell_str(qr, row_idx, col_idx) else { return false }
+    s == "t" || s == "true" || s == "1"
+}
+
+priv fn unlock_migration_lock(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+    let _ = (try conn.simple_query("SELECT pg_advisory_unlock($MIGRATION_ADVISORY_LOCK_KEY)")).is_ok()
+}
+
+/// Applies ordered `*.sql` migrations from `migrations_dir` under `pg_advisory_lock`, recording
+/// each file's SHA-256 checksum in `schema_migrations` and failing closed if an already-applied
+/// migration file was modified on disk.
+pub fn run_migrations(
+    mut conn: pg.Conn,
+    migrations_dir: str,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let entries = match try std.sys.Fs.list(migrations_dir) {
+        .Ok(es) => es
+        .Err(e) => return .Err("cannot list migrations dir '${e.path}'")
+    }
+    let sql_files: Vec<str> = []
+    for entry in entries {
+        if (entry.kind is .File) && entry.name.ends_with(".sql") {
+            sql_files.push(entry.name.clone())
+        }
+    }
+    sql_files.sort()
+    if sql_files.is_empty() {
+        return .Err("zero SQL migration files found in '$migrations_dir'")
+    }
+
+    if (try conn.simple_query("SELECT pg_advisory_lock($MIGRATION_ADVISORY_LOCK_KEY)")).is_err() {
+        return .Err("failed acquiring pg_advisory_lock for migrations")
+    }
+
+    let bootstrap_ddl = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version      TEXT PRIMARY KEY,
+    checksum_hex TEXT NOT NULL,
+    applied_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+    if (try conn.simple_query(bootstrap_ddl)).is_err() {
+        unlock_migration_lock(mut conn)
+        return .Err("failed creating schema_migrations table")
+    }
+
+    let applied_count: u64 = 0
+    for fname in sql_files {
+        let full_p = std.path.join(migrations_dir, fname)
+        let bytes = match try std.sys.Fs.read_regular_bounded_nofollow(full_p, 1_048_576) {
+            .Ok(b) => b
+            .Err(_) => {
+                unlock_migration_lock(mut conn)
+                return .Err("cannot read migration '$full_p'")
+            }
+        }
+        let sql_text = match try bytes.to_str() {
+            .Ok(s) => s
+            .Err(_) => {
+                unlock_migration_lock(mut conn)
+                return .Err("migration '$full_p' is not valid UTF-8")
+            }
+        }
+        let checksum = redline_core.shared.sha256_hex(sql_text)
+
+        let p_ver: [pg.Param; 1] = [pg.Param.text(fname)]
+        let existing_qr = match try conn.query(
+            "SELECT checksum_hex FROM schema_migrations WHERE version = $1",
+            p_ver,
+            0,
+            .None,
+        ) {
+            .Ok(q) => q
+            .Err(e) => {
+                unlock_migration_lock(mut conn)
+                return .Err("failed querying schema_migrations: $e")
+            }
+        }
+
+        if !existing_qr.rows.is_empty() {
+            let recorded = cell_str(existing_qr, 0, 0) ?? ""
+            if recorded != checksum {
+                unlock_migration_lock(mut conn)
+                return .Err("migration checksum mismatch on '$fname' (expected $recorded, got $checksum)")
+            }
+            continue
+        }
+
+        // Apply migration + checksum insert atomically inside one transaction!
+        if (try conn.simple_query("BEGIN")).is_err() {
+            unlock_migration_lock(mut conn)
+            return .Err("failed starting migration transaction for '$fname'")
+        }
+        if (try conn.simple_query(sql_text)).is_err() {
+            let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+            unlock_migration_lock(mut conn)
+            return .Err("failed executing migration '$fname'")
+        }
+        let ins_params: [pg.Param; 2] = [pg.Param.text(fname), pg.Param.text(checksum)]
+        if (try conn.exec(
+            "INSERT INTO schema_migrations (version, checksum_hex) VALUES ($1, $2)",
+            ins_params,
+            0,
+            .None,
+        )).is_err() {
+            let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+            unlock_migration_lock(mut conn)
+            return .Err("failed recording checksum for migration '$fname'")
+        }
+        if (try conn.simple_query("COMMIT")).is_err() {
+            let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+            unlock_migration_lock(mut conn)
+            return .Err("failed committing migration '$fname'")
+        }
+        applied_count += 1
+    }
+
+    unlock_migration_lock(mut conn)
+    .Ok(applied_count)
+}

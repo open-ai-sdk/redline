@@ -1,0 +1,270 @@
+/// Pure-Blood Go `go.mod` & `go.sum` `LockfileParser` (`deps/go`).
+/// - Parses `require` single-line directives and `require ( ... )` blocks in `go.mod`, honoring
+///   `// indirect` comments (`direct: !is_indirect`) and `replace` target versions.
+/// - Parses `go.sum` (`<module> <version> h1:...`, skipping `/go.mod` checksum lines) when standalone
+///   or beside `go.mod`.
+/// - Emits RFC Package URLs (`pkg:golang/<namespace>/<name>@<version>`) with ecosystem `"go"`.
+namespace redline_core.domain.deps
+
+@derive(Copy)
+pub struct GoLockfileParser {}
+
+pub fn GoLockfileParser.new() -> GoLockfileParser {
+    GoLockfileParser {}
+}
+
+priv fn split_go_module_ns(mod_path: str) -> (Option<str>, str) {
+    let last_slash: Option<u64> = .None
+    for i in 0..mod_path.len() {
+        if mod_path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(pos) if pos > 0 && pos + 1 < mod_path.len() => {
+            let ns_v: view str = mod_path[0..pos]
+            let leaf_v: view str = mod_path[pos + 1..mod_path.len()]
+            (.Some(ns_v.to_owned()), leaf_v.to_owned())
+        }
+        _ => (.None, mod_path.clone())
+    }
+}
+
+/// Formats `pkg:golang/<seg1>/<seg2>/<name>@<version>` preserving `/` across Go module path segments.
+pub fn format_go_purl(mod_path: str, version: str) -> str {
+    let (ns_opt, leaf) = split_go_module_ns(mod_path)
+    match ns_opt {
+        .Some(ns) => {
+            let base = redline_core.shared.format_purl("golang", .None, leaf, version)
+            // Replace `pkg:golang/` prefix with `pkg:golang/<ns_segments>/`
+            let out = std.bytes.Bytes.with_capacity(mod_path.len() + version.len() + 20)
+            out.push_str("pkg:golang/")
+            let segs = ns.split("/")
+            for idx in 0..segs.len() {
+                if idx > 0 { out.push_byte('/') }
+                let seg_purl = redline_core.shared.format_purl("x", .None, segs[idx], "")
+                // `pkg:x/<encoded>` -> strip 6-byte `"pkg:x/"`
+                let enc_v: view str = seg_purl[6..seg_purl.len()]
+                out.push_str(enc_v.to_owned())
+            }
+            out.push_byte('/')
+            let tail_v: view str = base[11..base.len()]
+            out.push_str(tail_v.to_owned())
+            out.to_str() ?? base
+        }
+        .None => redline_core.shared.format_purl("golang", .None, leaf, version)
+    }
+}
+
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: Option<u64> = .None
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\r'
+        if is_ws {
+            if start is .Some(st) {
+                let sv: view str = s[st..i]
+                out.push(sv.to_owned())
+                start = .None
+            }
+        } else if start.is_none() {
+            start = .Some(i)
+        }
+    }
+    if start is .Some(st) {
+        let sv: view str = s[st..s.len()]
+        out.push(sv.to_owned())
+    }
+    out
+}
+
+priv fn strip_go_quotes(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        let sv: view str = s[1..s.len() - 1]
+        return sv.to_owned()
+    }
+    s.clone()
+}
+
+pub fn parse_go_mod_or_sum(
+    rel_path: str,
+    raw: [u8],
+    max_bytes: u64,
+) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+    if raw.len() > max_bytes {
+        return .Err(redline_core.shared.Warning {
+            kind: .MalformedLockfile
+            path: rel_path.clone()
+            message: "Go lockfile (${raw.len()} bytes) exceeds max_bytes ($max_bytes)"
+        })
+    }
+    let text = match try std.text.from_utf8_slice(raw) {
+        .Ok(t) => t
+        .Err(_) => {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "Go lockfile contains invalid UTF-8"
+            })
+        }
+    }
+
+    let is_go_sum = rel_path == "go.sum" || rel_path.ends_with("/go.sum")
+    let deps_by_purl: Map<str, redline_core.shared.Dependency> = Map.new()
+
+    if is_go_sum {
+        for raw_line in text.lines() {
+            let line = raw_line.trim()
+            if line.is_empty() || line.starts_with("//") { continue }
+            let toks = split_ws_tokens(line)
+            if toks.len() < 3 {
+                return .Err(redline_core.shared.Warning {
+                    kind: .MalformedLockfile
+                    path: rel_path.clone()
+                    message: "malformed go.sum entry '$line'"
+                })
+            }
+            let mod_path = toks[0].clone()
+            let ver_raw = toks[1].clone()
+            if ver_raw.ends_with("/go.mod") { continue }
+            let purl = format_go_purl(mod_path, ver_raw)
+            deps_by_purl.insert(purl.clone(), redline_core.shared.Dependency {
+                ecosystem: "go"
+                name: mod_path
+                version: ver_raw
+                purl
+                direct: false
+                license: ""
+                lockfile_path: rel_path.clone()
+            })
+        }
+    } else {
+        let in_require_block = false
+        let in_other_paren_block = false
+        let saw_module_or_require = false
+
+        for raw_line in text.lines() {
+            let trimmed_full = raw_line.trim()
+            if trimmed_full.is_empty() || trimmed_full.starts_with("//") {
+                continue
+            }
+            let is_indirect = trimmed_full.contains("// indirect")
+            let code_part: str = match try trimmed_full.find("//") {
+                .Ok(cp) => {
+                    let cv: view str = trimmed_full[0..cp]
+                    cv.trim()
+                }
+                .Err(_) => trimmed_full
+            }
+            if code_part.is_empty() { continue }
+
+            if code_part == ")" {
+                in_require_block = false
+                in_other_paren_block = false
+                continue
+            }
+            if in_other_paren_block {
+                continue
+            }
+            if in_require_block {
+                let toks = split_ws_tokens(code_part)
+                if toks.len() >= 2 {
+                    let mod_path = strip_go_quotes(toks[0])
+                    let ver = toks[1].clone()
+                    let purl = format_go_purl(mod_path, ver)
+                    deps_by_purl.insert(purl.clone(), redline_core.shared.Dependency {
+                        ecosystem: "go"
+                        name: mod_path
+                        version: ver
+                        purl
+                        direct: !is_indirect
+                        license: ""
+                        lockfile_path: rel_path.clone()
+                    })
+                }
+                continue
+            }
+
+            let toks = split_ws_tokens(code_part)
+            if toks.is_empty() { continue }
+            let kw = toks[0]
+            if kw == "module" || kw == "go" || kw == "toolchain" {
+                saw_module_or_require = true
+                continue
+            }
+            if kw == "require" {
+                saw_module_or_require = true
+                if toks.len() >= 2 && toks[1] == "(" {
+                    in_require_block = true
+                } else if toks.len() >= 3 {
+                    let mod_path = strip_go_quotes(toks[1])
+                    let ver = toks[2].clone()
+                    let purl = format_go_purl(mod_path, ver)
+                    deps_by_purl.insert(purl.clone(), redline_core.shared.Dependency {
+                        ecosystem: "go"
+                        name: mod_path
+                        version: ver
+                        purl
+                        direct: !is_indirect
+                        license: ""
+                        lockfile_path: rel_path.clone()
+                    })
+                }
+                continue
+            }
+            if kw == "replace" || kw == "exclude" || kw == "retract" {
+                saw_module_or_require = true
+                if toks.len() >= 2 && toks[1] == "(" {
+                    in_other_paren_block = true
+                }
+                continue
+            }
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "unexpected go.mod directive '$kw'"
+            })
+        }
+
+        if !saw_module_or_require && !text.trim().is_empty() {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "go.mod missing module directive"
+            })
+        }
+    }
+
+    let list: Vec<redline_core.shared.Dependency> = []
+    for k in deps_by_purl.keys_view() {
+        if deps_by_purl.lookup(k) is .Some(d) { list.push(d) }
+    }
+    list.sort_by { a, b => redline_core.shared.Dependency.cmp_canonical(a, b) }
+    .Ok(list)
+}
+
+impl redline_core.shared.LockfileParser for GoLockfileParser {
+    fn ecosystem(parser: Self) -> str {
+        let _ = parser
+        "go"
+    }
+
+    fn matches_path(parser: Self, rel_path: str) -> bool {
+        let _ = parser
+        rel_path == "go.mod"
+            || rel_path.ends_with("/go.mod")
+            || rel_path == "go.sum"
+            || rel_path.ends_with("/go.sum")
+    }
+
+    fn parse_lockfile(
+        parser: Self,
+        rel_path: str,
+        raw: [u8],
+        max_bytes: u64,
+    ) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+        let _ = parser
+        parse_go_mod_or_sum(rel_path, raw, max_bytes)
+    }
+}

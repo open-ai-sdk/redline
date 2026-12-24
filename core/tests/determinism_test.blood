@@ -1,0 +1,347 @@
+/// Phase 2 verification suite: Canonical IR, iterative explicit-stack Pratt parser (5,000 nesting),
+/// binary/invalid-UTF8/size guards, canonical fingerprint stability & occurrence disambiguation,
+/// `SourceSnippet` line/byte clamping, UTF-8/CRLF `LineIndex`, `SemanticBinder` shadowing,
+/// `SyntaxTable` Go/Rust hooks, strict `deny_unknown_fields` TOML config, suppressions, and
+/// shuffled-input byte-identical report determinism.
+namespace redline_core.tests
+
+test "5000 nested parentheses hit nesting limit cleanly without stack overflow" {
+    let deep = std.bytes.Bytes.with_capacity(10_010)
+    for _ in 0..5_000u64 { deep.push_byte('(') }
+    deep.push_byte('x')
+    for _ in 0..5_000u64 { deep.push_byte(')') }
+    let src = deep.to_str()?
+
+    let tokens = redline_core.domain.tokenize_source(
+        src,
+        redline_core.domain.LexerOptions.for_lang(.TS),
+    )
+    let arena = redline_core.domain.IrArena.new(.TS)
+    let guards = redline_core.domain.ResourceGuards {
+        max_file_bytes: 1_048_576
+        max_nesting_depth: 128
+        file_timeout_ns: 2_000_000_000
+        max_parse_steps: 500_000
+    }
+    let budget = redline_core.domain.AnalysisBudget.new("src/deep.ts", guards)
+    let parsed = redline_core.domain.parse_pratt_expr(src, tokens.view_of(), 0, mut arena, mut budget)
+
+    let incomplete_files: u64 = match parsed {
+        .Ok(_) => 0
+        .Err(warn) => {
+            assert warn.kind == .NestingLimitExceeded
+            assert warn.path == "src/deep.ts"
+            1
+        }
+    }
+    assert incomplete_files == 1
+}
+
+test "pratt parser builds operator precedence, member calls, and iterative DFS/BFS walks" {
+    let src = "!user.profile.check(1 + 2 * 3, 4)"
+    let tokens = redline_core.domain.tokenize_source(
+        src,
+        redline_core.domain.LexerOptions.for_lang(.TS),
+    )
+    let arena = redline_core.domain.IrArena.new(.TS)
+    let budget = redline_core.domain.AnalysisBudget.new(
+        "src/expr.ts",
+        redline_core.domain.ResourceGuards.standard(),
+    )
+    let res = redline_core.domain.parse_pratt_expr(src, tokens.view_of(), 0, mut arena, mut budget)
+    let .Ok((root, _)) = res else {
+        assert false
+        return
+    }
+    arena.set_root(root)
+    let root_node = arena.node(root) ?? fail std.NotFound {}
+    assert root_node.kind == .UnaryExpr
+
+    let dfs = arena.walk_dfs(root, { _, _ => true })
+    let bfs = arena.walk_bfs(root)
+    assert dfs.len() == arena.len()
+    assert bfs.len() == arena.len()
+}
+
+test "binary, invalid UTF-8, and oversized files return structured warnings without panicking" {
+    let guards = redline_core.domain.ResourceGuards {
+        max_file_bytes: 32
+        max_nesting_depth: 64
+        file_timeout_ns: 1_000_000_000
+        max_parse_steps: 10_000
+    }
+
+    let big = Vec.filled<u8>(64, 'a')
+    match redline_core.domain.validate_source_bytes("a.ts", big.view_of(), guards) {
+        .Ok(_) => assert false
+        .Err(w) => assert w.kind == .OversizedFile
+    }
+
+    let bin_bytes: [u8; 5] = ['a', 'b', 0, 'c', 'd']
+    match redline_core.domain.validate_source_bytes("b.bin", bin_bytes, guards) {
+        .Ok(_) => assert false
+        .Err(w) => assert w.kind == .BinaryFile
+    }
+
+    let bad_utf8: [u8; 4] = ['o', 'k', 0xff, 0xfe]
+    match redline_core.domain.validate_source_bytes("c.ts", bad_utf8, guards) {
+        .Ok(_) => assert false
+        .Err(w) => assert w.kind == .InvalidUtf8
+    }
+}
+
+priv fn make_eval_issue(ln: u32) -> redline_core.shared.Issue {
+    redline_core.shared.Issue {
+        rule_id: "ts/no-eval"
+        severity: .Critical
+        category: .Vulnerability
+        status: .Open
+        message: "Avoid eval()"
+        path: "src/app.ts"
+        line: ln
+        col: 5
+        end_line: ln
+        end_col: 16
+        effort_minutes: 15
+        is_new: true
+        fingerprint: ""
+        snippet: redline_core.shared.SourceSnippet.empty()
+        taint_steps: []
+    }
+}
+
+test "blank-line shift preserves fingerprint while duplicate issues get distinct occurrence_index" {
+    let src_v1 = """
+fn run(input) {
+    eval(input)
+    eval(input)
+}
+"""
+    let src_v2 = """
+
+// added header comment and blank line above!
+fn run(input) {
+        eval( input ) // re-indented with trailing comment
+    eval(input)
+}
+"""
+    let lines_v1 = src_v1.lines()
+    let lines_v2 = src_v2.lines()
+
+    let issues_v1: Vec<redline_core.shared.Issue> = [make_eval_issue(2), make_eval_issue(3)]
+    redline_core.shared.assign_fingerprints(lines_v1.view_of(), mut issues_v1)
+    assert issues_v1[0].fingerprint.len() == 64
+    // Two identical issues in the same function MUST have distinct occurrence_index fingerprints!
+    assert issues_v1[0].fingerprint != issues_v1[1].fingerprint
+
+    let issues_v2: Vec<redline_core.shared.Issue> = [make_eval_issue(4), make_eval_issue(5)]
+    redline_core.shared.assign_fingerprints(lines_v2.view_of(), mut issues_v2)
+    // Shifting lines down, changing whitespace, and adding trailing `//` comment preserve fingerprints!
+    assert issues_v1[0].fingerprint == issues_v2[0].fingerprint
+    assert issues_v1[1].fingerprint == issues_v2[1].fingerprint
+}
+
+test "LineIndex maps byte offsets across LF, CRLF, and multi-byte UTF-8 scalars accurately" {
+    let text = "let a = 1\r\nxin chào = 2\n🚀z\n"
+    let idx = redline_core.domain.LineIndex.new(text)
+    assert idx.line_count() == 3
+
+    let (l1, c1) = idx.line_col(0)
+    assert l1 == 1 && c1 == 1
+
+    // Find `= 2` after multi-byte `à` (`0xc3 0xa0`, 2 bytes, 1 UTF-8 scalar).
+    let eq2_byte = text.find("= 2")?
+    let (l2, c2) = idx.line_col(eq2_byte)
+    assert l2 == 2
+    // "xin chào " is 9 Unicode scalars, so '=' is column 10!
+    assert c2 == 10
+
+    // Find `z` right after 4-byte emoji `🚀` on line 3: `z` is scalar column 2!
+    let z_byte = text.find("z")?
+    let (l3, c3) = idx.line_col(z_byte)
+    assert l3 == 3 && c3 == 2
+}
+
+test "SourceSnippet caps 100-line and minified inputs at 11 lines and 2048 bytes" {
+    let many = std.bytes.Bytes.new()
+    for i in 1..=100u64 {
+        many.push_str("const line_")
+        many.push_u64(i)
+        many.push_str(" = 42;\n")
+    }
+    let src_many = many.to_str()?
+    let snip1 = redline_core.shared.SourceSnippet.from_source(src_many, 50, 7, 50, 15)
+    assert snip1.lines.len() == 11
+    assert snip1.start_line == 45
+    assert snip1.highlight_ranges.len() == 1
+    assert snip1.highlight_ranges[0].line == 50
+
+    // Single 8 KiB minified line is truncated cleanly at <= 2048 UTF-8 bytes with clamped highlight.
+    let minified = Vec.filled<u8>(8192, 'x')
+    let min_str = std.text.from_utf8(minified)?
+    let snip2 = redline_core.shared.SourceSnippet.from_source(min_str, 1, 5000, 1, 6000)
+    assert snip2.truncated
+    assert snip2.lines.len() == 1
+    assert snip2.lines[0].len() <= redline_core.shared.SNIPPET_MAX_BYTES
+    assert snip2.highlight_ranges[0].end_col <= (redline_core.shared.SNIPPET_MAX_BYTES + 1).to_u32()
+}
+
+test "SemanticModel resolves lexical scopes and tracks inner variable shadowing" {
+    let arena = redline_core.domain.IrArena.new(.TS)
+    let root = arena.alloc(.SourceFile, 0, 100, [])
+    let fn_node = arena.alloc(.FunctionDecl, 0, 100, [])
+    let blk_node = arena.alloc(.Block, 20, 80, [])
+    let outer_decl = arena.alloc(.VarDecl, 5, 15, [])
+    let inner_decl = arena.alloc(.VarDecl, 25, 35, [])
+    let inner_ref = arena.alloc(.Ident, 40, 41, [])
+    let outer_ref = arena.alloc(.Ident, 85, 86, [])
+
+    let sem = redline_core.domain.SemanticModel.new(root)
+    let fn_scope = sem.push_scope(.Function, redline_core.domain.ScopeId { idx: 0 }, fn_node)
+    let outer_x = sem.declare(fn_scope, "x", .Var, outer_decl, .Unknown, false, .None)
+    assert outer_x.idx == 0
+
+    let blk_scope = sem.push_scope(.Block, fn_scope, blk_node)
+    let inner_x = sem.declare(blk_scope, "x", .Var, inner_decl, .Primitive("string"), false, .None)
+    assert inner_x.idx == 1
+    assert sem.symbols[1].shadows == .Some(outer_x)
+
+    assert sem.record_ref(blk_scope, inner_ref, "x", false) == .Some(inner_x)
+    assert sem.record_ref(fn_scope, outer_ref, "x", false) == .Some(outer_x)
+}
+
+test "SyntaxTable hooks distinguish Go grouped parameters and Rust unconditional loop complexity" {
+    let go_syn = redline_core.shared.syntax_table_for(.Go)
+    // Go `func add(a, b, c int)` -> 1 grouped Param node with `grouped_arity = 3` -> counts 3!
+    assert go_syn.count_param_node(3, false) == 3
+
+    let rs_syn = redline_core.shared.syntax_table_for(.Rust)
+    // Rust `&self` receiver skipped; `loop` adds (0 cyclomatic, 1 + depth cognitive).
+    assert rs_syn.count_param_node(1, true) == 0
+    assert rs_syn.complexity_delta(.LoopStmt, 2, false) == (0, 3)
+    // Rust wildcard `_ =>` arm still counts +1 cyclomatic (`wildcard_arm_is_default == false`).
+    assert rs_syn.complexity_delta(.MatchArm, 0, true) == (1, 0)
+
+    // Purl formatting encodes scoped npm packages cleanly.
+    assert redline_core.shared.format_purl("npm", .Some("@tanstack"), "solid-router", "1.120.0")
+        == "pkg:npm/%40tanstack/solid-router@1.120.0"
+}
+
+test "config parser enforces deny_unknown_fields and suppressions filter matching rules" {
+    let good_toml = """
+[scan]
+max_file_bytes = 524288
+fail_on_incomplete = true
+
+[thresholds]
+parameters = 6
+"""
+    let cfg = redline_core.domain.parse_scan_config(good_toml)?
+    assert cfg.max_file_bytes == 524_288
+    assert cfg.fail_on_incomplete
+    assert cfg.max_parameters == 6
+
+    let bad_toml = """
+[scan]
+unknown_knob = 123
+"""
+    match try redline_core.domain.parse_scan_config(bad_toml) {
+        .Ok(_) => assert false
+        .Err(err) => assert err == redline_core.domain.ConfigError.UnknownField { key: "scan.unknown_knob" }
+    }
+
+    let sup_src = """
+const a = eval(x) // redline-ignore ts/no-eval -- legacy migration
+// redline-ignore-next-line ts/no-debugger
+debugger
+const b = eval(y)
+"""
+    let sup = redline_core.domain.parse_suppressions(sup_src)
+    assert sup.is_suppressed(1, "ts/no-eval")
+    assert !sup.is_suppressed(1, "ts/other-rule")
+    assert sup.is_suppressed(3, "ts/no-debugger")
+    assert !sup.is_suppressed(4, "ts/no-eval")
+}
+
+test "shuffled issue, warning, metric, and dependency insertion produces byte-identical Report JSON" {
+    let i_a = redline_core.shared.Issue {
+        rule_id: "ts/no-eval"
+        severity: .Critical
+        category: .Vulnerability
+        status: .Open
+        message: "Avoid eval"
+        path: "src/a.ts"
+        line: 10
+        col: 3
+        end_line: 10
+        end_col: 10
+        effort_minutes: 15
+        is_new: true
+        fingerprint: "aaaa"
+        snippet: redline_core.shared.SourceSnippet.empty()
+        taint_steps: []
+    }
+    let i_b = redline_core.shared.Issue {
+        rule_id: "ts/no-var"
+        severity: .Minor
+        category: .CodeSmell
+        status: .Open
+        message: "Use let or const"
+        path: "src/b.ts"
+        line: 2
+        col: 1
+        end_line: 2
+        end_col: 8
+        effort_minutes: 5
+        is_new: false
+        fingerprint: "bbbb"
+        snippet: redline_core.shared.SourceSnippet.empty()
+        taint_steps: []
+    }
+    let w1 = redline_core.shared.Warning { kind: .BinaryFile, path: "assets/logo.png", message: "binary" }
+    let w2 = redline_core.shared.Warning { kind: .OversizedFile, path: "vendor/bundle.js", message: "too big" }
+    let m1 = redline_core.shared.MetricValue { metric: .Files, value_scaled_100: 200 }
+    let m2 = redline_core.shared.MetricValue { metric: .Issues, value_scaled_100: 200 }
+    let d1 = redline_core.shared.Dependency {
+        ecosystem: "npm", name: "a", version: "1.0.0", purl: "pkg:npm/a@1.0.0",
+        direct: true, license: "MIT", lockfile_path: "package-lock.json",
+    }
+    let d2 = redline_core.shared.Dependency {
+        ecosystem: "npm", name: "b", version: "2.0.0", purl: "pkg:npm/b@2.0.0",
+        direct: false, license: "Apache-2.0", lockfile_path: "package-lock.json",
+    }
+
+    let r1 = redline_core.shared.Report {
+        schema_version: 1
+        redline_version: "0.1.0"
+        files_scanned: 2
+        incomplete_files: 2
+        skipped_files: 2
+        worker_crashes: 0
+        issues: [i_a.clone(), i_b.clone()]
+        warnings: [w1.clone(), w2.clone()]
+        metrics: [m1, m2]
+        dependencies: [d1.clone(), d2.clone()]
+        gate: redline_core.shared.GateVerdict { state: .Partial, failed_conditions: [] }
+    }
+    let r2 = redline_core.shared.Report {
+        schema_version: 1
+        redline_version: "0.1.0"
+        files_scanned: 2
+        incomplete_files: 2
+        skipped_files: 2
+        worker_crashes: 0
+        issues: [i_b, i_a]
+        warnings: [w2, w1]
+        metrics: [m2, m1]
+        dependencies: [d2, d1]
+        gate: redline_core.shared.GateVerdict { state: .Partial, failed_conditions: [] }
+    }
+
+    r1.canonicalize()
+    r2.canonicalize()
+    let json1 = std.json.encode(r1)
+    let json2 = std.json.encode(r2)
+    assert json1 == json2
+    assert redline_core.shared.fnv1a_str(json1) == redline_core.shared.fnv1a_str(json2)
+}

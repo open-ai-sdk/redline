@@ -1,0 +1,141 @@
+/// Dart cross-file library, `import`, & `part` resolver (`taint/resolvers/dart`).
+///
+/// Resolves:
+/// 1. Prefixed imports `import 'repo.dart' as repo;` / `import 'package:app/src/repo.dart' as repo;`
+///    on `repo.saveOrder(...)`.
+/// 2. Unprefixed imports `import 'service.dart';` / `import 'package:app/service.dart';` and `part 'helper.dart';`
+///    on top-level functions & class methods (respecting Dart's `_` library-privacy rule).
+namespace redline_core.domain.taint.resolvers.dart
+
+priv fn strip_dart_uri_quotes(raw_uri: str) -> str {
+    let t = raw_uri.trim()
+    if t.len() >= 2 && (t.byte(0) == '\'' || t.byte(0) == '"') && t.byte(t.len() - 1) == t.byte(0) {
+        let v: view str = t[1..t.len() - 1]
+        return v.to_owned()
+    }
+    t
+}
+
+/// Resolves a Dart import URI (`'../repo/db.dart'`, `'service.dart'`, or `'package:acme/repo/db.dart'`)
+/// to a project-relative path or suffix that can match `candidate.file_path`.
+pub fn dart_uri_matches_file(caller_rel_path: str, raw_uri: str, cand_rel_path: str) -> bool {
+    let uri = strip_dart_uri_quotes(raw_uri)
+    if uri.is_empty() || uri.starts_with("dart:") {
+        return false
+    }
+    let clean_cand = cand_rel_path.replace("\\", "/")
+    if uri.starts_with("package:") {
+        // `package:pkg_name/sub/path.dart` -> matches `lib/sub/path.dart` or suffix `/sub/path.dart`!
+        let rest_v: view str = uri[8..uri.len()]
+        if (try rest_v.find("/")) is .Ok(sl) {
+            let sub_v: view str = rest_v[sl + 1..rest_v.len()]
+            let sub = sub_v.to_owned()
+            return clean_cand == "lib/$sub"
+                || clean_cand.ends_with("/lib/$sub")
+                || clean_cand == sub
+                || clean_cand.ends_with("/$sub")
+        }
+        return false
+    }
+
+    // Relative URI from `dirname(caller_rel_path)`
+    let clean_caller = caller_rel_path.replace("\\", "/")
+    let parts = clean_caller.split("/")
+    let stack: Vec<str> = []
+    if parts.len() > 1 {
+        for i in 0..(parts.len() - 1) {
+            if !parts[i].is_empty() { stack.push(parts[i].clone()) }
+        }
+    }
+    for seg in uri.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            let _ = try stack.pop()
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    let resolved = std.text.join(stack, "/")
+    clean_cand == resolved
+}
+
+pub fn resolve_dart_callee(
+    caller_rel_path: str,
+    imports: [redline_core.domain.taint.ImportBindingFact],
+    callee_name: str,
+    arity: u32,
+    summaries: [redline_core.domain.taint.FunctionTaintSummary],
+) -> Option<u64> {
+    let clean = callee_name.trim()
+    if clean.is_empty() { return .None }
+
+    // 1. Prefixed import `prefix.func(...)` or receiver method `repo.save(...)`
+    if (try clean.find(".")) is .Ok(dp) {
+        let lhs_v: view str = clean[0..dp]
+        let rhs_v: view str = clean[dp + 1..clean.len()]
+        if rhs_v.contains(".") { return .None }
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+        if rhs.starts_with("_") { return .None }
+
+        for imp in imports {
+            if imp.local_name == lhs {
+                let matched: Option<u64> = .None
+                for idx in 0..summaries.len() {
+                    let s = summaries[idx]
+                    if !(s.lang is .Dart) || s.file_path == caller_rel_path { continue }
+                    if !s.receiver_type.is_empty() { continue }
+                    if s.fn_name == rhs && s.arity == arity
+                        && dart_uri_matches_file(caller_rel_path, imp.module_spec, s.file_path) {
+                        if matched.is_some() { return .None }
+                        matched = .Some(idx)
+                    }
+                }
+                return matched
+            }
+        }
+
+        // Receiver/static method on a class imported without prefix
+        let matched: Option<u64> = .None
+        for idx in 0..summaries.len() {
+            let s = summaries[idx]
+            if !(s.lang is .Dart) || s.file_path == caller_rel_path { continue }
+            if s.receiver_type.is_empty() || s.fn_name != rhs || s.arity != arity { continue }
+            let imported_ok = ({
+                let ok = false
+                for imp in imports {
+                    if imp.local_name.is_empty() && dart_uri_matches_file(caller_rel_path, imp.module_spec, s.file_path) {
+                        ok = true
+                        break
+                    }
+                }
+                ok
+            })
+            if imported_ok {
+                if matched.is_some() { return .None }
+                matched = .Some(idx)
+            }
+        }
+        return matched
+    }
+
+    // 2. Unprefixed `func(...)` across unprefixed `import '...'` or `part '...'`
+    let matched: Option<u64> = .None
+    for idx in 0..summaries.len() {
+        let s = summaries[idx]
+        if !(s.lang is .Dart) || s.file_path == caller_rel_path { continue }
+        if !s.receiver_type.is_empty() { continue }
+        if s.fn_name != clean || s.arity != arity { continue }
+        for imp in imports {
+            if imp.local_name.is_empty() && dart_uri_matches_file(caller_rel_path, imp.module_spec, s.file_path) {
+                let is_part = imp.imported_symbol == "part"
+                if is_part || !clean.starts_with("_") {
+                    if matched.is_some() { return .None }
+                    matched = .Some(idx)
+                    break
+                }
+            }
+        }
+    }
+    matched
+}

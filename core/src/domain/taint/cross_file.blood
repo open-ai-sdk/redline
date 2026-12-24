@@ -1,0 +1,623 @@
+/// Canonically sorted bounded fixed-point cross-file taint propagation (`taint/cross_file`, ADR-0027 T4).
+///
+/// Properties:
+/// 1. **Bounded termination:** capped at `MAX_TAINT_FIXED_POINT_ITERS` iterations and `MAX_TAINT_WITNESS_HOPS`
+///    witness steps, rejecting cyclic witness paths (`visited_fns`) so mutually recursive functions
+///    (`a -> b -> a`) terminate cleanly with zero infinite loops.
+/// 2. **Deterministic shortest-witness-path tie-breaking:** when diamond or cyclic call graphs offer
+///    multiple flows to the same `(fn_id, param_idx, sink_kind)` or `(fn_id, param_idx) -> return`,
+///    only a witness strictly better under `(steps.len(), canonical_witness_key(steps))` replaces the
+///    incumbent — guaranteeing 100% deterministic output independent of thread or map order.
+/// 3. **Multi-file `TaintStep[]` with `SourceSnippet`:** every hop carries its own root-relative
+///    `file_path`, 1-indexed span, and bounded `SourceSnippet`.
+namespace redline_core.domain.taint
+
+pub const MAX_TAINT_FIXED_POINT_ITERS: u32 = 16
+pub const MAX_TAINT_WITNESS_HOPS: u64 = 12
+
+@derive(Eq, Show)
+pub struct DerivedSinkWitness {
+    pub sink_kind: SinkKind
+    pub sink_callee: str
+    pub steps: Vec<redline_core.shared.TaintStep>
+    pub visited_fns: Vec<u64>
+    pub sort_key: str
+}
+
+@derive(Eq, Show)
+pub struct DerivedReturnWitness {
+    pub steps: Vec<redline_core.shared.TaintStep>
+    pub visited_fns: Vec<u64>
+    pub sort_key: str
+}
+
+@derive(Eq, Show)
+pub struct DerivedFreshSourceWitness {
+    pub label: str
+    pub steps: Vec<redline_core.shared.TaintStep>
+    pub visited_fns: Vec<u64>
+    pub sort_key: str
+}
+
+pub fn canonical_witness_key(steps: [redline_core.shared.TaintStep]) -> str {
+    let buf = std.bytes.Bytes.new()
+    for st in steps {
+        buf.push_str("${st.file_path}:${st.line}:${st.col}:${st.kind}:${st.message}|")
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn is_strictly_better_witness(
+    cand_len: u64,
+    cand_key: str,
+    cur_len: u64,
+    cur_key: str,
+) -> bool {
+    if cand_len < cur_len { return true }
+    if cand_len > cur_len { return false }
+    cand_key.cmp(cur_key) is .Less
+}
+
+priv fn steps_cross_multiple_files(steps: [redline_core.shared.TaintStep]) -> bool {
+    if steps.len() < 2 { return false }
+    let first_p = steps[0].file_path
+    for i in 1..steps.len() {
+        if steps[i].file_path != first_p {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_param_entry_step(sum: FunctionTaintSummary, param_idx: u32) -> redline_core.shared.TaintStep {
+    redline_core.shared.TaintStep {
+        file_path: sum.file_path.clone()
+        line: sum.decl_line
+        col: sum.decl_col
+        end_line: sum.decl_line
+        end_col: sum.decl_col + sum.fn_name.len().to_u32()
+        kind: "propagation"
+        message: "received by `${sum.fn_name}()` parameter #${param_idx + 1}"
+        snippet: sum.decl_snippet.clone()
+    }
+}
+
+/// Executes cross-file taint summary propagation over `index`, returning canonically sorted &
+/// fingerprinted cross-file `Issue`s.
+pub fn propagate_cross_file_taint(index: ProjectTaintIndex) -> Vec<redline_core.shared.Issue> {
+    if index.summaries.is_empty() && index.files.is_empty() {
+        return []
+    }
+
+    // Map keys: `"$fn_idx:$param_idx:${sink_kind.rule_suffix()}"` -> `DerivedSinkWitness`
+    let sink_table: Map<str, DerivedSinkWitness> = Map.new()
+    // Map keys: `"$fn_idx:$param_idx"` -> `DerivedReturnWitness`
+    let ret_table: Map<str, DerivedReturnWitness> = Map.new()
+    // Map keys: `fn_idx` -> `DerivedFreshSourceWitness`
+    let fresh_table: Map<u64, DerivedFreshSourceWitness> = Map.new()
+
+    // Seed direct intra-function facts on every indexed function summary in canonical order `0..N`
+    for fn_idx in 0..index.summaries.len() {
+        let sum = index.summaries[fn_idx]
+
+        for p_ret in sum.param_to_return {
+            let entry_st = make_param_entry_step(sum, p_ret)
+            let st_list: Vec<redline_core.shared.TaintStep> = [entry_st]
+            let skey = canonical_witness_key(st_list.view_of())
+            let rkey = "$fn_idx:$p_ret"
+            if ret_table.get_view(rkey) is .Some(prev) {
+                if !is_strictly_better_witness(st_list.len(), skey, prev.steps.len(), prev.sort_key) {
+                    continue
+                }
+            }
+            ret_table.insert(rkey, DerivedReturnWitness {
+                steps: st_list
+                visited_fns: [fn_idx]
+                sort_key: skey
+            })
+        }
+
+        for ps in sum.param_to_sinks {
+            let entry_st = make_param_entry_step(sum, ps.param_index)
+            let sink_st = redline_core.shared.TaintStep {
+                file_path: sum.file_path.clone()
+                line: ps.sink_line
+                col: ps.sink_col
+                end_line: ps.sink_end_line
+                end_col: ps.sink_end_col
+                kind: "sink"
+                message: "reaches ${ps.sink_kind.label()} `${ps.sink_callee}()` in `${sum.fn_name}()`"
+                snippet: ps.sink_snippet.clone()
+            }
+            let st_list: Vec<redline_core.shared.TaintStep> = [entry_st, sink_st]
+            let skey = canonical_witness_key(st_list.view_of())
+            let mkey = "$fn_idx:${ps.param_index}:${ps.sink_kind.rule_suffix()}"
+            if sink_table.get_view(mkey) is .Some(prev) {
+                if !is_strictly_better_witness(st_list.len(), skey, prev.steps.len(), prev.sort_key) {
+                    continue
+                }
+            }
+            sink_table.insert(mkey, DerivedSinkWitness {
+                sink_kind: ps.sink_kind
+                sink_callee: ps.sink_callee.clone()
+                steps: st_list
+                visited_fns: [fn_idx]
+                sort_key: skey
+            })
+        }
+
+        if sum.returns_fresh_source is .Some(flbl) {
+            let fst = redline_core.shared.TaintStep {
+                file_path: sum.file_path.clone()
+                line: sum.decl_line
+                col: sum.decl_col
+                end_line: sum.decl_line
+                end_col: sum.decl_col + sum.fn_name.len().to_u32()
+                kind: "source"
+                message: "`${sum.fn_name}()` returns $flbl"
+                snippet: sum.decl_snippet.clone()
+            }
+            let st_list: Vec<redline_core.shared.TaintStep> = [fst]
+            let skey = canonical_witness_key(st_list.view_of())
+            fresh_table.insert(fn_idx, DerivedFreshSourceWitness {
+                label: flbl.clone()
+                steps: st_list
+                visited_fns: [fn_idx]
+                sort_key: skey
+            })
+        }
+    }
+
+    let all_sink_kinds: [SinkKind; 7] = [.Sql, .Command, .Path, .Xss, .Ssrf, .Redirect, .CodeExec]
+
+    // Canonically sorted bounded fixed-point iteration (`0..MAX_TAINT_FIXED_POINT_ITERS`)
+    let iter: u32 = 0
+    while iter < MAX_TAINT_FIXED_POINT_ITERS {
+        iter += 1
+        let changed = false
+
+        for fn_idx in 0..index.summaries.len() {
+            let sum = index.summaries[fn_idx]
+
+            // A. Propagate `param -> callee_arg` + `callee_arg -> sink` => `param -> sink`
+            for edge in sum.param_to_calls {
+                let .Some(callee_idx) = index.resolve_cross_file_call(
+                    sum.file_path,
+                    edge.callee_name,
+                    edge.callee_arity,
+                ) else { continue }
+                if callee_idx == fn_idx { continue }
+
+                for sk in all_sink_kinds {
+                    let callee_key = "$callee_idx:${edge.callee_arg_index}:${sk.rule_suffix()}"
+                    let .Some(callee_wit) = sink_table.lookup(callee_key) else { continue }
+                    if callee_wit.visited_fns.contains(fn_idx) { continue }
+
+                    let entry_st = make_param_entry_step(sum, edge.param_index)
+                    let hop_st = redline_core.shared.TaintStep {
+                        file_path: sum.file_path.clone()
+                        line: edge.call_line
+                        col: edge.call_col
+                        end_line: edge.call_end_line
+                        end_col: edge.call_end_col
+                        kind: "propagation"
+                        message: "forwarded to `${edge.callee_name}()`"
+                        snippet: edge.call_snippet.clone()
+                    }
+                    let combined: Vec<redline_core.shared.TaintStep> = [entry_st, hop_st]
+                    for cw_st in callee_wit.steps {
+                        combined.push(cw_st.clone())
+                    }
+                    if combined.len() > MAX_TAINT_WITNESS_HOPS { continue }
+
+                    let cand_key = canonical_witness_key(combined.view_of())
+                    let my_key = "$fn_idx:${edge.param_index}:${sk.rule_suffix()}"
+                    let should_update = match sink_table.get_view(my_key) {
+                        .Some(prev) => is_strictly_better_witness(combined.len(), cand_key, prev.steps.len(), prev.sort_key)
+                        .None => true
+                    }
+                    if should_update {
+                        let next_vis: Vec<u64> = [fn_idx]
+                        for vf in callee_wit.visited_fns { next_vis.push(vf) }
+                        sink_table.insert(my_key, DerivedSinkWitness {
+                            sink_kind: sk
+                            sink_callee: callee_wit.sink_callee
+                            steps: combined
+                            visited_fns: next_vis
+                            sort_key: cand_key
+                        })
+                        changed = true
+                    }
+                }
+            }
+
+            // B. Propagate `return callee(...)` => `param -> return` AND `returns_fresh_source`
+            for redge in sum.return_from_calls {
+                let .Some(callee_idx) = index.resolve_cross_file_call(
+                    sum.file_path,
+                    redge.callee_name,
+                    redge.callee_arity,
+                ) else { continue }
+                if callee_idx == fn_idx { continue }
+
+                // B1: `callee` returns fresh source -> `sum` returns fresh source
+                if fresh_table.lookup(callee_idx) is .Some(fwit) {
+                    if !fwit.visited_fns.contains(fn_idx) {
+                        let combined: Vec<redline_core.shared.TaintStep> = fwit.steps.clone()
+                        combined.push(redline_core.shared.TaintStep {
+                            file_path: sum.file_path.clone()
+                            line: redge.call_line
+                            col: redge.call_col
+                            end_line: redge.call_end_line
+                            end_col: redge.call_end_col
+                            kind: "propagation"
+                            message: "returned by `${sum.fn_name}()` via `${redge.callee_name}()`"
+                            snippet: redge.call_snippet.clone()
+                        })
+                        if combined.len() <= MAX_TAINT_WITNESS_HOPS {
+                            let cand_key = canonical_witness_key(combined.view_of())
+                            let better = match fresh_table.get_view(fn_idx) {
+                                .Some(prev) => is_strictly_better_witness(combined.len(), cand_key, prev.steps.len(), prev.sort_key)
+                                .None => true
+                            }
+                            if better {
+                                let nvis: Vec<u64> = [fn_idx]
+                                for vf in fwit.visited_fns { nvis.push(vf) }
+                                fresh_table.insert(fn_idx, DerivedFreshSourceWitness {
+                                    label: fwit.label
+                                    steps: combined
+                                    visited_fns: nvis
+                                    sort_key: cand_key
+                                })
+                                changed = true
+                            }
+                        }
+                    }
+                }
+
+                // B2: `callee` param `j -> return` and `redge.arg_to_caller_param[j] == p_caller`
+                for j in 0..redge.arg_to_caller_param.len() {
+                    let caller_p_i32 = redge.arg_to_caller_param[j]
+                    if caller_p_i32 < 0 { continue }
+                    let caller_p = caller_p_i32.to_u32()
+                    let cr_key = "$callee_idx:$j"
+                    let .Some(cr_wit) = ret_table.lookup(cr_key) else { continue }
+                    if cr_wit.visited_fns.contains(fn_idx) { continue }
+
+                    let entry_st = make_param_entry_step(sum, caller_p)
+                    let hop_st = redline_core.shared.TaintStep {
+                        file_path: sum.file_path.clone()
+                        line: redge.call_line
+                        col: redge.call_col
+                        end_line: redge.call_end_line
+                        end_col: redge.call_end_col
+                        kind: "propagation"
+                        message: "passed to `${redge.callee_name}()` and returned"
+                        snippet: redge.call_snippet.clone()
+                    }
+                    let combined: Vec<redline_core.shared.TaintStep> = [entry_st, hop_st]
+                    for cw_st in cr_wit.steps { combined.push(cw_st.clone()) }
+                    if combined.len() > MAX_TAINT_WITNESS_HOPS { continue }
+
+                    let cand_key = canonical_witness_key(combined.view_of())
+                    let my_rkey = "$fn_idx:$caller_p"
+                    let better = match ret_table.get_view(my_rkey) {
+                        .Some(prev) => is_strictly_better_witness(combined.len(), cand_key, prev.steps.len(), prev.sort_key)
+                        .None => true
+                    }
+                    if better {
+                        let nvis: Vec<u64> = [fn_idx]
+                        for vf in cr_wit.visited_fns { nvis.push(vf) }
+                        ret_table.insert(my_rkey, DerivedReturnWitness {
+                            steps: combined
+                            visited_fns: nvis
+                            sort_key: cand_key
+                        })
+                        changed = true
+                    }
+                }
+            }
+        }
+
+        if !changed {
+            break
+        }
+    }
+
+    // Materialize cross-file findings at every `CrossFileCallSite` in canonical file order!
+    let raw_findings: Vec<(redline_core.shared.Issue, str)> = []
+
+    for file_facts in index.files {
+        for site in file_facts.call_sites {
+            let .Some(callee_idx) = index.resolve_cross_file_call(
+                file_facts.rel_path,
+                site.callee_name,
+                site.arity,
+            ) else { continue }
+
+            // 1. Tainted argument at `site` -> `callee` transitive sink (`handler -> service -> repo`)
+            for targ in site.tainted_args {
+                for sk in all_sink_kinds {
+                    let skey = "$callee_idx:${targ.arg_index}:${sk.rule_suffix()}"
+                    let .Some(swit) = sink_table.lookup(skey) else { continue }
+                    let rule_id = sk.rule_id_for_lang(file_facts.lang)
+                    if file_facts.is_rule_blocked(site.call_line, rule_id) { continue }
+
+                    let full_steps: Vec<redline_core.shared.TaintStep> = targ.steps.clone()
+                    full_steps.push(redline_core.shared.TaintStep {
+                        file_path: file_facts.rel_path.clone()
+                        line: site.call_line
+                        col: site.call_col
+                        end_line: site.call_end_line
+                        end_col: site.call_end_col
+                        kind: "propagation"
+                        message: "passed across files to `${site.callee_name}()`"
+                        snippet: site.call_snippet.clone()
+                    })
+                    for st in swit.steps { full_steps.push(st.clone()) }
+                    if !steps_cross_multiple_files(full_steps.view_of()) { continue }
+
+                    let iss = redline_core.shared.Issue {
+                        rule_id
+                        severity: sk.severity()
+                        category: .Vulnerability
+                        status: .Open
+                        message: "Untrusted input (${targ.label}) flows across files via '${site.callee_name}()' into ${sk.label()} '${swit.sink_callee}()'."
+                        path: file_facts.rel_path.clone()
+                        line: site.call_line
+                        col: site.call_col
+                        end_line: site.call_end_line
+                        end_col: site.call_end_col
+                        effort_minutes: 30
+                        is_new: false
+                        fingerprint: ""
+                        snippet: site.call_snippet.clone()
+                        taint_steps: full_steps
+                    }
+                    raw_findings.push((iss, site.context_line_text.clone()))
+                }
+
+                // 2. Tainted argument at `site` -> `callee` return -> local sink in caller (`handler -> service -> handler`)
+                let rkey = "$callee_idx:${targ.arg_index}"
+                if ret_table.lookup(rkey) is .Some(rwit) {
+                    for lsu in site.result_to_local_sinks {
+                        let rule_id = lsu.sink_kind.rule_id_for_lang(file_facts.lang)
+                        if file_facts.is_rule_blocked(lsu.sink_line, rule_id) { continue }
+
+                        let full_steps: Vec<redline_core.shared.TaintStep> = targ.steps.clone()
+                        full_steps.push(redline_core.shared.TaintStep {
+                            file_path: file_facts.rel_path.clone()
+                            line: site.call_line
+                            col: site.call_col
+                            end_line: site.call_end_line
+                            end_col: site.call_end_col
+                            kind: "propagation"
+                            message: "passed across files to `${site.callee_name}()`"
+                            snippet: site.call_snippet.clone()
+                        })
+                        for st in rwit.steps { full_steps.push(st.clone()) }
+                        full_steps.push(redline_core.shared.TaintStep {
+                            file_path: file_facts.rel_path.clone()
+                            line: lsu.sink_line
+                            col: lsu.sink_col
+                            end_line: lsu.sink_end_line
+                            end_col: lsu.sink_end_col
+                            kind: "sink"
+                            message: "reaches ${lsu.sink_kind.label()} `${lsu.sink_callee}()`"
+                            snippet: lsu.sink_snippet.clone()
+                        })
+                        if !steps_cross_multiple_files(full_steps.view_of()) { continue }
+
+                        let iss = redline_core.shared.Issue {
+                            rule_id
+                            severity: lsu.sink_kind.severity()
+                            category: .Vulnerability
+                            status: .Open
+                            message: "Untrusted input (${targ.label}) returned from '${site.callee_name}()' flows into ${lsu.sink_kind.label()} '${lsu.sink_callee}()'."
+                            path: file_facts.rel_path.clone()
+                            line: lsu.sink_line
+                            col: lsu.sink_col
+                            end_line: lsu.sink_end_line
+                            end_col: lsu.sink_end_col
+                            effort_minutes: 30
+                            is_new: false
+                            fingerprint: ""
+                            snippet: lsu.sink_snippet.clone()
+                            taint_steps: full_steps
+                        }
+                        raw_findings.push((iss, lsu.context_line_text.clone()))
+                    }
+
+                    // 2b. Tainted argument -> `callee` return -> second cross-file call `next_callee` reaching sink!
+                    for ccu in site.result_to_calls {
+                        if index.resolve_cross_file_call(file_facts.rel_path, ccu.next_callee, ccu.next_arity) is .Some(next_idx) {
+                            for sk in all_sink_kinds {
+                                let ns_key = "$next_idx:${ccu.next_arg_index}:${sk.rule_suffix()}"
+                                let .Some(ns_wit) = sink_table.lookup(ns_key) else { continue }
+                                let rule_id = sk.rule_id_for_lang(file_facts.lang)
+                                if file_facts.is_rule_blocked(ccu.next_line, rule_id) { continue }
+
+                                let full_steps: Vec<redline_core.shared.TaintStep> = targ.steps.clone()
+                                for st in rwit.steps { full_steps.push(st.clone()) }
+                                full_steps.push(redline_core.shared.TaintStep {
+                                    file_path: file_facts.rel_path.clone()
+                                    line: ccu.next_line
+                                    col: ccu.next_col
+                                    end_line: ccu.next_end_line
+                                    end_col: ccu.next_end_col
+                                    kind: "propagation"
+                                    message: "passed across files to `${ccu.next_callee}()`"
+                                    snippet: ccu.next_snippet.clone()
+                                })
+                                for st in ns_wit.steps { full_steps.push(st.clone()) }
+                                if !steps_cross_multiple_files(full_steps.view_of()) { continue }
+
+                                let iss = redline_core.shared.Issue {
+                                    rule_id
+                                    severity: sk.severity()
+                                    category: .Vulnerability
+                                    status: .Open
+                                    message: "Untrusted input (${targ.label}) transformed by '${site.callee_name}()' flows via '${ccu.next_callee}()' into ${sk.label()} '${ns_wit.sink_callee}()'."
+                                    path: file_facts.rel_path.clone()
+                                    line: ccu.next_line
+                                    col: ccu.next_col
+                                    end_line: ccu.next_end_line
+                                    end_col: ccu.next_end_col
+                                    effort_minutes: 30
+                                    is_new: false
+                                    fingerprint: ""
+                                    snippet: ccu.next_snippet.clone()
+                                    taint_steps: full_steps
+                                }
+                                raw_findings.push((iss, ccu.context_line_text.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. `callee` returns a fresh source (`const id = extractId(req)`) -> local sink or chained cross-file sink!
+            if fresh_table.lookup(callee_idx) is .Some(fwit) {
+                for lsu in site.result_to_local_sinks {
+                    let rule_id = lsu.sink_kind.rule_id_for_lang(file_facts.lang)
+                    if file_facts.is_rule_blocked(lsu.sink_line, rule_id) { continue }
+
+                    let full_steps: Vec<redline_core.shared.TaintStep> = fwit.steps.clone()
+                    full_steps.push(redline_core.shared.TaintStep {
+                        file_path: file_facts.rel_path.clone()
+                        line: site.call_line
+                        col: site.call_col
+                        end_line: site.call_end_line
+                        end_col: site.call_end_col
+                        kind: "propagation"
+                        message: "received from `${site.callee_name}()`"
+                        snippet: site.call_snippet.clone()
+                    })
+                    full_steps.push(redline_core.shared.TaintStep {
+                        file_path: file_facts.rel_path.clone()
+                        line: lsu.sink_line
+                        col: lsu.sink_col
+                        end_line: lsu.sink_end_line
+                        end_col: lsu.sink_end_col
+                        kind: "sink"
+                        message: "reaches ${lsu.sink_kind.label()} `${lsu.sink_callee}()`"
+                        snippet: lsu.sink_snippet.clone()
+                    })
+                    if !steps_cross_multiple_files(full_steps.view_of()) { continue }
+
+                    let iss = redline_core.shared.Issue {
+                        rule_id
+                        severity: lsu.sink_kind.severity()
+                        category: .Vulnerability
+                        status: .Open
+                        message: "Untrusted input (${fwit.label}) from '${site.callee_name}()' flows into ${lsu.sink_kind.label()} '${lsu.sink_callee}()'."
+                        path: file_facts.rel_path.clone()
+                        line: lsu.sink_line
+                        col: lsu.sink_col
+                        end_line: lsu.sink_end_line
+                        end_col: lsu.sink_end_col
+                        effort_minutes: 30
+                        is_new: false
+                        fingerprint: ""
+                        snippet: lsu.sink_snippet.clone()
+                        taint_steps: full_steps
+                    }
+                    raw_findings.push((iss, lsu.context_line_text.clone()))
+                }
+
+                for ccu in site.result_to_calls {
+                    if index.resolve_cross_file_call(file_facts.rel_path, ccu.next_callee, ccu.next_arity) is .Some(next_idx) {
+                        for sk in all_sink_kinds {
+                            let ns_key = "$next_idx:${ccu.next_arg_index}:${sk.rule_suffix()}"
+                            let .Some(ns_wit) = sink_table.lookup(ns_key) else { continue }
+                            let rule_id = sk.rule_id_for_lang(file_facts.lang)
+                            if file_facts.is_rule_blocked(ccu.next_line, rule_id) { continue }
+
+                            let full_steps: Vec<redline_core.shared.TaintStep> = fwit.steps.clone()
+                            full_steps.push(redline_core.shared.TaintStep {
+                                file_path: file_facts.rel_path.clone()
+                                line: ccu.next_line
+                                col: ccu.next_col
+                                end_line: ccu.next_end_line
+                                end_col: ccu.next_end_col
+                                kind: "propagation"
+                                message: "passed across files to `${ccu.next_callee}()`"
+                                snippet: ccu.next_snippet.clone()
+                            })
+                            for st in ns_wit.steps { full_steps.push(st.clone()) }
+                            if !steps_cross_multiple_files(full_steps.view_of()) { continue }
+
+                            let iss = redline_core.shared.Issue {
+                                rule_id
+                                severity: sk.severity()
+                                category: .Vulnerability
+                                status: .Open
+                                message: "Untrusted input (${fwit.label}) from '${site.callee_name}()' flows via '${ccu.next_callee}()' into ${sk.label()} '${ns_wit.sink_callee}()'."
+                                path: file_facts.rel_path.clone()
+                                line: ccu.next_line
+                                col: ccu.next_col
+                                end_line: ccu.next_end_line
+                                end_col: ccu.next_end_col
+                                effort_minutes: 30
+                                is_new: false
+                                fingerprint: ""
+                                snippet: ccu.next_snippet.clone()
+                                taint_steps: full_steps
+                            }
+                            raw_findings.push((iss, ccu.context_line_text.clone()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort canonically, deduplicate identical `(path, line, col, rule_id)` sites keeping shortest witness,
+    // and assign deterministic canonical fingerprints!
+    raw_findings.sort_by { pa, pb => redline_core.shared.Issue.cmp_canonical(pa.0, pb.0) }
+
+    let deduped: Vec<(redline_core.shared.Issue, str)> = []
+    let seen_site: Map<str, u64> = Map.new()
+    for (cand, ctx_ln) in move raw_findings {
+        let site_k = "${cand.path}:${cand.line}:${cand.col}:${cand.rule_id}"
+        let cand_wkey = canonical_witness_key(cand.taint_steps.view_of())
+        if seen_site.lookup(site_k) is .Some(existing_i) {
+            let ex_steps = deduped[existing_i].0.taint_steps.view_of()
+            let ex_wkey = canonical_witness_key(ex_steps)
+            if is_strictly_better_witness(cand.taint_steps.len(), cand_wkey, ex_steps.len(), ex_wkey) {
+                deduped[existing_i] = (cand, ctx_ln)
+            }
+        } else {
+            seen_site.insert(site_k, deduped.len())
+            deduped.push((cand, ctx_ln))
+        }
+    }
+
+    let counts: Map<str, u64> = Map.new()
+    let out: Vec<redline_core.shared.Issue> = Vec.with_capacity(deduped.len())
+    for (iss, flagged_ln) in move deduped {
+        let eff_line = if flagged_ln.is_empty() { iss.message.clone() } else { flagged_ln }
+        let sink_anchor: str = if !iss.taint_steps.is_empty() {
+            let last = iss.taint_steps[iss.taint_steps.len() - 1].clone()
+            "${last.file_path}:${last.kind}"
+        } else {
+            ""
+        }
+        let norm_hash = redline_core.shared.sha256_hex(redline_core.shared.normalize_for_fingerprint(eff_line))
+        let bucket_key = "${iss.rule_id}|${iss.path}|$norm_hash|$sink_anchor"
+        let occ: u64 = counts.lookup(bucket_key) ?? 0
+        counts.insert(bucket_key, occ + 1)
+        let final_iss = iss
+        final_iss.fingerprint = redline_core.shared.compute_fingerprint(redline_core.shared.FingerprintInput {
+            rule_id: final_iss.rule_id.clone()
+            root_relative_path: final_iss.path.clone()
+            raw_flagged_text: eff_line
+            taint_sink_anchor: sink_anchor
+            occurrence_index: occ
+        })
+        out.push(final_iss)
+    }
+
+    out.sort_by { a, b => redline_core.shared.Issue.cmp_canonical(a, b) }
+    out
+}

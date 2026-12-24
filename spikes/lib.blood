@@ -1,0 +1,13 @@
+/// Shared helpers for Phase 1 runtime & stdlib verification spikes.
+namespace redline_spikes
+
+pub const PINNED_BLOOD_VERSION: str = "0.0.22"
+pub const PINNED_BLOOD_COMMIT: str = "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+
+/// Returns true when at least one byte in `bytes` is non-zero.
+pub fn has_nonzero_byte(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != 0 { return true }
+    }
+    false
+}

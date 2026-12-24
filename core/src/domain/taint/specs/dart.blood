@@ -1,0 +1,75 @@
+/// Dart intra/cross-file taint specification (`taint/specs/dart`):
+/// Shelf (`Request`), `dart:io` (`HttpRequest`), and Flutter Web/SQLite/Process sinks.
+namespace redline_core.domain.taint.specs
+
+pub fn match_dart_source(expr_txt: str) -> Option<str> {
+    let t = expr_txt.trim()
+    if t.contains("request.url.queryParameters[")
+        || t.contains("request.requestedUri.queryParameters[")
+        || t.contains("req.uri.queryParameters[")
+        || t.starts_with("request.headers[")
+        || t.starts_with("req.headers.value(") {
+        return .Some("Dart HTTP request input `$t`")
+    }
+    .None
+}
+
+pub fn is_dart_sanitizer(callee: str, sink: Option<redline_core.domain.taint.SinkKind>) -> bool {
+    let c = callee.trim()
+    if c == "int.parse" || c == "int.tryParse" || c == "double.parse" || c == "num.parse" {
+        return true
+    }
+    if c == "HtmlEscape().convert" || c == "htmlEscape.convert" {
+        return match sink {
+            .Some(.Xss) | .None => true
+            _ => false
+        }
+    }
+    if c == "Uri.encodeComponent" || c == "Uri.encodeQueryComponent" {
+        return match sink {
+            .Some(.Xss) | .Some(.Redirect) | .Some(.Ssrf) | .None => true
+            _ => false
+        }
+    }
+    if c == "p.basename" || c == "path.basename" {
+        return match sink {
+            .Some(.Path) | .None => true
+            _ => false
+        }
+    }
+    false
+}
+
+pub fn match_dart_sink(callee: str) -> Option<(redline_core.domain.taint.SinkKind, u64)> {
+    let c = callee.trim()
+    if c == "db.rawQuery" || c == "db.rawInsert" || c == "db.rawUpdate"
+        || c == "db.rawDelete" || c == "db.execute" || c == "conn.query" {
+        return .Some((.Sql, 0))
+    }
+    if c == "Process.run" || c == "Process.runSync" || c == "Process.start" {
+        return .Some((.Command, 0))
+    }
+    if c == "File" || c == "Directory" {
+        return .Some((.Path, 0))
+    }
+    if c == "Response.found" || c == "Response.seeOther" || c == "Response.movedPermanently" {
+        return .Some((.Redirect, 0))
+    }
+    if is_pkg_call_dart(c, "http", "get")
+        || is_pkg_call_dart(c, "http", "post")
+        || is_pkg_call_dart(c, "http", "read")
+        || c == "dio.get" {
+        return .Some((.Ssrf, 0))
+    }
+    if c.ends_with(".setInnerHtml") {
+        return .Some((.Xss, 0))
+    }
+    .None
+}
+
+priv fn is_pkg_call_dart(callee: str, pkg: str, fn_name: str) -> bool {
+    callee.len() == pkg.len() + 1 + fn_name.len()
+        && callee.starts_with(pkg)
+        && callee.byte(pkg.len()) == '.'
+        && callee.ends_with(fn_name)
+}

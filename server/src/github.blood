@@ -1,0 +1,1052 @@
+/// Outbound-only GitHub App PR decoration bot (`server/src/github`):
+/// - **100% Pure-Blood RS256 JWT signer**: parses PKCS#1 (`BEGIN RSA PRIVATE KEY`) & PKCS#8
+///   (`BEGIN PRIVATE KEY`) PEM files with `tls.DerReader`, validates CRT parameters via
+///   `tls.rsa_private_valid`, executes CRT exponentiation with multiplicative blinding (`r^e * m mod n`)
+///   over `std.bigint.BigInt`, and post-verifies every signature with `tls.rsa_pkcs1_verify`!
+/// - **Bounded TTL LRU installation-token cache** (max 128 entries, refresh-on-401, memory-only).
+/// - **Markdown/HTML/marker escaper** (`escape_github_markdown`, stripping `<!--` / `-->` and HTML
+///   tags so untrusted branch/rule/message text cannot spoof `<!-- redline:project=... -->` or inject HTML).
+/// - **Monotonic `superseded` fencing**: verifies `analysis_id == latest_analysis_id_for_pr` before
+///   posting Check Runs (`success` / `failure` / `neutral` on `partial` gate) and updating the single
+///   PR summary comment in place.
+namespace redline_server
+
+pub const MAX_INSTALL_TOKEN_CACHE_ENTRIES: u64 = 128
+pub const MAX_CHECK_ANNOTATIONS: u64 = 50
+
+pub struct RsaPrivateKey {
+    pub n: Vec<u8>
+    pub e: Vec<u8>
+    pub d: Vec<u8>
+    pub p: Vec<u8>
+    pub q: Vec<u8>
+    pub dp: Vec<u8>
+    pub dq: Vec<u8>
+    pub q_inv: Vec<u8>
+}
+
+priv fn span_slice_to_vec(src: [u8], sp: std.bytes.Span) -> Vec<u8> {
+    let s = sp.off.to_u64()
+    let e = std.num.min<u64>(s + sp.len.to_u64(), src.len())
+    let out: Vec<u8> = Vec.with_capacity(if e > s { e - s } else { 0 })
+    for idx in s..e {
+        out.push(src[idx])
+    }
+    // Strip leading zero sign byte from positive ASN.1 INTEGER if present (preserving >= 1 byte)
+    if out.len() > 1 && out[0] == 0 {
+        out.slice(1, out.len())
+    } else {
+        out
+    }
+}
+
+priv fn extract_pem_der_bytes(pem_text: str) -> Result<(str, Vec<u8>), str> {
+    let label: str = ""
+    let b64_buf = std.bytes.Bytes.new()
+    let in_block = false
+    for raw_line in pem_text.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("-----BEGIN ") && line.ends_with("-----") {
+            label = line.clone()
+            in_block = true
+            continue
+        }
+        if line.starts_with("-----END ") {
+            break
+        }
+        if in_block && !line.is_empty() {
+            b64_buf.push_str(line)
+        }
+    }
+    let b64_str = b64_buf.to_str() ?? ""
+    if label.is_empty() || b64_str.is_empty() {
+        return .Err("missing PEM block in GitHub App private key")
+    }
+    match try std.enc.base64_decode_vec(b64_str, .Standard) {
+        .Ok(der) => .Ok((label, der))
+        .Err(_) => .Err("invalid base64 payload in GitHub App PEM private key")
+    }
+}
+
+priv fn parse_pkcs1_rsa_der(der: [u8]) -> Result<RsaPrivateKey, str> {
+    if der.len() > 65_536 {
+        return .Err("RSA DER key exceeds 64 KiB cap")
+    }
+    let reader = tls.DerReader.new(der)
+    let seq_item = match try reader.expect(der, 0x30) {
+        .Ok(it) => it
+        .Err(_) => return .Err("PKCS#1 RSA key missing outer SEQUENCE")
+    }
+    let seq = match try reader.enter(seq_item) {
+        .Ok(s) => s
+        .Err(_) => return .Err("invalid PKCS#1 SEQUENCE")
+    }
+    // RSAPrivateKey ::= SEQUENCE { version, modulus, publicExponent, privateExponent, prime1, prime2, exponent1, exponent2, coefficient }
+    let _ver = match try seq.expect(der, 0x02) {
+        .Ok(it) => it
+        .Err(_) => return .Err("PKCS#1 missing version")
+    }
+    let fields: Vec<Vec<u8>> = Vec.with_capacity(8)
+    for _ in 0..8u64 {
+        let int_item = match try seq.expect(der, 0x02) {
+            .Ok(it) => it
+            .Err(_) => return .Err("PKCS#1 RSA key truncated")
+        }
+        let sp = match try tls.der_uint(der, int_item) {
+            .Ok(s) => s
+            .Err(_) => return .Err("PKCS#1 RSA integer negative or malformed")
+        }
+        fields.push(span_slice_to_vec(der, sp))
+    }
+
+    let key = RsaPrivateKey {
+        n: fields[0].clone()
+        e: fields[1].clone()
+        d: fields[2].clone()
+        p: fields[3].clone()
+        q: fields[4].clone()
+        dp: fields[5].clone()
+        dq: fields[6].clone()
+        q_inv: fields[7].clone()
+    }
+    if key.n.len() < 256 {
+        return .Err("RSA modulus smaller than 2048 bits is refused")
+    }
+    if !tls.rsa_private_valid(
+        key.n.view_of(),
+        key.e.view_of(),
+        key.d.view_of(),
+        key.p.view_of(),
+        key.q.view_of(),
+        key.dp.view_of(),
+        key.dq.view_of(),
+        key.q_inv.view_of(),
+    ) {
+        return .Err("RSA private key failed cryptographic CRT consistency check")
+    }
+    .Ok(key)
+}
+
+/// Parses either a PKCS#1 (`BEGIN RSA PRIVATE KEY`) or PKCS#8 (`BEGIN PRIVATE KEY`) PEM RSA key
+/// in 100% pure Blood using `tls.DerReader`.
+pub fn parse_rsa_private_key_pem(pem_text: str) -> Result<RsaPrivateKey, str> {
+    let (label, der) = extract_pem_der_bytes(pem_text)?
+    if label.contains("RSA PRIVATE KEY") {
+        return parse_pkcs1_rsa_der(der.view_of())
+    }
+    if label.contains("BEGIN PRIVATE KEY") {
+        // PKCS#8 PrivateKeyInfo ::= SEQUENCE { version INTEGER, alg SEQUENCE, privateKey OCTET STRING }
+        let r = tls.DerReader.new(der.view_of())
+        let outer_it = match try r.expect(der.view_of(), 0x30) {
+            .Ok(it) => it
+            .Err(_) => return .Err("PKCS#8 key missing outer SEQUENCE")
+        }
+        let seq = match try r.enter(outer_it) {
+            .Ok(s) => s
+            .Err(_) => return .Err("invalid PKCS#8 SEQUENCE")
+        }
+        let _ver = match try seq.expect(der.view_of(), 0x02) {
+            .Ok(v) => v
+            .Err(_) => return .Err("PKCS#8 missing version")
+        }
+        let _alg = match try seq.expect(der.view_of(), 0x30) {
+            .Ok(a) => a
+            .Err(_) => return .Err("PKCS#8 missing algorithm identifier")
+        }
+        let oct = match try seq.expect(der.view_of(), 0x04) {
+            .Ok(o) => o
+            .Err(_) => return .Err("PKCS#8 missing privateKey OCTET STRING")
+        }
+        // Enter OCTET STRING body by reading its sub-reader span
+        let inner_r = match try seq.enter(oct) {
+            .Ok(ir) => ir
+            .Err(_) => return .Err("invalid PKCS#8 OCTET STRING")
+        }
+        let pkcs1_seq = match try inner_r.expect(der.view_of(), 0x30) {
+            .Ok(ps) => ps
+            .Err(_) => return .Err("PKCS#8 inner key is not an RSA SEQUENCE")
+        }
+        // Re-slice from `der` covering the inner PKCS#1 SEQUENCE!
+        // Simple scan in `der` for the inner `0x30` SEQUENCE if needed, or read integers directly from `inner_r`!
+        let inner_seq = match try inner_r.enter(pkcs1_seq) {
+            .Ok(isq) => isq
+            .Err(_) => return .Err("invalid inner PKCS#1 SEQUENCE")
+        }
+        let _v2 = match try inner_seq.expect(der.view_of(), 0x02) {
+            .Ok(v) => v
+            .Err(_) => return .Err("inner PKCS#1 missing version")
+        }
+        let fields: Vec<Vec<u8>> = Vec.with_capacity(8)
+        for _ in 0..8u64 {
+            let int_item = match try inner_seq.expect(der.view_of(), 0x02) {
+                .Ok(it) => it
+                .Err(_) => return .Err("inner PKCS#1 RSA key truncated")
+            }
+            let sp = match try tls.der_uint(der.view_of(), int_item) {
+                .Ok(s) => s
+                .Err(_) => return .Err("inner PKCS#1 RSA integer malformed")
+            }
+            fields.push(span_slice_to_vec(der.view_of(), sp))
+        }
+        let key = RsaPrivateKey {
+            n: fields[0].clone()
+            e: fields[1].clone()
+            d: fields[2].clone()
+            p: fields[3].clone()
+            q: fields[4].clone()
+            dp: fields[5].clone()
+            dq: fields[6].clone()
+            q_inv: fields[7].clone()
+        }
+        if key.n.len() < 256 || !tls.rsa_private_valid(
+            key.n.view_of(), key.e.view_of(), key.d.view_of(), key.p.view_of(),
+            key.q.view_of(), key.dp.view_of(), key.dq.view_of(), key.q_inv.view_of(),
+        ) {
+            return .Err("PKCS#8 RSA private key failed 2048-bit / CRT validation")
+        }
+        return .Ok(key)
+    }
+    .Err("unsupported PEM key header '$label'")
+}
+
+priv fn bigint_from_be_slice(bytes: [u8]) -> Result<std.bigint.BigInt, str> {
+    if bytes.is_empty() {
+        return .Ok(std.bigint.BigInt.zero())
+    }
+    let hex = std.enc.hex_str(bytes)
+    match try std.bigint.BigInt.parse_radix(hex, 16) {
+        .Ok(bi) => .Ok(bi)
+        .Err(_) => .Err("failed decoding BigInt")
+    }
+}
+
+priv fn bigint_to_be_fixed(x: std.bigint.BigInt, out_len: u64) -> Result<Vec<u8>, str> {
+    if x.is_neg() { return .Err("negative BigInt in RSA encoding") }
+    let hex = x.to_str_radix(16)
+    let even_hex: str = if (hex.len() & 1) == 1 { "0$hex" } else { hex }
+    let raw = match try std.enc.hex_decode_vec(even_hex) {
+        .Ok(r) => r
+        .Err(_) => return .Err("invalid BigInt hex")
+    }
+    let trim_s: u64 = if raw.len() > 1 && raw[0] == 0 { 1 } else { 0 }
+    let mag_len = raw.len() - trim_s
+    if mag_len > out_len {
+        return .Err("RSA signature integer overflowed modulus byte length")
+    }
+    let out = Vec.filled<u8>(out_len, 0)
+    let pad = out_len - mag_len
+    for i in 0..mag_len {
+        out[pad + i] = raw[trim_s + i]
+    }
+    .Ok(out)
+}
+
+priv fn bigint_modpow(base: std.bigint.BigInt, exp_bytes: [u8], modulus: std.bigint.BigInt) -> Result<std.bigint.BigInt, str> {
+    let acc = std.bigint.BigInt.one()
+    let b_mod = match try base.rem(modulus) {
+        .Ok(r) => r
+        .Err(_) => return .Err("zero modulus in RSA modpow")
+    }
+    for byte in exp_bytes {
+        let bit_idx: u64 = 8
+        while bit_idx > 0 {
+            bit_idx -= 1
+            let sq = acc.mul(acc)
+            acc = match try sq.rem(modulus) {
+                .Ok(r) => r
+                .Err(_) => return .Err("modpow rem failed")
+            }
+            if ((byte >> bit_idx.to_u8()) & 1) == 1 {
+                let prod = acc.mul(b_mod)
+                acc = match try prod.rem(modulus) {
+                    .Ok(r) => r
+                    .Err(_) => return .Err("modpow rem failed")
+                }
+            }
+        }
+    }
+    .Ok(acc)
+}
+
+/// Extended Euclidean modular inverse `a^{-1} mod m` for RSA multiplicative unblinding.
+priv fn bigint_modinv(a: std.bigint.BigInt, m: std.bigint.BigInt) -> Result<std.bigint.BigInt, str> {
+    let t = std.bigint.BigInt.zero()
+    let new_t = std.bigint.BigInt.one()
+    let r = m.clone()
+    let new_r = match try a.rem(m) {
+        .Ok(v) => v
+        .Err(_) => return .Err("zero modulus in modinv")
+    }
+    let zero = std.bigint.BigInt.zero()
+    while new_r != zero {
+        let q = match try r.div(new_r) {
+            .Ok(v) => v
+            .Err(_) => return .Err("modinv div failed")
+        }
+        let next_t = t.sub(q.mul(new_t))
+        t = new_t
+        new_t = next_t
+        let next_r = r.sub(q.mul(new_r))
+        r = new_r
+        new_r = next_r
+    }
+    if r != std.bigint.BigInt.one() {
+        return .Err("RSA blinding factor not coprime to modulus")
+    }
+    if t.is_neg() {
+        t = t.add(m)
+    }
+    .Ok(t)
+}
+
+priv fn emsa_pkcs1_v15_sha256_block(digest: [u8; 32], k: u64) -> Result<Vec<u8>, str> {
+    let prefix: [u8; 19] = [
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+        0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+    ]
+    let t_len: u64 = 19 + 32
+    if k < t_len + 11 {
+        return .Err("RSA modulus too short for SHA-256 DigestInfo")
+    }
+    let em = Vec.filled<u8>(k, 0xff)
+    em[0] = 0x00
+    em[1] = 0x01
+    let t_at = k - t_len
+    em[t_at - 1] = 0x00
+    for i in 0..19u64 { em[t_at + i] = prefix[i] }
+    for i in 0..32u64 { em[t_at + 19 + i] = digest[i] }
+    .Ok(em)
+}
+
+/// Signs `signing_input` using RSA PKCS#1 v1.5 SHA-256 (`RS256`) with CRT + multiplicative blinding
+/// AND mandatory post-verification via `tls.rsa_pkcs1_verify` (mitigating Bellcore CRT fault attacks!).
+pub fn sign_rs256_crt_blinded(
+    key: RsaPrivateKey,
+    signing_input: [u8],
+    blind_seed_32b: [u8],
+) -> Result<Vec<u8>, str> {
+    let digest = std.crypto.sha256(signing_input)
+    let k = key.n.len()
+    let em_bytes = emsa_pkcs1_v15_sha256_block(digest, k)?
+
+    let n_bi = bigint_from_be_slice(key.n.view_of())?
+    let p_bi = bigint_from_be_slice(key.p.view_of())?
+    let q_bi = bigint_from_be_slice(key.q.view_of())?
+    let qinv_bi = bigint_from_be_slice(key.q_inv.view_of())?
+    let m_bi = bigint_from_be_slice(em_bytes.view_of())?
+
+    // Derive deterministic/CSPRNG blinding scalar `r` in `[2, n - 1)` from `blind_seed_32b`
+    let r_hash = std.crypto.sha256(blind_seed_32b)
+    let r_raw = bigint_from_be_slice(r_hash)?
+    let two = std.bigint.BigInt.one().add(std.bigint.BigInt.one())
+    let n_minus_3 = n_bi.sub(two).sub(std.bigint.BigInt.one())
+    let r_bi = (match try r_raw.rem(n_minus_3) {
+        .Ok(rem_v) => rem_v
+        .Err(_) => std.bigint.BigInt.zero()
+    }).add(two)
+
+    let r_inv = bigint_modinv(r_bi, n_bi)?
+    let r_pow_e = bigint_modpow(r_bi, key.e.view_of(), n_bi)?
+    let m_blind = match try m_bi.mul(r_pow_e).rem(n_bi) {
+        .Ok(v) => v
+        .Err(_) => return .Err("RSA blinding mod failed")
+    }
+
+    // CRT halves `s1 = (m_blind mod p)^dp mod p`, `s2 = (m_blind mod q)^dq mod q`
+    let s1 = bigint_modpow(m_blind, key.dp.view_of(), p_bi)?
+    let s2 = bigint_modpow(m_blind, key.dq.view_of(), q_bi)?
+
+    // Garner recombination `h = (q_inv * ((s1 - s2) mod p)) mod p`, `s_blind = s2 + h * q`
+    let diff = s1.sub(s2)
+    let diff_mod_p = match try diff.rem(p_bi) {
+        .Ok(rem_v) => if rem_v.is_neg() { rem_v.add(p_bi) } else { rem_v }
+        .Err(_) => return .Err("CRT diff rem failed")
+    }
+    let h = match try qinv_bi.mul(diff_mod_p).rem(p_bi) {
+        .Ok(v) => v
+        .Err(_) => return .Err("CRT Garner rem failed")
+    }
+    let s_blind = s2.add(h.mul(q_bi))
+    let s_unblind = match try s_blind.mul(r_inv).rem(n_bi) {
+        .Ok(v) => v
+        .Err(_) => return .Err("RSA unblinding rem failed")
+    }
+    let sig = bigint_to_be_fixed(s_unblind, k)?
+
+    // Mandatory post-signature check via `tls.rsa_pkcs1_verify`!
+    if (try tls.rsa_pkcs1_verify(key.n.view_of(), key.e.view_of(), .Sha256, digest, sig.view_of())).is_err() {
+        return .Err("RS256 CRT post-signature verification failed")
+    }
+    .Ok(sig)
+}
+
+@derive(std.Json)
+priv struct GhJwtHdr {
+    pub alg: str
+    pub typ: str
+}
+
+@derive(std.Json)
+priv struct GhJwtClaims {
+    pub iss: str
+    pub iat: i64
+    pub exp: i64
+}
+
+/// Mints a short-lived (9-minute, 60s clock-skew backdated) GitHub App RS256 Bearer JWT.
+pub fn mint_github_app_jwt(
+    key: RsaPrivateKey,
+    app_id: str,
+    now_epoch: i64,
+    blind_seed_32b: [u8],
+) -> Result<str, str> {
+    let hdr_b64 = std.enc.base64_str(std.json.encode(GhJwtHdr { alg: "RS256", typ: "JWT" }), .UrlNoPad)
+    let claims_b64 = std.enc.base64_str(
+        std.json.encode(GhJwtClaims {
+            iss: app_id.clone()
+            iat: now_epoch - 60
+            exp: now_epoch + 540
+        }),
+        .UrlNoPad,
+    )
+    let buf = std.bytes.Bytes.with_capacity(hdr_b64.len() + claims_b64.len() + 512)
+    buf.push_str(hdr_b64)
+    buf.push_byte('.')
+    buf.push_str(claims_b64)
+    let sig = sign_rs256_crt_blinded(key, buf.view_of(), blind_seed_32b)?
+    buf.push_byte('.')
+    buf.push_str(std.enc.base64_str(sig.view_of(), .UrlNoPad))
+    match try buf.to_str() {
+        .Ok(tok) => .Ok(tok)
+        .Err(_) => .Err("failed encoding JWT UTF-8")
+    }
+}
+
+/// Bounded in-memory LRU TTL cache for GitHub App installation tokens (`installation_id -> token`).
+@derive(Eq, Show)
+pub struct CachedInstallToken {
+    pub installation_id: i64
+    pub token: str
+    pub expires_epoch: i64
+    pub last_access_seq: u64
+}
+
+pub struct InstallationTokenCache {
+    pub max_entries: u64
+    pub seq: u64
+    pub entries: Vec<CachedInstallToken>
+}
+
+pub fn InstallationTokenCache.new(max_entries: u64) -> InstallationTokenCache {
+    InstallationTokenCache {
+        max_entries: if max_entries == 0 { MAX_INSTALL_TOKEN_CACHE_ENTRIES } else { max_entries }
+        seq: 0
+        entries: []
+    }
+}
+
+pub fn InstallationTokenCache.get_valid(
+    mut cache: InstallationTokenCache,
+    installation_id: i64,
+    now_epoch: i64,
+) -> Option<str> {
+    cache.seq += 1
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].installation_id == installation_id {
+            // Require >= 60s remaining lifetime before reuse
+            if cache.entries[i].expires_epoch > now_epoch + 60 {
+                cache.entries[i].last_access_seq = cache.seq
+                return .Some(cache.entries[i].token.clone())
+            } else {
+                // Expired -> evict
+                let _ = (try cache.entries.remove(i)).is_ok()
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn InstallationTokenCache.invalidate(mut cache: InstallationTokenCache, installation_id: i64) {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].installation_id == installation_id {
+            let _ = (try cache.entries.remove(i)).is_ok()
+            return
+        }
+    }
+}
+
+pub fn InstallationTokenCache.put(
+    mut cache: InstallationTokenCache,
+    installation_id: i64,
+    token: str,
+    expires_epoch: i64,
+) {
+    cache.invalidate(installation_id)
+    cache.seq += 1
+    if cache.entries.len() >= cache.max_entries {
+        // Evict least-recently-used entry
+        let oldest_idx: u64 = 0
+        let oldest_seq = cache.entries[0].last_access_seq
+        for i in 1..cache.entries.len() {
+            if cache.entries[i].last_access_seq < oldest_seq {
+                oldest_seq = cache.entries[i].last_access_seq
+                oldest_idx = i
+            }
+        }
+        let _ = (try cache.entries.remove(oldest_idx)).is_ok()
+    }
+    cache.entries.push(CachedInstallToken {
+        installation_id
+        token: token.clone()
+        expires_epoch
+        last_access_seq: cache.seq
+    })
+}
+
+/// Escapes untrusted text for GitHub PR Markdown comments and Check Run summaries, stripping
+/// `<!--` / `-->` comment markers, escaping HTML `<` / `>`, Markdown link brackets `[` / `]` / `(`,
+/// backticks `` ` ``, and ASCII control bytes to prevent comment spoofing or phishing links.
+pub fn escape_github_markdown(raw: str) -> str {
+    let cleaned = raw.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+    let out = std.bytes.Bytes.with_capacity(cleaned.len() + 16)
+    for i in 0..cleaned.len() {
+        let b = cleaned.byte(i)
+        if b < 0x20 || b == 0x7f {
+            out.push_byte(' ')
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '[' {
+            out.push_str("\\[")
+        } else if b == ']' {
+            out.push_str("\\]")
+        } else if b == '(' {
+            out.push_str("\\(")
+        } else if b == ')' {
+            out.push_str("\\)")
+        } else if b == '`' {
+            out.push_str("\\`")
+        } else if b == '|' {
+            out.push_str("\\|")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Maps `GateState` (`passed` / `failed` / `partial`) to GitHub Check Run `conclusion`.
+pub fn github_conclusion_for_gate(state: redline_core.shared.GateState) -> str {
+    match state {
+        .Passed => "success"
+        .Failed => "failure"
+        .Partial => "neutral"
+    }
+}
+
+/// Builds the canonical Phase 4 <-> Phase 5 deep-link URL into `redline-web`'s filtered PR issues page.
+pub fn build_pr_issues_deeplink(
+    public_base_url: str,
+    project_key: str,
+    pr_number: u64,
+    severity_opt: Option<str>,
+) -> str {
+    let base: str = if public_base_url.ends_with("/") && public_base_url.len() > 1 {
+        let sv: view str = public_base_url[0..public_base_url.len() - 1]
+        sv.to_owned()
+    } else {
+        public_base_url.clone()
+    }
+    let url = "$base/projects/$project_key/issues?pr=$pr_number&newOnly=true"
+    match severity_opt {
+        .Some(sev) if !sev.is_empty() => "$url&severity=$sev"
+        _ => url
+    }
+}
+
+/// Renders the idempotent PR summary Markdown comment prefixed with `<!-- redline:project=<key> -->`.
+pub fn render_pr_decoration_markdown(
+    project_key: str,
+    pr_number: u64,
+    head_sha: str,
+    gate_state: redline_core.shared.GateState,
+    incomplete_files: u64,
+    new_bugs: i64,
+    new_vulns: i64,
+    new_smells: i64,
+    public_base_url: str,
+) -> str {
+    let safe_proj = escape_github_markdown(project_key)
+    let badge: str = match gate_state {
+        .Passed => "PASSED"
+        .Failed => "FAILED"
+        .Partial => "PARTIAL (neutral)"
+    }
+    let short_sha: str = if head_sha.len() >= 7 {
+        let sv: view str = head_sha[0..7]
+        sv.to_owned()
+    } else {
+        head_sha.clone()
+    }
+    let deeplink = build_pr_issues_deeplink(public_base_url, project_key, pr_number, .None)
+    let out = std.bytes.Bytes.with_capacity(512)
+    // Marker uses validated `[A-Za-z0-9._-]` `project_key`; all untrusted content below is escaped.
+    out.push_str("<!-- redline:project=$project_key -->\n")
+    out.push_str("### Redline Quality Gate: **$badge**\n\n")
+    out.push_str("- **Project:** `$safe_proj` (PR #$pr_number @ `$short_sha`)\n")
+    out.push_str("- **New Bugs:** $new_bugs | **New Vulnerabilities:** $new_vulns | **New Code Smells:** $new_smells\n")
+    if incomplete_files > 0 {
+        out.push_str("- **Incomplete Files:** $incomplete_files (Check Run marked `neutral`)\n")
+    }
+    out.push_str("\n[View filtered PR issues in Redline]($deeplink)\n")
+    out.to_str() ?? ""
+}
+
+@derive(std.Json)
+priv struct GhCheckAnnotation {
+    pub path: str
+    pub start_line: u32
+    pub end_line: u32
+    pub annotation_level: str
+    pub title: str
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct GhCheckOutput {
+    pub title: str
+    pub summary: str
+    pub annotations: Vec<GhCheckAnnotation>
+}
+
+@derive(std.Json)
+priv struct GhCheckRunPayload {
+    pub name: str
+    pub head_sha: str
+    pub status: str
+    pub conclusion: str
+    pub details_url: str
+    pub output: GhCheckOutput
+}
+
+@derive(std.Json)
+priv struct GhCommentBody {
+    pub body: str
+}
+
+/// Verifies monotonic `superseded` fencing in PostgreSQL: returns `true` ONLY if `analysis_id` is
+/// still the latest analysis for `(project_id, pull_request)` AND its decoration row is not `superseded`.
+pub fn is_latest_unsuperseded_pr_analysis_pg(
+    mut conn: pg.Conn,
+    project_id: i64,
+    pr_number: i64,
+    analysis_id: i64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let p: [pg.Param; 2] = [pg.Param.text("$project_id"), pg.Param.text("$pr_number")]
+    let .Ok(qr) = try conn.query(
+        "SELECT MAX(id) FROM analyses WHERE project_id = $1::bigint AND pull_request = $2::bigint",
+        p,
+        0,
+        .None,
+    ) else {
+        return false
+    }
+    let latest_id = cell_i64(qr, 0, 0) ?? 0
+    if latest_id != analysis_id {
+        // Fence tripped: atomically mark stale pending row `superseded`!
+        let sp: [pg.Param; 1] = [pg.Param.text("$analysis_id")]
+        let _ = (try conn.exec(
+            "UPDATE github_decorations SET state = 'superseded' WHERE analysis_id = $1::bigint AND state = 'pending'",
+            sp,
+            0,
+            .None,
+        )).is_ok()
+        return false
+    }
+    let dp: [pg.Param; 1] = [pg.Param.text("$analysis_id")]
+    if (try conn.query(
+        "SELECT state FROM github_decorations WHERE analysis_id = $1::bigint",
+        dp,
+        0,
+        .None,
+    )) is .Ok(dqr) && !dqr.rows.is_empty() {
+        let st = cell_str(dqr, 0, 0) ?? ""
+        return st != "superseded"
+    }
+    false
+}
+
+priv fn exchange_installation_token_http(
+    github_api_url: str,
+    app_jwt: str,
+    repository: str,
+    explicit_install_id: Option<i64>,
+    now_epoch: i64,
+) -> Result<(i64, str, i64), str> needs { http.Client } {
+    let base: str = if github_api_url.ends_with("/") {
+        let sv: view str = github_api_url[0..github_api_url.len() - 1]
+        sv.to_owned()
+    } else {
+        github_api_url.clone()
+    }
+
+    let install_id: i64 = match explicit_install_id {
+        .Some(id) if id > 0 => id
+        _ => {
+            let inst_req0 = http.ClientRequest.get("$base/repos/$repository/installation")
+                .with_max_response_bytes(65_536)
+            let inst_req1 = match try inst_req0.with_bearer(app_jwt) {
+                .Ok(r) => r
+                .Err(_) => return .Err("invalid JWT header")
+            }
+            let inst_req2 = match try inst_req1.with_header("Accept", "application/vnd.github+json") {
+                .Ok(r) => r
+                .Err(_) => return .Err("header error")
+            }
+            let inst_req = match try inst_req2.with_header("User-Agent", "redline-server") {
+                .Ok(r) => r
+                .Err(_) => return .Err("header error")
+            }
+            let resp = match try http.Client.execute(inst_req) {
+                .Ok(r) => r
+                .Err(e) => return .Err("GitHub installation lookup failed: ${e.describe()}")
+            }
+            if resp.status != 200 {
+                return .Err("GitHub installation lookup returned HTTP ${resp.status}")
+            }
+            let cur = std.json.Cursor.new(resp.body.view_of())
+            match try cur.opt_i64("id") {
+                .Ok(.Some(id)) => id
+                _ => return .Err("GitHub installation response missing 'id'")
+            }
+        }
+    }
+
+    let tok_req0 = http.ClientRequest.post("$base/app/installations/$install_id/access_tokens")
+        .with_max_response_bytes(65_536)
+    let tok_req1 = match try tok_req0.with_bearer(app_jwt) {
+        .Ok(r) => r
+        .Err(_) => return .Err("invalid JWT header")
+    }
+    let tok_req2 = match try tok_req1.with_header("Accept", "application/vnd.github+json") {
+        .Ok(r) => r
+        .Err(_) => return .Err("header error")
+    }
+    let tok_req = match try tok_req2.with_header("User-Agent", "redline-server") {
+        .Ok(r) => r
+        .Err(_) => return .Err("header error")
+    }
+    let tok_resp = match try http.Client.execute(tok_req) {
+        .Ok(r) => r
+        .Err(e) => return .Err("GitHub access_tokens exchange failed: ${e.describe()}")
+    }
+    if tok_resp.status != 201 && tok_resp.status != 200 {
+        return .Err("GitHub access_tokens returned HTTP ${tok_resp.status}")
+    }
+    let cur = std.json.Cursor.new(tok_resp.body.view_of())
+    let tok = match try cur.opt_str("token") {
+        .Ok(.Some(t)) => t
+        _ => return .Err("GitHub access_tokens response missing 'token'")
+    }
+    .Ok((install_id, tok, now_epoch + 3300))
+}
+
+/// Delivers one pending GitHub PR decoration (Check Run + edited-in-place PR summary comment) with
+/// monotonic `superseded` fencing before and during execution.
+pub fn deliver_pr_decoration_once(
+    mut conn: pg.Conn,
+    cfg: ServerConfig,
+    mut token_cache: InstallationTokenCache,
+    analysis_id: i64,
+    now_epoch: i64,
+) -> Result<str, str> needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let ap: [pg.Param; 1] = [pg.Param.text("$analysis_id")]
+    let aqr = match try conn.query(
+        """
+SELECT d.project_id, p.key, d.pull_request, d.repository, d.head_sha, d.state,
+       a.gate_state, a.incomplete_files, b.installation_id
+FROM github_decorations d
+JOIN analyses a ON a.id = d.analysis_id
+JOIN projects p ON p.id = d.project_id
+LEFT JOIN github_repo_bindings b ON b.project_id = d.project_id
+WHERE d.analysis_id = $1::bigint
+""",
+        ap,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("decoration lookup failed: $e")
+    }
+    if aqr.rows.is_empty() {
+        return .Err("decoration row not found")
+    }
+
+    let project_id = cell_i64(aqr, 0, 0) ?? 0
+    let project_key = cell_str(aqr, 0, 1) ?? ""
+    let pr_num = cell_i64(aqr, 0, 2) ?? 0
+    let repo = cell_str(aqr, 0, 3) ?? ""
+    let head_sha = cell_str(aqr, 0, 4) ?? ""
+    let cur_state = cell_str(aqr, 0, 5) ?? ""
+    let gate_str = cell_str(aqr, 0, 6) ?? "passed"
+    let incomplete_files = (cell_i64(aqr, 0, 7) ?? 0).to_u64()
+    let install_id_opt = cell_i64(aqr, 0, 8)
+
+    if cur_state == "superseded" {
+        return .Ok("superseded")
+    }
+    // Fence check #1: verify `analysis_id` is still the newest analysis for `(project_id, pr_num)`!
+    if !is_latest_unsuperseded_pr_analysis_pg(mut conn, project_id, pr_num, analysis_id) {
+        return .Ok("superseded")
+    }
+
+    let .Some(app_id) = cfg.github_app_id else {
+        let _ = (try conn.exec(
+            "UPDATE github_decorations SET state = 'not_posted', last_error = 'GitHub App not configured' WHERE analysis_id = $1::bigint",
+            ap,
+            0,
+            .None,
+        )).is_ok()
+        return .Ok("not_posted")
+    }
+    let .Some(key_pem) = cfg.github_app_private_key_pem else {
+        let _ = (try conn.exec(
+            "UPDATE github_decorations SET state = 'not_posted', last_error = 'GitHub App private key file missing' WHERE analysis_id = $1::bigint",
+            ap,
+            0,
+            .None,
+        )).is_ok()
+        return .Ok("not_posted")
+    }
+
+    let rsa_key = parse_rsa_private_key_pem(key_pem)?
+
+    // Load active new-issue counts + up to 50 Check Run annotations (excluding accepted & false_positive!)
+    let branch_key = redline_core.shared.pull_request_branch_key(pr_num.to_u64())
+    let ip: [pg.Param; 2] = [pg.Param.text("$project_id"), pg.Param.text(branch_key)]
+    let iqr = match try conn.query(
+        """
+SELECT rule_id, severity, category, message, path, line, end_line
+FROM issues
+WHERE project_id = $1::bigint
+  AND branch = $2
+  AND is_new = true
+  AND status IN ('open', 'confirmed')
+ORDER BY path, line, rule_id
+""",
+        ip,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("failed loading PR issues: $e")
+    }
+
+    let new_bugs: i64 = 0
+    let new_vulns: i64 = 0
+    let new_smells: i64 = 0
+    let annotations: Vec<GhCheckAnnotation> = []
+    for r_i in 0..iqr.rows.len() {
+        let r_id = cell_str(iqr, r_i, 0) ?? ""
+        let sev = cell_str(iqr, r_i, 1) ?? "major"
+        let cat = cell_str(iqr, r_i, 2) ?? "code_smell"
+        let msg = cell_str(iqr, r_i, 3) ?? ""
+        let path = cell_str(iqr, r_i, 4) ?? ""
+        let ln = (cell_i64(iqr, r_i, 5) ?? 1).to_u32()
+        let eln = (cell_i64(iqr, r_i, 6) ?? ln.to_i64()).to_u32()
+
+        if cat == "bug" { new_bugs += 1 }
+        else if cat == "vulnerability" { new_vulns += 1 }
+        else { new_smells += 1 }
+
+        if annotations.len() < MAX_CHECK_ANNOTATIONS {
+            let level: str = if sev == "blocker" || sev == "critical" {
+                "failure"
+            } else if sev == "major" || sev == "minor" {
+                "warning"
+            } else {
+                "notice"
+            }
+            annotations.push(GhCheckAnnotation {
+                path
+                start_line: ln
+                end_line: if eln < ln { ln } else { eln }
+                annotation_level: level
+                title: "[$sev] ${escape_github_markdown(r_id)}"
+                message: escape_github_markdown(msg)
+            })
+        }
+    }
+
+    let gate_enum: redline_core.shared.GateState = if gate_str == "failed" {
+        .Failed
+    } else if gate_str == "partial" {
+        .Partial
+    } else {
+        .Passed
+    }
+
+    // Resolve cached installation token or mint fresh RS256 App JWT & exchange!
+    let cached_tok: Option<str> = match install_id_opt {
+        .Some(iid) => token_cache.get_valid(iid, now_epoch)
+        .None => .None
+    }
+    let (resolved_install_id, install_token): (i64, str) = match cached_tok {
+        .Some(t) => (install_id_opt ?? 0, t)
+        .None => {
+            let seed = match try std.sys.Random.bytes(32) {
+                .Ok(b) => b
+                .Err(_) => return .Err("CSPRNG failed")
+            }
+            let jwt_str = mint_github_app_jwt(rsa_key, app_id, now_epoch, seed.view_of())?
+            let (iid, tok, exp) = exchange_installation_token_http(
+                cfg.github_api_url,
+                jwt_str,
+                repo,
+                install_id_opt,
+                now_epoch,
+            )?
+            token_cache.put(iid, tok, exp)
+            (iid, tok)
+        }
+    }
+
+    // Fence check #2 right before mutating GitHub Check Run & PR comment!
+    if !is_latest_unsuperseded_pr_analysis_pg(mut conn, project_id, pr_num, analysis_id) {
+        return .Ok("superseded")
+    }
+
+    let summary_md = render_pr_decoration_markdown(
+        project_key,
+        pr_num.to_u64(),
+        head_sha,
+        gate_enum,
+        incomplete_files,
+        new_bugs,
+        new_vulns,
+        new_smells,
+        cfg.public_base_url,
+    )
+    let conclusion = github_conclusion_for_gate(gate_enum)
+    let details_url = build_pr_issues_deeplink(cfg.public_base_url, project_key, pr_num.to_u64(), .None)
+
+    let base_api: str = if cfg.github_api_url.ends_with("/") {
+        let sv: view str = cfg.github_api_url[0..cfg.github_api_url.len() - 1]
+        sv.to_owned()
+    } else {
+        cfg.github_api_url.clone()
+    }
+
+    // 1. POST Check Run on `head_sha`
+    let cr_payload = GhCheckRunPayload {
+        name: "redline"
+        head_sha: head_sha.clone()
+        status: "completed"
+        conclusion: conclusion.clone()
+        details_url
+        output: GhCheckOutput {
+            title: "Redline Quality Gate: ${gate_enum.as_str()}"
+            summary: summary_md.clone()
+            annotations
+        }
+    }
+    let cr_req0 = http.ClientRequest.post("$base_api/repos/$repo/check-runs")
+        .with_json(cr_payload)
+        .with_max_response_bytes(65_536)
+    let cr_req1 = match try cr_req0.with_bearer(install_token) {
+        .Ok(r) => r
+        .Err(_) => return .Err("invalid token header")
+    }
+    let cr_req2 = match try cr_req1.with_header("Accept", "application/vnd.github+json") {
+        .Ok(r) => r
+        .Err(_) => return .Err("header error")
+    }
+    let cr_req = match try cr_req2.with_header("User-Agent", "redline-server") {
+        .Ok(r) => r
+        .Err(_) => return .Err("header error")
+    }
+    let cr_resp = match try http.Client.execute(cr_req) {
+        .Ok(r) => r
+        .Err(e) => return .Err("GitHub check-runs POST failed: ${e.describe()}")
+    }
+    if cr_resp.status == 401 {
+        token_cache.invalidate(resolved_install_id)
+        return .Err("GitHub installation token returned 401 (invalidated cache for retry)")
+    }
+    if cr_resp.status < 200 || cr_resp.status >= 300 {
+        return .Err("GitHub check-runs returned HTTP ${cr_resp.status}")
+    }
+
+    // 2. Find existing `<!-- redline:project=<key> -->` comment on PR to PATCH in place, else POST one!
+    let marker = "<!-- redline:project=$project_key -->"
+    let list_req0 = http.ClientRequest.get("$base_api/repos/$repo/issues/$pr_num/comments?per_page=100")
+        .with_max_response_bytes(524_288)
+    let list_req1 = match try list_req0.with_bearer(install_token) {
+        .Ok(r) => r
+        .Err(_) => return .Err("invalid token header")
+    }
+    let list_req = match try list_req1.with_header("User-Agent", "redline-server") {
+        .Ok(r) => r
+        .Err(_) => return .Err("header error")
+    }
+    let existing_comment_id: Option<i64> = match try http.Client.execute(list_req) {
+        .Ok(lresp) if lresp.status == 200 => {
+            let arr = std.json.Cursor.new(lresp.body.view_of())
+            let found_id: Option<i64> = .None
+            if ((try arr.kind()).unwrap_or(.Null)) is .Array {
+                let iter = arr
+                while (try iter.next_elem()) is .Ok(.Some(el)) {
+                    let body_s = match try el.opt_str("body") {
+                        .Ok(.Some(b)) => b
+                        _ => ""
+                    }
+                    if body_s.contains(marker) {
+                        if (try el.opt_i64("id")) is .Ok(.Some(cid)) {
+                            found_id = .Some(cid)
+                            break
+                        }
+                    }
+                }
+            }
+            found_id
+        }
+        _ => .None
+    }
+
+    let comment_url: str = match existing_comment_id {
+        .Some(cid) => "$base_api/repos/$repo/issues/comments/$cid"
+        .None => "$base_api/repos/$repo/issues/$pr_num/comments"
+    }
+    let cm_req0 = if existing_comment_id.is_some() {
+        http.ClientRequest.patch(comment_url)
+    } else {
+        http.ClientRequest.post(comment_url)
+    }
+    let cm_req1 = cm_req0.with_json(GhCommentBody { body: summary_md }).with_max_response_bytes(65_536)
+    let cm_req2 = match try cm_req1.with_bearer(install_token) {
+        .Ok(r) => r
+        .Err(_) => return .Err("invalid token header")
+    }
+    let cm_req = match try cm_req2.with_header("User-Agent", "redline-server") {
+        .Ok(r) => r
+        .Err(_) => return .Err("header error")
+    }
+    let cm_resp = match try http.Client.execute(cm_req) {
+        .Ok(r) => r
+        .Err(e) => return .Err("GitHub PR comment update failed: ${e.describe()}")
+    }
+    if cm_resp.status < 200 || cm_resp.status >= 300 {
+        return .Err("GitHub PR comment returned HTTP ${cm_resp.status}")
+    }
+
+    let done_p: [pg.Param; 1] = [pg.Param.text("$analysis_id")]
+    let _ = (try conn.exec(
+        "UPDATE github_decorations SET state = 'posted', posted_at = now(), last_error = NULL WHERE analysis_id = $1::bigint AND state != 'superseded'",
+        done_p,
+        0,
+        .None,
+    )).is_ok()
+    .Ok("posted")
+}

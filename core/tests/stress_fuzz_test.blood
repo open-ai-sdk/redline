@@ -1,0 +1,205 @@
+/// Phase 7 stress & deterministic mutation-fuzz harness (`core/tests/stress_fuzz_test.blood`):
+/// Validates all 6 AST parsers + semantic binders (`TS/JS`, `Go`, `Rust`, `Kotlin`, `Dart`, `Swift`),
+/// custom TOML 1.0 declarative rule loader, all 6 ecosystem `LockfileParser`s (`npm`, `go`, `cargo`,
+/// `gradle`, `pub`, `swift`), and all 3 coverage parsers (`LCOV`, `JaCoCo XML`, `Cobertura XML`)
+/// against malformed, truncated, binary NUL, invalid UTF-8, 3,000-level deep nesting, and
+/// deterministic pseudo-random byte-mutated inputs — asserting ZERO panics/crashes and clean
+/// structured `Warning` outcomes on hostile inputs.
+namespace redline_core.tests
+
+@overflow(wrap)
+priv fn next_xorshift64(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+priv fn make_deep_parens_source(prefix: str, depth: u64, suffix: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(prefix.len() + depth * 2 + suffix.len() + 8)
+    buf.push_str(prefix)
+    for _ in 0..depth { buf.push_byte('(') }
+    buf.push_str("1")
+    for _ in 0..depth { buf.push_byte(')') }
+    buf.push_str(suffix)
+    buf.to_str() ?? ""
+}
+
+priv fn mutate_utf8_seed(seed_text: str, mut rng: u64, mutations: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..seed_text.len() {
+        bytes.push(seed_text.byte(i))
+    }
+    if bytes.is_empty() { return bytes }
+    for _ in 0..mutations {
+        let r = next_xorshift64(mut rng)
+        let pos = r % bytes.len()
+        let op = (r >> 16) % 5
+        if op == 0 {
+            // Truncate tail
+            let cut = r % (bytes.len() + 1)
+            bytes.truncate(cut)
+            if bytes.is_empty() { break }
+        } else if op == 1 {
+            // Inject unmatched delimiter or quote
+            let delims: [u8; 8] = ['(', '{', '[', '<', '"', '\'', '`', ';']
+            bytes[pos] = delims[((r >> 24) % 8)]
+        } else if op == 2 {
+            // Inject operator bytes
+            let ops: [u8; 8] = ['!', '=', ':', '.', '?', '|', '&', '/']
+            bytes[pos] = ops[((r >> 24) % 8)]
+        } else if op == 3 {
+            // Inject arbitrary raw byte (including invalid UTF-8 `0xFF` or NUL `0x00`)
+            bytes[pos] = ((r >> 32) & 0xff).to_u8()
+        } else {
+            // Duplicate slice chunk
+            if bytes.len() < 4096 {
+                let b = bytes[pos]
+                bytes.push(b)
+            }
+        }
+    }
+    bytes
+}
+
+test "3,000-level deep nesting across all 6 language AST parsers trips NestingLimitExceeded cleanly without stack overflow" {
+    let cases: [(redline_core.shared.Lang, str, str, str); 6] = [
+        (.TS, "deep.ts", "export const x = ", ";\n"),
+        (.Go, "deep.go", "package p\nfunc f() { _ = ", " }\n"),
+        (.Rust, "deep.rs", "pub fn f() { let _ = ", "; }\n"),
+        (.Kotlin, "deep.kt", "package p\nfun f() { val x = ", " }\n"),
+        (.Dart, "deep.dart", "void f() { final x = ", "; }\n"),
+        (.Swift, "deep.swift", "func f() { let x = ", " }\n"),
+    ]
+
+    for c in cases {
+        let lang = c.0
+        let path = c.1.clone()
+        let deep_src = make_deep_parens_source(c.2, 3000, c.3)
+        let resp = redline_core.app.analyze_file_dto(redline_core.app.WorkerRequest {
+            schema_version: redline_core.app.WORKER_DTO_SCHEMA_VERSION
+            rel_path: path
+            lang
+            raw_source: deep_src
+            config_hash: "stress"
+            max_file_bytes: 1_048_576
+            max_nesting_depth: 128
+            file_timeout_ms: 2000
+            max_parameters: 7
+            max_cognitive_complexity: 15
+            disabled_rules: []
+            custom_rules_toml: ""
+        })
+        assert resp.incomplete
+        let saw_nesting = false
+        for w in resp.warnings {
+            if w.kind is .NestingLimitExceeded {
+                saw_nesting = true
+            }
+        }
+        assert saw_nesting
+    }
+}
+
+test "deterministic byte-mutation fuzzing over all 6 AST parsers, TOML rules, 6 lockfile parsers, and XML/LCOV coverage parsers never panics" {
+    let seeds: [(redline_core.shared.Lang, str, str); 6] = [
+        (.TS, "fuzz.tsx", "import { q } from './db'; export function App(req: any) { const x = req.query.id; return <div>{q(x)}</div>; }\n"),
+        (.Go, "fuzz.go", "package main\nimport \"database/sql\"\nfunc run(db *sql.DB, q string) { db.Query(q) }\n"),
+        (.Rust, "fuzz.rs", "use crate::db::run;\npub fn handle<'a>(s: &'a str) -> usize { let f = |x: &str| x.len(); f(s) }\n"),
+        (.Kotlin, "fuzz.kt", "package acme\nclass Svc(val db: Db) { fun go(x: String?) { val y = x ?: \"\"; db.exec(\"SELECT $$y\") } }\n"),
+        (.Dart, "fuzz.dart", "class Svc { final Db db; Svc(this.db); Future<void> run(String s) async { db.rawQuery('SELECT $$s'); } }\n"),
+        (.Swift, "fuzz.swift", "struct Svc { func run(for id: String?) { guard let v = id else { return }; print(\"\\(v)\") } }\n"),
+    ]
+
+    let rng: u64 = 0x9e37_79b9_7f4a_7c15u64
+    let guards = redline_core.domain.ResourceGuards {
+        max_file_bytes: 65_536
+        max_nesting_depth: 64
+        file_timeout_ns: 1_000_000_000
+        max_parse_steps: 100_000
+    }
+
+    // 1. 180 mutated inputs across all 6 AST parsers + semantic binders + DTO pipeline
+    for s in seeds {
+        let lang = s.0
+        let fname = s.1
+        let base_code = s.2
+        for round in 0..30u64 {
+            let mutated_bytes = mutate_utf8_seed(base_code, mut rng, (round % 7) + 1)
+            if redline_core.domain.validate_source_bytes(fname, mutated_bytes.view_of(), guards) is .Ok(valid_utf8) {
+                let resp = redline_core.app.analyze_file_dto(redline_core.app.WorkerRequest {
+                    schema_version: redline_core.app.WORKER_DTO_SCHEMA_VERSION
+                    rel_path: fname.clone()
+                    lang
+                    raw_source: valid_utf8
+                    config_hash: "fuzz"
+                    max_file_bytes: 65_536
+                    max_nesting_depth: 64
+                    file_timeout_ms: 1000
+                    max_parameters: 7
+                    max_cognitive_complexity: 15
+                    disabled_rules: []
+                    custom_rules_toml: ""
+                })
+                assert resp.schema_version == redline_core.app.WORKER_DTO_SCHEMA_VERSION
+            }
+        }
+    }
+
+    // 2. Hostile / malformed TOML custom rules (duplicate keys, reserved prefixes, invalid regex, unclosed quotes)
+    let hostile_tomls: [str; 6] = [
+        "[[rules]]\nid = \"js/reserved\"\nlang = \"ts\"\nseverity = \"major\"\ncategory = \"bug\"\nmessage = \"x\"\npattern = \"eval(\"",
+        "[[rules]]\nid = \"custom/bad-re\"\nlang = \"ts\"\nseverity = \"major\"\ncategory = \"bug\"\nmessage = \"x\"\nregex = \"([unclosed\"",
+        "[[rules]]\nid = \"a\"\nid = \"dup\"\n",
+        "\x00\x01[[rules]]",
+        "[[rules]]\nid = \"custom/unterminated",
+        "[[rules]]\nid = \"custom/unknown-lang\"\nlang = \"cobol\"\nseverity = \"major\"\ncategory = \"bug\"\nmessage = \"x\"\npattern = \"foo\"",
+    ]
+    for ht in hostile_tomls {
+        let parsed = try redline_core.domain.rules.parse_declarative_rules_toml(ht)
+        assert parsed.is_err()
+    }
+
+    // 3. Hostile / truncated / malformed lockfiles across all 6 ecosystems
+    let npm_p = redline_core.domain.deps.NpmLockfileParser.new()
+    let go_p = redline_core.domain.deps.GoLockfileParser.new()
+    let cargo_p = redline_core.domain.deps.CargoLockfileParser.new()
+    let gradle_p = redline_core.domain.deps.GradleLockfileParser.new()
+    let pub_p = redline_core.domain.deps.PubspecLockfileParser.new()
+    let swift_p = redline_core.domain.deps.SwiftPmLockfileParser.new()
+
+    let bad_lock_inputs: [str; 5] = [
+        "",
+        "{ truncated",
+        "\x00binary\x00lock",
+        "bad:line:without:equals",
+        "[[package]]\nname = \"only-name-no-version\"\n",
+    ]
+    for bad in bad_lock_inputs {
+        let raw: [u8] = bad
+        let _ = npm_p.parse_lockfile("package-lock.json", raw, 4096)
+        let _ = go_p.parse_lockfile("go.mod", raw, 4096)
+        let _ = go_p.parse_lockfile("go.sum", raw, 4096)
+        let _ = cargo_p.parse_lockfile("Cargo.lock", raw, 4096)
+        let _ = gradle_p.parse_lockfile("gradle.lockfile", raw, 4096)
+        let _ = pub_p.parse_lockfile("pubspec.lock", raw, 4096)
+        let _ = swift_p.parse_lockfile("Package.resolved", raw, 4096)
+    }
+
+    // 4. Hostile XML (XXE DOCTYPE/ENTITY, truncated tags, deep tags) & malformed LCOV coverage inputs
+    let hostile_covs: [(str, str); 4] = [
+        ("xxe.xml", "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><coverage><packages><package><classes><class filename=\"&xxe;\"><lines><line number=\"1\" hits=\"1\"/></lines></class></classes></package></packages></coverage>"),
+        ("trunc.xml", "<report><package name=\"com/acme\"><sourcefile name=\"A.kt\"><line nr=\"1\" ci=\"2\""),
+        ("deep.xml", "<a><b><c><d><e><f><g><h><i><j><unclosed>"),
+        ("bad.info", "SF:\nDA:not_a_number,xyz\nend_of_record\n"),
+    ]
+    for hc in hostile_covs {
+        let cmap = redline_core.domain.CoverageMap.new()
+        let _ = redline_core.domain.import_coverage_text(hc.0, hc.1, mut cmap)
+        // XXE entity `&xxe;` is never expanded to `/etc/passwd`!
+        assert cmap.lookup_file("/etc/passwd").is_none()
+    }
+    assert true
+}

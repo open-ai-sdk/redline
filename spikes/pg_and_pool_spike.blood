@@ -1,0 +1,188 @@
+/// Phase 1 spike: PostgreSQL 17 wire driver (`pkg/pg` — `pg_advisory_lock`, parameterized
+/// `INSERT`/`SELECT`, `Conn.tx` rollback), connection pool lifecycle (`pkg/pool`), background
+/// timer task (`std.tasks`), and `SIGTERM` watcher graceful drain (`std.sys.Signals`).
+namespace redline_spikes
+
+@derive(Copy, Eq)
+priv struct AbortTx {}
+
+priv fn unlock_advisory(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    (try conn.simple_query("SELECT pg_advisory_unlock(26122401)")).is_ok()
+}
+
+priv fn run_live_pg_checks(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    // 1. Advisory lock acquire (`pg_advisory_lock`) + temp table setup.
+    if (try conn.simple_query("SELECT pg_advisory_lock(26122401)")).is_err() { return false }
+    if (try conn.simple_query("CREATE TEMP TABLE spike_items (id BIGINT PRIMARY KEY, label TEXT NOT NULL)")).is_err() {
+        let _ = unlock_advisory(mut conn)
+        return false
+    }
+
+    // 2. Parameterized INSERT inside a committed transaction.
+    let params_ins: [pg.Param; 2] = [pg.Param.text("1"), pg.Param.text("committed")]
+    let ins_res: Option<i64> = try {
+        conn.tx { mut tx_conn =>
+            tx_conn.exec(
+                "INSERT INTO spike_items (id, label) VALUES ($1::bigint, $2)",
+                params_ins,
+                1,
+                .Auto,
+            )?
+        }?
+    }
+    let .Some(inserted) = ins_res else {
+        let _ = unlock_advisory(mut conn)
+        return false
+    }
+    if inserted != 1 {
+        let _ = unlock_advisory(mut conn)
+        return false
+    }
+
+    // 3. Transaction rollback when callback fails: row 2 MUST NOT persist.
+    let params_rb: [pg.Param; 2] = [pg.Param.text("2"), pg.Param.text("rolled_back")]
+    let rb_res: Option<()> = try {
+        conn.tx { mut tx_conn =>
+            let _ = tx_conn.exec(
+                "INSERT INTO spike_items (id, label) VALUES ($1::bigint, $2)",
+                params_rb,
+                2,
+                .Auto,
+            )?
+            fail AbortTx {}
+        }?
+    }
+    if rb_res.is_some() {
+        let _ = unlock_advisory(mut conn)
+        return false
+    }
+
+    // 4. Verify only committed row 1 exists, then release advisory lock.
+    let empty_params: [pg.Param; 0] = []
+    let qr_res = try conn.query("SELECT label FROM spike_items ORDER BY id", empty_params, 3, .Auto)
+    let unlocked = unlock_advisory(mut conn)
+    if !unlocked { return false }
+    let .Ok(qr) = qr_res else { return false }
+    if qr.rows.len() != 1 || qr.rows[0].is_empty() { return false }
+    let .Some(cell) = qr.rows[0][0].clone() else { return false }
+    match try std.text.from_utf8(cell) {
+        .Ok(label) => label == "committed"
+        .Err(_) => false
+    }
+}
+
+test "pool leases, reuses, evicts, and drains cleanly alongside SignalWatcher and timer race" {
+    let p = pool.Pool.new<u64>(pool.Config {
+        max_size: 2
+        min_idle: 0
+        idle_ttl_ns: 1_000
+        max_lifetime_ns: 10_000
+        max_keys: 0
+    })?
+
+    let c1_ticket = match p.acquire(100)? {
+        .Create { ticket } => ticket
+        .Reused { ticket, .. } => ticket
+    }
+    assert p.release(move c1_ticket, 42, 200).is_none()
+
+    let c2_ticket = match p.acquire(250)? {
+        .Reused { value, ticket } => {
+            assert value == 42
+            ticket
+        }
+        .Create { ticket } => {
+            assert false
+            ticket
+        }
+    }
+    assert p.release(move c2_ticket, 42, 300).is_none()
+    let evicted = p.evict_expired(5_000)
+    assert evicted.len() == 1 && evicted[0] == 42
+    assert p.close().is_empty()
+
+    // Background timer race + SIGTERM SignalWatcher lifecycle.
+    provide { std.tasks.Tasks.Deterministic } {
+        let winner = race {
+            { std.tasks.sleep(std.time.millis(5))?; "timer_tick" },
+            { std.tasks.sleep(std.time.millis(50))?; "shutdown" },
+        }
+        assert winner == "timer_tick"
+    }
+
+    provide { std.sys.Host } {
+        let watcher = std.sys.Signals.open([.Term])?
+        let polled = try std.sys.Signals.try_recv(watcher)
+        watcher.close()?
+        assert polled?.is_none()
+    }
+}
+
+test "postgresql 17 advisory lock, parameterized query, transaction rollback, and pooled reuse" {
+    provide { std.sys.Host } {
+        let url_opt = std.sys.Env.var("REDLINE_SPIKE_DATABASE_URL")
+        if url_opt is .Some(db_url) && !db_url.is_empty() {
+            let cfg = pg.Config.from_url(db_url)?
+            let conn = pg.connect(cfg)?
+            let checks_ok = run_live_pg_checks(mut conn)
+
+            let db_pool = try pool.Pool.new<pg.Conn>(pool.Config {
+                max_size: 2
+                min_idle: 1
+                idle_ttl_ns: 60_000_000_000
+                max_lifetime_ns: 300_000_000_000
+                max_keys: 0
+            })
+            match move db_pool {
+                .Ok(p) => {
+                    let reused_ok = match try p.acquire(1) {
+                        .Ok(out1) => {
+                            let t1 = match move out1 {
+                                .Create { ticket } => ticket
+                                .Reused { value, ticket } => {
+                                    value.close()
+                                    ticket
+                                }
+                            }
+                            let healthy = checks_ok && !conn.is_closed()
+                            if p.release_if_healthy(move t1, move conn, healthy, 2) is .Some(extra) {
+                                extra.close()
+                            }
+                            match try p.acquire(3) {
+                                .Ok(out2) => match move out2 {
+                                    .Reused { value, ticket } => {
+                                        let ping_ok = (try value.simple_query("SELECT 1")).is_ok()
+                                        p.discard(move ticket)
+                                        value.close()
+                                        ping_ok
+                                    }
+                                    .Create { ticket } => {
+                                        p.discard(move ticket)
+                                        false
+                                    }
+                                }
+                                .Err(_) => false
+                            }
+                        }
+                        .Err(_) => {
+                            conn.close()
+                            false
+                        }
+                    }
+                    let closed_idle = p.close()
+                    for rem in move closed_idle { rem.close() }
+                    let remaining = pool.Pool.into_idle(move p)
+                    for rem in move remaining { rem.close() }
+                    assert checks_ok
+                    assert reused_ok
+                }
+                .Err(_) => {
+                    conn.close()
+                    assert false
+                }
+            }
+        } else {
+            assert true
+        }
+    }
+}

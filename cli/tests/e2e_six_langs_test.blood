@@ -1,0 +1,143 @@
+/// Phase 6 mixed 6-language E2E verification suite (`cli/tests/e2e_six_langs_test.blood`):
+/// - Scans a workspace containing all 6 languages (`.ts`, `.go`, `.rs`, `.kt`, `.dart`, `.swift`)
+///   and all 6 lockfiles (`package-lock.json`, `go.mod`, `Cargo.lock`, `gradle.lockfile`,
+///   `pubspec.lock`, `Package.resolved`).
+/// - Verifies byte-identical JSON and SARIF 2.1.0 outputs across consecutive runs.
+/// - Verifies CycloneDX 1.6 and SPDX 2.3 SBOM generation covering all 6 ecosystems' PURLs.
+namespace redline_cli
+
+priv fn run_mixed_six_lang_suite(root: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { std.sys.IoError, std.NotFound } {
+    std.sys.Fs.make_dir_all("$root/src")?
+
+    // 1. TypeScript
+    std.sys.write_text("$root/src/app.ts", """
+export function runTs(req: any, db: any) {
+  const id = req.query.id;
+  return db.query("SELECT * FROM ts_items WHERE id = " + id);
+}
+""")?
+
+    // 2. Go
+    std.sys.write_text("$root/src/handler.go", """
+package main
+
+import (
+    "database/sql"
+    "net/http"
+)
+
+func HandleGo(w http.ResponseWriter, r *http.Request, db *sql.DB) {
+    id := r.FormValue("id")
+    db.Query("SELECT * FROM go_items WHERE id = " + id)
+}
+""")?
+
+    // 3. Rust
+    std.sys.write_text("$root/src/service.rs", """
+pub async fn handle_rs(req: Request) {
+    let id = req.query_string();
+    let q = format!("SELECT * FROM rs_items WHERE id = {}", id);
+    sqlx::query(q);
+}
+""")?
+
+    // 4. Kotlin
+    std.sys.write_text("$root/src/Controller.kt", """
+package com.acme
+
+class Controller(val jdbcTemplate: JdbcTemplate) {
+    fun handleKt(call: ApplicationCall) {
+        val id = call.parameters["id"]!!
+        jdbcTemplate.query("SELECT * FROM kt_items WHERE id = $$id")
+    }
+}
+""")?
+
+    // 5. Dart
+    std.sys.write_text("$root/src/server.dart", """
+class DartApi {
+  Future<void> handleDart(Request request, Database db) async {
+    final id = request.url.queryParameters['id'];
+    db.rawQuery("SELECT * FROM dart_items WHERE id = $$id");
+  }
+}
+""")?
+
+    // 6. Swift
+    std.sys.write_text("$root/src/Routes.swift", r#"
+import Vapor
+
+struct Routes {
+    func handleSwift(req: Request, db: Database) {
+        guard let id = req.parameters.get("id") else { return }
+        db.raw("SELECT * FROM swift_items WHERE id = \(id)")
+    }
+}
+"#)?
+
+    // All 6 lockfiles
+    std.sys.write_text("$root/package-lock.json", r#"{"name":"mix","lockfileVersion":3,"packages":{"":{"dependencies":{"express":"4.21.0"}},"node_modules/express":{"version":"4.21.0","license":"MIT"}}}"#)?
+    std.sys.write_text("$root/go.mod", "module acme/mix\n\ngo 1.23\n\nrequire github.com/gin-gonic/gin v1.9.1\n")?
+    std.sys.write_text("$root/Cargo.lock", "version = 3\n\n[[package]]\nname = \"sqlx\"\nversion = \"0.8.2\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n")?
+    std.sys.write_text("$root/gradle.lockfile", "io.ktor:ktor-server-core:2.3.12=compileClasspath\nempty=\n")?
+    std.sys.write_text("$root/pubspec.lock", "packages:\n  shelf:\n    dependency: \"direct main\"\n    version: \"1.4.2\"\n")?
+    std.sys.write_text("$root/Package.resolved", r#"{"pins":[{"identity":"vapor","location":"https://github.com/vapor/vapor.git","state":{"version":"4.102.1"}}],"version":2}"#)?
+
+    let opts1 = redline_core.app.ScanRunOptions.for_target(root)
+    let run1 = match redline_core.app.run_scan(opts1) {
+        .Ok(r) => r
+        .Err(_) => fail std.NotFound {}
+    }
+    let opts2 = redline_core.app.ScanRunOptions.for_target(root)
+    let run2 = match redline_core.app.run_scan(opts2) {
+        .Ok(r) => r
+        .Err(_) => fail std.NotFound {}
+    }
+
+    assert run1.report.files_scanned == 6
+    assert run1.report.incomplete_files == 0
+    assert run1.report.dependencies.len() == 6
+
+    // Byte-identical JSON & SARIF across runs!
+    let json1 = report.render_json_report(run1.report)
+    let json2 = report.render_json_report(run2.report)
+    assert json1 == json2
+
+    let sarif1 = report.render_sarif_report(run1.report)
+    let sarif2 = report.render_sarif_report(run2.report)
+    assert sarif1 == sarif2
+
+    // All 6 languages emitted SQL-injection taint issues with non-empty snippets & taint_steps!
+    assert json1.contains("\"js/sql-injection\"")
+    assert json1.contains("\"go/sql-injection\"")
+    assert json1.contains("\"rs/sql-injection\"")
+    assert json1.contains("\"kt/sql-injection\"")
+    assert json1.contains("\"dart/sql-injection\"")
+    assert json1.contains("\"swift/sql-injection\"")
+
+    // CycloneDX 1.6 & SPDX 2.3 SBOM outputs include all 6 ecosystems' PURLs!
+    let cdx = report.render_cyclonedx_sbom("mix-repo", run1.report.dependencies.view_of())
+    let spdx = report.render_spdx_sbom("mix-repo", run1.report.dependencies.view_of())
+    for expected_purl in [
+        "pkg:npm/express@4.21.0",
+        "pkg:golang/github.com/gin-gonic/gin@v1.9.1",
+        "pkg:cargo/sqlx@0.8.2",
+        "pkg:maven/io.ktor/ktor-server-core@2.3.12",
+        "pkg:pub/shelf@1.4.2",
+        "pkg:swift/github.com/vapor/vapor@4.102.1",
+    ] {
+        assert cdx.contains(expected_purl)
+        assert spdx.contains(expected_purl)
+    }
+}
+
+test "mixed 6-language repo scan is byte-identical in JSON/SARIF and emits 6-ecosystem CycloneDX/SPDX SBOMs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("redline-6langs-")?
+        let res: Option<()> = try run_mixed_six_lang_suite(tmp.path())
+        tmp.close()?
+        assert res.is_some()
+    }
+}

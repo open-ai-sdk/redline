@@ -1,0 +1,246 @@
+/// Strict `redline.toml` configuration parser & validator (`deny_unknown_fields` + numeric bounds).
+/// Uses pure-Blood `pkg/toml` (`Spec.V1_0`, zero I/O).
+namespace redline_core.domain
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    TomlSyntax { message: str }
+    UnknownField { key: str }
+    InvalidType { key: str, expected: str }
+    OutOfBounds { key: str, message: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScanConfig {
+    pub max_file_bytes: u64
+    pub max_nesting_depth: u32
+    pub file_timeout_ms: u64
+    pub max_parameters: u32
+    pub max_cognitive_complexity: u32
+    pub fail_on_incomplete: bool
+    pub exclude: Vec<str>
+    pub disabled_rules: Vec<str>
+    pub gate_conditions: Vec<redline_core.shared.Condition>
+}
+
+pub fn ScanConfig.default_config() -> ScanConfig {
+    ScanConfig {
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES
+        max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH
+        file_timeout_ms: 2_000
+        max_parameters: 7
+        max_cognitive_complexity: 15
+        fail_on_incomplete: false
+        exclude: ["node_modules", "dist", "target", ".git", ".redline-cache"]
+        disabled_rules: []
+        gate_conditions: [
+            redline_core.shared.Condition {
+                metric: .NewBugs
+                op: .Gt
+                threshold_scaled_100: 0
+            },
+            redline_core.shared.Condition {
+                metric: .NewVulnerabilities
+                op: .Gt
+                threshold_scaled_100: 0
+            },
+        ]
+    }
+}
+
+priv fn is_allowed_key(key: str, allowed: [str]) -> bool {
+    for item in allowed {
+        if item == key { return true }
+    }
+    false
+}
+
+priv fn check_table_keys(
+    entries: [toml.Entry],
+    prefix: str,
+    allowed: [str],
+) fails { ConfigError } {
+    for entry in entries {
+        if !is_allowed_key(entry.key, allowed) {
+            let full_key: str = if prefix.is_empty() {
+                entry.key.clone()
+            } else {
+                "$prefix.${entry.key}"
+            }
+            fail ConfigError.UnknownField { key: full_key }
+        }
+    }
+}
+
+priv fn decode_string_array(v: toml.Value, key: str) -> Vec<str> fails { ConfigError } {
+    match v {
+        .Array(items) => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                match item {
+                    .Str(s) => out.push(s.clone())
+                    _ => fail ConfigError.InvalidType { key: key.clone(), expected: "array of strings" }
+                }
+            }
+            out
+        }
+        _ => fail ConfigError.InvalidType { key: key.clone(), expected: "array of strings" }
+    }
+}
+
+/// Parses and validates a `redline.toml` string with strict `deny_unknown_fields` and bounds checks.
+pub fn parse_scan_config(toml_text: str) -> ScanConfig fails { ConfigError } {
+    let doc = try {
+        toml.parse_with(toml_text, .V1_0)?
+    } catch {
+        toml.Error { msg, line, col, .. } => {
+            fail ConfigError.TomlSyntax { message: "line $line:$col: $msg" }
+        }
+    }
+
+    let cfg = ScanConfig.default_config()
+    let top_allowed: [str; 4] = ["scan", "thresholds", "rules", "gate"]
+    let .Table(top_entries) = doc else {
+        fail ConfigError.InvalidType { key: "<root>", expected: "table" }
+    }
+    check_table_keys(top_entries.view_of(), "", top_allowed)?
+
+    if doc.get_table("scan") is .Some(scan_tbl) {
+        let .Table(scan_entries) = scan_tbl else {
+            fail ConfigError.InvalidType { key: "scan", expected: "table" }
+        }
+        let scan_allowed: [str; 5] = [
+            "max_file_bytes",
+            "max_nesting_depth",
+            "file_timeout_ms",
+            "fail_on_incomplete",
+            "exclude",
+        ]
+        check_table_keys(scan_entries.view_of(), "scan", scan_allowed)?
+
+        if scan_tbl.get("max_file_bytes") is .Some(v) {
+            let .Int(n) = v else {
+                fail ConfigError.InvalidType { key: "scan.max_file_bytes", expected: "integer" }
+            }
+            if n < 1024 || n > 67_108_864 {
+                fail ConfigError.OutOfBounds { key: "scan.max_file_bytes", message: "must be in 1024..=67108864" }
+            }
+            cfg.max_file_bytes = n.to_u64()
+        }
+        if scan_tbl.get("max_nesting_depth") is .Some(v) {
+            let .Int(n) = v else {
+                fail ConfigError.InvalidType { key: "scan.max_nesting_depth", expected: "integer" }
+            }
+            if n < 16 || n > 4096 {
+                fail ConfigError.OutOfBounds { key: "scan.max_nesting_depth", message: "must be in 16..=4096" }
+            }
+            cfg.max_nesting_depth = n.to_u32()
+        }
+        if scan_tbl.get("file_timeout_ms") is .Some(v) {
+            let .Int(n) = v else {
+                fail ConfigError.InvalidType { key: "scan.file_timeout_ms", expected: "integer" }
+            }
+            if n < 10 || n > 60_000 {
+                fail ConfigError.OutOfBounds { key: "scan.file_timeout_ms", message: "must be in 10..=60000" }
+            }
+            cfg.file_timeout_ms = n.to_u64()
+        }
+        if scan_tbl.get("fail_on_incomplete") is .Some(v) {
+            let .Bool(flag) = v else {
+                fail ConfigError.InvalidType { key: "scan.fail_on_incomplete", expected: "boolean" }
+            }
+            cfg.fail_on_incomplete = flag
+        }
+        if scan_tbl.get("exclude") is .Some(v) {
+            cfg.exclude = decode_string_array(v, "scan.exclude")?
+        }
+    }
+
+    if doc.get_table("thresholds") is .Some(th_tbl) {
+        let .Table(th_entries) = th_tbl else {
+            fail ConfigError.InvalidType { key: "thresholds", expected: "table" }
+        }
+        let th_allowed: [str; 2] = ["parameters", "cognitive_complexity"]
+        check_table_keys(th_entries.view_of(), "thresholds", th_allowed)?
+
+        if th_tbl.get("parameters") is .Some(v) {
+            let .Int(n) = v else {
+                fail ConfigError.InvalidType { key: "thresholds.parameters", expected: "integer" }
+            }
+            if n < 1 || n > 256 {
+                fail ConfigError.OutOfBounds { key: "thresholds.parameters", message: "must be in 1..=256" }
+            }
+            cfg.max_parameters = n.to_u32()
+        }
+        if th_tbl.get("cognitive_complexity") is .Some(v) {
+            let .Int(n) = v else {
+                fail ConfigError.InvalidType { key: "thresholds.cognitive_complexity", expected: "integer" }
+            }
+            if n < 1 || n > 1000 {
+                fail ConfigError.OutOfBounds { key: "thresholds.cognitive_complexity", message: "must be in 1..=1000" }
+            }
+            cfg.max_cognitive_complexity = n.to_u32()
+        }
+    }
+
+    if doc.get_table("rules") is .Some(rules_tbl) {
+        let .Table(rules_entries) = rules_tbl else {
+            fail ConfigError.InvalidType { key: "rules", expected: "table" }
+        }
+        let rules_allowed: [str; 1] = ["disable"]
+        check_table_keys(rules_entries.view_of(), "rules", rules_allowed)?
+        if rules_tbl.get("disable") is .Some(v) {
+            cfg.disabled_rules = decode_string_array(v, "rules.disable")?
+        }
+    }
+
+    if doc.get_table("gate") is .Some(gate_tbl) {
+        let .Table(gate_entries) = gate_tbl else {
+            fail ConfigError.InvalidType { key: "gate", expected: "table" }
+        }
+        let gate_allowed: [str; 1] = ["conditions"]
+        check_table_keys(gate_entries.view_of(), "gate", gate_allowed)?
+        if gate_tbl.get("conditions") is .Some(cond_val) {
+            let .Array(cond_items) = cond_val else {
+                fail ConfigError.InvalidType { key: "gate.conditions", expected: "array of tables" }
+            }
+            let parsed_conds: Vec<redline_core.shared.Condition> = []
+            let cond_allowed: [str; 3] = ["metric", "op", "threshold"]
+            for item in cond_items {
+                let .Table(c_entries) = item else {
+                    fail ConfigError.InvalidType { key: "gate.conditions[]", expected: "table" }
+                }
+                check_table_keys(c_entries.view_of(), "gate.conditions", cond_allowed)?
+                let .Some(m_str) = item.get_str("metric") else {
+                    fail ConfigError.InvalidType { key: "gate.conditions.metric", expected: "string" }
+                }
+                let .Some(metric) = redline_core.shared.Metric.from_key(m_str) else {
+                    fail ConfigError.OutOfBounds { key: "gate.conditions.metric", message: "unknown metric '$m_str'" }
+                }
+                let .Some(op_str) = item.get_str("op") else {
+                    fail ConfigError.InvalidType { key: "gate.conditions.op", expected: "string ('gt' or 'lt')" }
+                }
+                let op: redline_core.shared.ConditionOp = if op_str == "gt" {
+                    .Gt
+                } else if op_str == "lt" {
+                    .Lt
+                } else {
+                    fail ConfigError.OutOfBounds { key: "gate.conditions.op", message: "must be 'gt' or 'lt'" }
+                }
+                let scaled: i64 = match item.get("threshold") {
+                    .Some(.Int(iv)) => iv * 100
+                    .Some(.Float(fv)) => (fv * 100.0).to_i64()
+                    _ => fail ConfigError.InvalidType { key: "gate.conditions.threshold", expected: "number" }
+                }
+                parsed_conds.push(redline_core.shared.Condition {
+                    metric
+                    op
+                    threshold_scaled_100: scaled
+                })
+            }
+            cfg.gate_conditions = parsed_conds
+        }
+    }
+
+    cfg
+}

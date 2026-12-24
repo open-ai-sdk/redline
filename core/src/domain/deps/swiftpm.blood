@@ -1,0 +1,203 @@
+/// Pure-Blood Swift Package Manager `Package.resolved` (v1, v2, and v3 JSON) `LockfileParser` (`deps/swiftpm`).
+/// - Supports v1 (`{ "object": { "pins": [...] }, "version": 1 }`) and v2/v3 (`{ "pins": [...], "version": 2|3 }`).
+/// - Extracts canonical `<host>/<owner>/<repo>` coordinates from `location` / `repositoryURL` (stripping `.git`)
+///   or falls back to `identity` / `package`.
+/// - Uses `state.version` when pinned to a release tag, else falls back to `state.revision` / `state.branch`
+///   (which `redline_server` explicitly marks `"unchecked"` during OSV SemVer matching).
+namespace redline_core.domain.deps
+
+@derive(Copy)
+pub struct SwiftPmLockfileParser {}
+
+pub fn SwiftPmLockfileParser.new() -> SwiftPmLockfileParser {
+    SwiftPmLockfileParser {}
+}
+
+priv fn parse_swift_repo_coords(url_raw: str, fallback_id: str) -> (Option<str>, str, str) {
+    let u0 = url_raw.trim()
+    if u0.is_empty() {
+        return (.None, fallback_id.clone(), fallback_id.clone())
+    }
+    let no_scheme: str = if u0.starts_with("https://") {
+        let sv: view str = u0[8..u0.len()]
+        sv.to_owned()
+    } else if u0.starts_with("http://") {
+        let sv: view str = u0[7..u0.len()]
+        sv.to_owned()
+    } else if u0.starts_with("git@") {
+        let sv: view str = u0[4..u0.len()]
+        sv.to_owned().replace(":", "/")
+    } else {
+        u0
+    }
+    let clean: str = if no_scheme.ends_with(".git") {
+        let cv: view str = no_scheme[0..no_scheme.len() - 4]
+        cv.to_owned()
+    } else {
+        no_scheme
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0..clean.len() {
+        if clean.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(pos) if pos > 0 && pos + 1 < clean.len() => {
+            let ns_v: view str = clean[0..pos]
+            let leaf_v: view str = clean[pos + 1..clean.len()]
+            (.Some(ns_v.to_owned()), leaf_v.to_owned(), clean)
+        }
+        _ => (.None, clean.clone(), clean)
+    }
+}
+
+pub fn parse_swift_package_resolved(
+    rel_path: str,
+    raw: [u8],
+    max_bytes: u64,
+) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+    if raw.len() > max_bytes {
+        return .Err(redline_core.shared.Warning {
+            kind: .MalformedLockfile
+            path: rel_path.clone()
+            message: "Package.resolved (${raw.len()} bytes) exceeds max_bytes ($max_bytes)"
+        })
+    }
+    let root = std.json.Cursor.new(raw)
+    let root_kind = match try root.kind() {
+        .Ok(k) => k
+        .Err(b) => {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "invalid JSON in Package.resolved: ${b.format_in(raw)}"
+            })
+        }
+    }
+    if !(root_kind is .Object) {
+        return .Err(redline_core.shared.Warning {
+            kind: .MalformedLockfile
+            path: rel_path.clone()
+            message: "Package.resolved root must be a JSON object"
+        })
+    }
+
+    // Locate `pins` array (top-level in v2/v3, or `object.pins` in v1)
+    let pins_opt: Option<std.json.Cursor> = match try root.opt_field("pins") {
+        .Ok(.Some(p)) => .Some(p)
+        _ => match try root.opt_field("object") {
+            .Ok(.Some(obj)) => match try obj.opt_field("pins") {
+                .Ok(.Some(p1)) => .Some(p1)
+                _ => .None
+            }
+            _ => .None
+        }
+    }
+    let .Some(pins_cur) = pins_opt else {
+        return .Err(redline_core.shared.Warning {
+            kind: .MalformedLockfile
+            path: rel_path.clone()
+            message: "Package.resolved missing 'pins' array"
+        })
+    }
+    if !(((try pins_cur.kind()).unwrap_or(.Null)) is .Array) {
+        return .Err(redline_core.shared.Warning {
+            kind: .MalformedLockfile
+            path: rel_path.clone()
+            message: "Package.resolved 'pins' must be an array"
+        })
+    }
+
+    let deps_by_purl: Map<str, redline_core.shared.Dependency> = Map.new()
+    let iter = pins_cur
+    while (try iter.next_elem()) is .Ok(.Some(pin)) {
+        if !(((try pin.kind()).unwrap_or(.Null)) is .Object) { continue }
+        let identity = match try pin.opt_str("identity") {
+            .Ok(.Some(s)) => s
+            _ => match try pin.opt_str("package") {
+                .Ok(.Some(p)) => p
+                _ => continue
+            }
+        }
+        let location = match try pin.opt_str("location") {
+            .Ok(.Some(l)) => l
+            _ => match try pin.opt_str("repositoryURL") {
+                .Ok(.Some(r)) => r
+                _ => ""
+            }
+        }
+        let version: str = if (try pin.opt_field("state")) is .Ok(.Some(st)) {
+            match try st.opt_str("version") {
+                .Ok(.Some(v)) if !v.is_empty() => v
+                _ => match try st.opt_str("revision") {
+                    .Ok(.Some(rev)) if !rev.is_empty() => "rev:$rev"
+                    _ => match try st.opt_str("branch") {
+                        .Ok(.Some(br)) if !br.is_empty() => "branch:$br"
+                        _ => "unknown"
+                    }
+                }
+            }
+        } else {
+            "unknown"
+        }
+
+        let (ns_opt, leaf, display_name) = parse_swift_repo_coords(location, identity)
+        let purl = match ns_opt {
+            .Some(ns) => {
+                let out = std.bytes.Bytes.with_capacity(display_name.len() + version.len() + 20)
+                out.push_str("pkg:swift/")
+                let segs = ns.split("/")
+                for idx in 0..segs.len() {
+                    if idx > 0 { out.push_byte('/') }
+                    let seg_p = redline_core.shared.format_purl("x", .None, segs[idx], "")
+                    let sv: view str = seg_p[6..seg_p.len()]
+                    out.push_str(sv.to_owned())
+                }
+                out.push_byte('/')
+                let base = redline_core.shared.format_purl("swift", .None, leaf, version)
+                let tv: view str = base[10..base.len()]
+                out.push_str(tv.to_owned())
+                out.to_str() ?? base
+            }
+            .None => redline_core.shared.format_purl("swift", .None, leaf, version)
+        }
+
+        deps_by_purl.insert(purl.clone(), redline_core.shared.Dependency {
+            ecosystem: "swiftpm"
+            name: display_name
+            version
+            purl
+            direct: true
+            license: ""
+            lockfile_path: rel_path.clone()
+        })
+    }
+
+    let list: Vec<redline_core.shared.Dependency> = []
+    for k in deps_by_purl.keys_view() {
+        if deps_by_purl.lookup(k) is .Some(d) { list.push(d) }
+    }
+    list.sort_by { a, b => redline_core.shared.Dependency.cmp_canonical(a, b) }
+    .Ok(list)
+}
+
+impl redline_core.shared.LockfileParser for SwiftPmLockfileParser {
+    fn ecosystem(parser: Self) -> str {
+        let _ = parser
+        "swiftpm"
+    }
+
+    fn matches_path(parser: Self, rel_path: str) -> bool {
+        let _ = parser
+        rel_path == "Package.resolved" || rel_path.ends_with("/Package.resolved")
+    }
+
+    fn parse_lockfile(
+        parser: Self,
+        rel_path: str,
+        raw: [u8],
+        max_bytes: u64,
+    ) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+        let _ = parser
+        parse_swift_package_resolved(rel_path, raw, max_bytes)
+    }
+}

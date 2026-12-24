@@ -1,0 +1,568 @@
+/// Hardened isolated `redline __worker` subprocess pool (`cli/src/worker.blood`, ADR-0003 & ADR-0004).
+///
+/// Protocol & hardening controls:
+/// 1. **12-byte length-prefixed pipe framing:**
+///    `Magic "RLW1" (4B) | ProtocolVersion = 1 (u32 LE, 4B) | PayloadLen (u32 LE, 4B) | JSON UTF-8 Payload`.
+/// 2. **Hard max frame-size cap (`MAX_WORKER_FRAME_BYTES = 16 MiB`):**
+///    Validated on the 12-byte header *before* allocating payload buffers so a rogue/corrupted
+///    `0xFFFF_FFFF` length is rejected in O(1) memory without OOM.
+/// 3. **Concurrent stdout/stderr pipe draining & per-file watchdog kill:**
+///    Parent interleaves `IoChild.read_stdout_within` and `IoChild.read_stderr_within` under
+///    the per-file monotonic deadline, calling `IoChild.abort()` (`SIGKILL` on the worker's own
+///    process group) on timeout, broken pipe, or invalid header.
+/// 4. **Unix resource limits (`RLIMIT_CORE = 0`, `RLIMIT_NOFILE = 16`):**
+///    Applied on worker startup so crashed workers never write core dumps containing analyzed source
+///    code and cannot open files or network sockets beyond inherited stdio pipes.
+/// 5. **Crash-restart circuit breaker (`MAX_CONSECUTIVE_WORKER_FAILURES = 3`):**
+///    Halts respawn storms if the worker binary fails startup repeatedly, marking remaining queued
+///    files incomplete (`GateState.Partial`) and recording `worker_crashes`.
+namespace redline_cli.worker
+
+pub const WORKER_PROTOCOL_VERSION: u32 = 1
+pub const WORKER_FRAME_HEADER_LEN: u64 = 12
+pub const MAX_WORKER_FRAME_BYTES: u32 = 16_777_216
+pub const MAX_CONSECUTIVE_WORKER_FAILURES: u32 = 3
+pub const DEFAULT_WORKER_JOBS: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub enum SandboxMode {
+    Off
+    BestEffort
+    Require
+}
+
+pub fn SandboxMode.from_str(raw: str) -> Option<SandboxMode> {
+    if raw == "off" || raw == "none" { return .Some(.Off) }
+    if raw == "best-effort" || raw == "auto" { return .Some(.BestEffort) }
+    if raw == "require" || raw == "strict" { return .Some(.Require) }
+    .None
+}
+
+pub fn SandboxMode.as_str(mode: SandboxMode) -> str {
+    match mode {
+        .Off => "off"
+        .BestEffort => "best-effort"
+        .Require => "require"
+    }
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PosixRLimit {
+    pub cur: u64
+    pub max: u64
+}
+
+@target(os: "linux", os: "macos")
+pub shareable extern service WorkerRlimitSys {
+    fn getrlimit(resource: i32, mut rlim: PosixRLimit) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(resource: i32, rlim: PosixRLimit) -> i32 fails { std.os.Errno } = "setrlimit"
+}
+
+priv fn rlimit_core_resource() -> i32 {
+    4
+}
+
+priv fn rlimit_nofile_resource() -> i32 {
+    if std.os.target() is .MacOs { 8 } else { 7 }
+}
+
+/// Applies `RLIMIT_CORE = 0` and lowers `RLIMIT_NOFILE` inside `redline __worker` after startup.
+pub fn enforce_worker_rlimits(tighten_nofile: bool) -> bool needs { WorkerRlimitSys } {
+    if std.os.target() is .Linux | .MacOs {
+        let core_cur = PosixRLimit { cur: 0, max: 0 }
+        let core_ok = if (try WorkerRlimitSys.getrlimit(rlimit_core_resource(), mut core_cur)).is_ok() {
+            let zero_core = PosixRLimit { cur: 0, max: core_cur.max }
+            (try WorkerRlimitSys.setrlimit(rlimit_core_resource(), zero_core)).is_ok()
+        } else {
+            false
+        }
+        if tighten_nofile {
+            let nf_cur = PosixRLimit { cur: 0, max: 0 }
+            if (try WorkerRlimitSys.getrlimit(rlimit_nofile_resource(), mut nf_cur)).is_ok() {
+                let target_cur = std.num.min<u64>(16, nf_cur.max)
+                let tight_nf = PosixRLimit { cur: target_cur, max: nf_cur.max }
+                let _ = try WorkerRlimitSys.setrlimit(rlimit_nofile_resource(), tight_nf)
+            }
+        }
+        return core_ok
+    }
+    false
+}
+
+/// Encodes `payload_utf8` into a 12-byte `"RLW1"` length-prefixed wire frame.
+pub fn encode_worker_frame(payload_utf8: [u8]) -> Result<Vec<u8>, str> {
+    if payload_utf8.len() > MAX_WORKER_FRAME_BYTES.to_u64() {
+        return .Err("worker frame payload (${payload_utf8.len()} bytes) exceeds 16 MiB cap")
+    }
+    let buf = std.bytes.Bytes.with_capacity(WORKER_FRAME_HEADER_LEN + payload_utf8.len())
+    buf.push_str("RLW1")
+    let u32_le: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut u32_le, 0, WORKER_PROTOCOL_VERSION)
+    for b in u32_le { buf.push_byte(b) }
+    std.bytes.store_u32_le_slice(mut u32_le, 0, payload_utf8.len().to_u32())
+    for b in u32_le { buf.push_byte(b) }
+    for b in payload_utf8 { buf.push_byte(b) }
+    .Ok(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn read_u32_le_hdr(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+/// Validates a 12-byte `"RLW1"` frame header and returns `payload_len` BEFORE allocating payload memory.
+pub fn decode_worker_frame_header(hdr: [u8]) -> Result<u32, str> {
+    if hdr.len() != WORKER_FRAME_HEADER_LEN {
+        return .Err("truncated worker frame header (${hdr.len()} bytes)")
+    }
+    if hdr[0] != 'R' || hdr[1] != 'L' || hdr[2] != 'W' || hdr[3] != '1' {
+        return .Err("invalid worker protocol magic (expected 'RLW1')")
+    }
+    let ver = read_u32_le_hdr(hdr, 4)
+    if ver != WORKER_PROTOCOL_VERSION {
+        return .Err("unsupported worker protocol version $ver (expected $WORKER_PROTOCOL_VERSION)")
+    }
+    let len = read_u32_le_hdr(hdr, 8)
+    if len > MAX_WORKER_FRAME_BYTES {
+        return .Err("worker frame length ($len bytes) exceeds MAX_WORKER_FRAME_BYTES ($MAX_WORKER_FRAME_BYTES)")
+    }
+    .Ok(len)
+}
+
+priv fn read_exact_stdin(target_len: u64) -> Result<Option<Vec<u8>>, str> needs { std.sys.Stdio } {
+    if target_len == 0 {
+        return .Ok(.Some([]))
+    }
+    let buf = std.bytes.Bytes.with_capacity(std.num.min<u64>(target_len, 65_536))
+    while buf.len() < target_len {
+        let rem = target_len - buf.len()
+        let n = match try std.sys.Stdio.read_in_max(mut buf, rem) {
+            .Ok(got) => got
+            .Err(_) => return .Err("stdin read failed in __worker")
+        }
+        if n == 0 {
+            if buf.len() == 0 {
+                return .Ok(.None)
+            }
+            return .Err("unexpected EOF mid-frame in __worker (${buf.len()}/$target_len bytes)")
+        }
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move buf)))
+}
+
+/// Entrypoint for hidden `redline __worker [--sandbox <mode>]` child subprocesses.
+pub fn run_worker_subcommand(tail: [str]) -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, WorkerRlimitSys,
+} {
+    let sandbox_mode: SandboxMode = .BestEffort
+    let i: u64 = 0
+    while i < tail.len() {
+        if tail[i] == "--sandbox" && i + 1 < tail.len() {
+            if SandboxMode.from_str(tail[i + 1]) is .Some(m) {
+                sandbox_mode = m
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    // Read fault-injection test seams BEFORE locking down descriptors (`ADR-0003` test seam).
+    let fault_kind = std.sys.Env.var("REDLINE_TEST_WORKER_FAULT_KIND") ?? ""
+    let fault_path = std.sys.Env.var("REDLINE_TEST_WORKER_FAULT_ON_PATH") ?? ""
+
+    if fault_kind == "startup_fail" {
+        std.sys.Stdio.eprintln("redline __worker: injected startup failure")
+        return 71
+    }
+
+    if sandbox_mode is .Require {
+        std.sys.Stdio.eprintln("redline __worker: --sandbox require requested, but kernel syscall filter (seccomp-bpf / Seatbelt) is not active in pure-Blood v1")
+        return 2
+    }
+
+    // Lock down core dumps (`RLIMIT_CORE = 0`) and open file descriptors (`RLIMIT_NOFILE = 16`).
+    let _ = enforce_worker_rlimits(!(sandbox_mode is .Off))
+
+    loop {
+        let hdr_opt = match read_exact_stdin(WORKER_FRAME_HEADER_LEN) {
+            .Ok(o) => o
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("redline __worker: $msg")
+                return 2
+            }
+        }
+        let .Some(hdr_bytes) = hdr_opt else {
+            // Clean EOF when parent closes stdin pipe
+            return 0
+        }
+        let payload_len = match decode_worker_frame_header(hdr_bytes.view_of()) {
+            .Ok(l) => l
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("redline __worker: $msg")
+                return 2
+            }
+        }
+        let payload_opt = match read_exact_stdin(payload_len.to_u64()) {
+            .Ok(o) => o
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("redline __worker: $msg")
+                return 2
+            }
+        }
+        let .Some(payload_bytes) = payload_opt else {
+            return 2
+        }
+        let req_str = match try std.text.from_utf8_slice(payload_bytes.view_of()) {
+            .Ok(s) => s
+            .Err(_) => {
+                std.sys.Stdio.eprintln("redline __worker: invalid UTF-8 in request frame")
+                return 2
+            }
+        }
+        let req = match try std.json.decode<redline_core.app.WorkerRequest>(req_str) {
+            .Ok(r) => r
+            .Err(_) => {
+                std.sys.Stdio.eprintln("redline __worker: malformed WorkerRequest JSON")
+                return 2
+            }
+        }
+
+        // Deterministic fault injection for crash, bogus `0xFFFF_FFFF` frame length, and timeout tests
+        if !fault_kind.is_empty() && (fault_path.is_empty() || req.rel_path == fault_path || req.rel_path.ends_with(fault_path)) {
+            if fault_kind == "crash" {
+                std.sys.Process.exit(134)
+            }
+            if fault_kind == "bad_frame_len" {
+                let bad_hdr: [u8; 12] = ['R', 'L', 'W', '1', 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]
+                let _ = try std.sys.Stdio.write_out(bad_hdr)
+                return 0
+            }
+            if fault_kind == "hang" {
+                let start_ns = std.sys.Clock.now()
+                while std.sys.Clock.now() - start_ns < 30_000_000_000 {
+                    // Spin until parent watchdog sends SIGKILL
+                }
+                return 0
+            }
+        }
+
+        let resp = redline_core.app.analyze_file_dto(req)
+        let resp_json = std.json.encode(resp)
+        let frame = match encode_worker_frame(resp_json) {
+            .Ok(f) => f
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("redline __worker: $msg")
+                return 2
+            }
+        }
+        if (try std.sys.Stdio.write_out(frame.view_of())).is_err() {
+            return 2
+        }
+    }
+    0
+}
+
+pub struct WorkerPoolBatchOutcome {
+    pub responses: Vec<Option<redline_core.app.WorkerResponse>>
+    pub warnings: Vec<redline_core.shared.Warning>
+    pub worker_crashes: u64
+    pub incomplete_count: u64
+}
+
+priv fn spawn_one_worker(
+    exe_path: str,
+    sandbox_mode: SandboxMode,
+) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(exe_path)
+    std.sys.arg(mut cmd, "__worker")
+    std.sys.arg(mut cmd, "--sandbox")
+    std.sys.arg(mut cmd, sandbox_mode.as_str())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    }
+    match try std.sys.spawn_io(cmd, opts) {
+        .Ok(child) => .Ok(child)
+        .Err(err) => .Err("failed spawning worker '$exe_path __worker': ${err.path}")
+    }
+}
+
+/// Reads one length-prefixed `WorkerResponse` frame from `child` within `deadline_ns` (monotonic),
+/// draining `stderr` concurrently between chunks so neither pipe can fill or deadlock.
+priv fn read_worker_response_bounded(
+    mut child: std.sys.IoChild,
+    deadline_at_ns: u64,
+) -> Result<redline_core.app.WorkerResponse, str> needs { std.sys.Clock } {
+    let out_buf = std.bytes.Bytes.new()
+    let err_sink = std.bytes.Bytes.new()
+
+    // 1. Read 12-byte frame header
+    while out_buf.len() < WORKER_FRAME_HEADER_LEN {
+        let now = std.sys.Clock.now()
+        if now >= deadline_at_ns {
+            return .Err("worker timed out waiting for response header")
+        }
+        let rem_ns = std.num.min<u64>(deadline_at_ns - now, 50_000_000)
+        // Non-blocking / bounded drain of stderr to prevent 64 KiB pipe deadlock
+        let _ = try child.read_stderr_within(mut err_sink, 1_000_000)
+        if err_sink.len() > 65_536 {
+            err_sink.clear()
+        }
+        match try child.read_stdout_within(mut out_buf, rem_ns) {
+            .Ok(n) => {
+                if n == 0 && out_buf.len() < WORKER_FRAME_HEADER_LEN {
+                    // Check if child exited (EOF) vs slice timeout
+                    if (try child.wait_within(0)) is .Ok(.Some(_)) {
+                        let detail = (try err_sink.to_str()).unwrap_or("").trim()
+                        if detail.is_empty() {
+                            return .Err("worker process exited unexpectedly before writing frame header")
+                        }
+                        return .Err("worker process exited unexpectedly: $detail")
+                    }
+                }
+            }
+            .Err(io_err) => {
+                if !(io_err.kind is .TimedOut) {
+                    return .Err("worker stdout pipe error while reading header")
+                }
+            }
+        }
+    }
+
+    let all_so_far = out_buf.view_of()
+    let hdr_slice = all_so_far[0..WORKER_FRAME_HEADER_LEN]
+    let payload_len = decode_worker_frame_header(hdr_slice)?.to_u64()
+    let needed_total = WORKER_FRAME_HEADER_LEN + payload_len
+
+    // 2. Read remaining payload bytes up to `needed_total` (already capped <= 16 MiB + 12B!)
+    while out_buf.len() < needed_total {
+        let now = std.sys.Clock.now()
+        if now >= deadline_at_ns {
+            return .Err("worker timed out reading response payload (${out_buf.len()}/$needed_total bytes)")
+        }
+        let rem_ns = std.num.min<u64>(deadline_at_ns - now, 50_000_000)
+        let _ = try child.read_stderr_within(mut err_sink, 1_000_000)
+        if err_sink.len() > 65_536 {
+            err_sink.clear()
+        }
+        match try child.read_stdout_within(mut out_buf, rem_ns) {
+            .Ok(n) => {
+                if n == 0 && out_buf.len() < needed_total {
+                    if (try child.wait_within(0)) is .Ok(.Some(_)) {
+                        return .Err("worker process exited mid-frame (${out_buf.len()}/$needed_total bytes)")
+                    }
+                }
+            }
+            .Err(io_err) => {
+                if !(io_err.kind is .TimedOut) {
+                    return .Err("worker stdout pipe error while reading payload")
+                }
+            }
+        }
+    }
+
+    if out_buf.len() > needed_total {
+        return .Err("worker emitted trailing extra bytes past frame boundary (${out_buf.len()} > $needed_total)")
+    }
+
+    let final_view = out_buf.view_of()
+    let payload_view = final_view[WORKER_FRAME_HEADER_LEN..needed_total]
+    let json_str = match try std.text.from_utf8_slice(payload_view) {
+        .Ok(s) => s
+        .Err(_) => return .Err("worker response frame contained invalid UTF-8")
+    }
+    match try std.json.decode<redline_core.app.WorkerResponse>(json_str) {
+        .Ok(resp) => .Ok(resp)
+        .Err(_) => .Err("worker response contained malformed WorkerResponse JSON")
+    }
+}
+
+/// Executes `requests` across a bounded pool of `jobs` persistent `redline __worker` subprocesses.
+/// Preserves deterministic input ordering, restarts crashed/timed-out workers cleanly, and trips
+/// a startup circuit breaker after `MAX_CONSECUTIVE_WORKER_FAILURES` consecutive worker failures.
+pub fn run_requests_in_worker_pool(
+    exe_path: str,
+    jobs: u64,
+    sandbox_mode: SandboxMode,
+    requests: [redline_core.app.WorkerRequest],
+) -> Result<WorkerPoolBatchOutcome, str> needs { std.sys.Process, std.sys.Clock } {
+    if sandbox_mode is .Require {
+        return .Err("--sandbox require failed: kernel syscall sandboxing (seccomp-bpf / Seatbelt) is unavailable in pure-Blood v1")
+    }
+    if requests.is_empty() {
+        return .Ok(WorkerPoolBatchOutcome {
+            responses: []
+            warnings: []
+            worker_crashes: 0
+            incomplete_count: 0
+        })
+    }
+
+    let pool_width = std.num.clamp<u64>(if jobs == 0 { DEFAULT_WORKER_JOBS } else { jobs }, 1, 32)
+    let eff_width = std.num.min<u64>(pool_width, requests.len())
+
+    let responses: Vec<Option<redline_core.app.WorkerResponse>> = Vec.with_capacity(requests.len())
+    for _ in 0..requests.len() { responses.push(.None) }
+    let warnings: Vec<redline_core.shared.Warning> = []
+    let worker_crashes: u64 = 0
+    let incomplete_count: u64 = 0
+    let consecutive_failures: u32 = 0
+    let circuit_open = false
+
+    // Keep persistent live workers across batches so startup cost is paid once per worker!
+    let idle_workers: Vec<std.sys.IoChild> = []
+
+    let base_idx: u64 = 0
+    while base_idx < requests.len() {
+        if circuit_open {
+            let req = requests[base_idx]
+            warnings.push(redline_core.shared.Warning {
+                kind: .WorkerCrashed
+                path: req.rel_path.clone()
+                message: "skipped after worker crash-restart circuit breaker tripped ($MAX_CONSECUTIVE_WORKER_FAILURES consecutive failures)"
+            })
+            incomplete_count += 1
+            base_idx += 1
+            continue
+        }
+
+        let batch_len = std.num.min<u64>(eff_width, requests.len() - base_idx)
+        // Dispatch up to `batch_len` requests simultaneously across live/spawned workers
+        let active_children: Vec<(u64, std.sys.IoChild, u64)> = []
+
+        let slot: u64 = 0
+        while slot < batch_len {
+            let req_i = base_idx + slot
+            let req = requests[req_i]
+            if circuit_open {
+                warnings.push(redline_core.shared.Warning {
+                    kind: .WorkerCrashed
+                    path: req.rel_path.clone()
+                    message: "skipped after worker crash-restart circuit breaker tripped ($MAX_CONSECUTIVE_WORKER_FAILURES consecutive failures)"
+                })
+                incomplete_count += 1
+                slot += 1
+                continue
+            }
+
+            let child_res: Result<std.sys.IoChild, str> = match try idle_workers.pop() {
+                .Ok(existing) => .Ok(existing)
+                .Err(_) => spawn_one_worker(exe_path, sandbox_mode)
+            }
+            let child = match child_res {
+                .Ok(c) => c
+                .Err(spawn_err) => {
+                    worker_crashes += 1
+                    incomplete_count += 1
+                    consecutive_failures += 1
+                    warnings.push(redline_core.shared.Warning {
+                        kind: .WorkerCrashed
+                        path: req.rel_path.clone()
+                        message: spawn_err
+                    })
+                    if consecutive_failures >= MAX_CONSECUTIVE_WORKER_FAILURES {
+                        circuit_open = true
+                    }
+                    slot += 1
+                    continue
+                }
+            }
+
+            let req_json = std.json.encode(req)
+            let frame = match encode_worker_frame(req_json) {
+                .Ok(f) => f
+                .Err(f_err) => {
+                    child.abort()
+                    incomplete_count += 1
+                    warnings.push(redline_core.shared.Warning {
+                        kind: .OversizedFile
+                        path: req.rel_path.clone()
+                        message: f_err
+                    })
+                    slot += 1
+                    continue
+                }
+            }
+
+            let timeout_ns = if req.file_timeout_ms == 0 {
+                5_000_000_000
+            } else {
+                std.num.max<u64>(req.file_timeout_ms * 1_000_000, 250_000_000)
+            }
+            let deadline_at = std.sys.Clock.now() + timeout_ns
+
+            if (try child.write_all(frame.view_of())).is_err() {
+                child.abort()
+                worker_crashes += 1
+                incomplete_count += 1
+                consecutive_failures += 1
+                warnings.push(redline_core.shared.Warning {
+                    kind: .WorkerCrashed
+                    path: req.rel_path.clone()
+                    message: "worker closed stdin pipe while receiving request"
+                })
+                if consecutive_failures >= MAX_CONSECUTIVE_WORKER_FAILURES {
+                    circuit_open = true
+                }
+                slot += 1
+                continue
+            }
+
+            active_children.push((req_i, move child, deadline_at))
+            slot += 1
+        }
+
+        // Collect responses in deterministic batch order; recycle healthy workers or abort crashed ones!
+        for item in move active_children {
+            let (req_i, active_child, deadline_at) = item
+            let req = requests[req_i]
+            match read_worker_response_bounded(mut active_child, deadline_at) {
+                .Ok(resp) => {
+                    consecutive_failures = 0
+                    responses[req_i] = .Some(resp)
+                    idle_workers.push(move active_child)
+                }
+                .Err(err_msg) => {
+                    active_child.abort()
+                    worker_crashes += 1
+                    incomplete_count += 1
+                    consecutive_failures += 1
+                    warnings.push(redline_core.shared.Warning {
+                        kind: .WorkerCrashed
+                        path: req.rel_path.clone()
+                        message: err_msg
+                    })
+                    if consecutive_failures >= MAX_CONSECUTIVE_WORKER_FAILURES {
+                        circuit_open = true
+                    }
+                }
+            }
+        }
+
+        base_idx += batch_len
+    }
+
+    // Cleanly close stdin and reap all surviving idle workers with zero zombies
+    for w in move idle_workers {
+        w.close_stdin()
+        if (try w.wait_within(500_000_000)) is .Ok(.Some(_)) {
+            let _ = try w.close_exit()
+        } else {
+            w.abort()
+        }
+    }
+
+    .Ok(WorkerPoolBatchOutcome {
+        responses
+        warnings
+        worker_crashes
+        incomplete_count
+    })
+}

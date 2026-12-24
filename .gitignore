@@ -1,0 +1,72 @@
+# Blood compiler store & build outputs
+.blood/
+target/
+*.dSYM/
+*.o
+*.a
+*.so
+*.dylib
+*.bin
+*.core
+core.*
+!core/
+
+# Secrets, keys & environment
+secrets/
+deploy/secrets/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Database dumps & local runtime data
+*.dump
+*.sql.gz
+*.sqlite
+*.sqlite3
+*.db
+
+# Redline scan cache, baselines & generated report/SBOM outputs
+.redline/
+.redline-cache/
+*.redline-upload.json.gz
+redline-upload.json.gz
+redline-baseline.json
+redline.sarif
+*.sarif
+*.cdx.json
+*.spdx.json
+*.tok.tmp
+
+# Web UI (Bun / Vite / Solid / TypeScript / Vitest)
+web/node_modules/
+web/dist/
+web/.tanstack/
+web/.vite/
+web/coverage/
+web/*.tsbuildinfo
+web/.env
+web/.env.*
+!web/.env.example
+
+# Logs, coverage & temporary files
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+bun-debug.log*
+coverage/
+tmp/
+*.tmp
+*.swp
+*.swo
+
+# Editor & OS metadata
+.DS_Store
+._*
+Thumbs.db
+.vscode/
+.idea/

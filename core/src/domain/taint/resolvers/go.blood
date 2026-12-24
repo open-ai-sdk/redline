@@ -1,0 +1,138 @@
+/// Go cross-file package & import resolver (`taint/resolvers/go`, ADR-0027 & ADR-0031).
+///
+/// Resolves:
+/// 1. Same-package functions across sibling `.go` files in the same directory (`dirname(a) == dirname(b)`
+///    and `package_a == package_b`, including unexported lowercase package helpers).
+/// 2. Imported package calls `pkg.ExportedFn(...)` where `pkg` matches an explicit import alias or
+///    Go's default import identifier (`github.com/acme/app/internal/repo` -> `repo`) and the candidate
+///    file's directory path ends with the import path suffix (`internal/repo` or `repo`) and `is_exported`.
+/// 3. Unique receiver method calls `(r *Repo) Save(...)` within the same or imported package.
+namespace redline_core.domain.taint.resolvers.go
+
+pub fn go_file_dir(rel_path: str) -> str {
+    let clean = rel_path.replace("\\", "/")
+    let parts = clean.split("/")
+    if parts.len() <= 1 { return "" }
+    let dirs: Vec<str> = []
+    for i in 0..(parts.len() - 1) {
+        dirs.push(parts[i].clone())
+    }
+    std.text.join(dirs, "/")
+}
+
+priv fn dir_matches_go_import_spec(cand_dir: str, cand_pkg: str, module_spec: str) -> bool {
+    let spec = module_spec.trim()
+    if spec.is_empty() || cand_dir.is_empty() {
+        return !cand_pkg.is_empty() && spec == cand_pkg
+    }
+    if spec == cand_dir || spec.ends_with("/$cand_dir") || cand_dir.ends_with("/$spec") {
+        return true
+    }
+    let segs = spec.split("/")
+    if !segs.is_empty() {
+        let last = segs[segs.len() - 1].clone()
+        let eff_last = if segs.len() >= 2 && last.len() >= 2 && last.byte(0) == 'v' && last.byte(1) >= '0' && last.byte(1) <= '9' {
+            segs[segs.len() - 2].clone()
+        } else {
+            last
+        }
+        let dir_segs = cand_dir.split("/")
+        let dir_leaf = if dir_segs.is_empty() { cand_dir.clone() } else { dir_segs[dir_segs.len() - 1].clone() }
+        if dir_leaf == eff_last && (cand_pkg.is_empty() || cand_pkg == eff_last) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn resolve_go_callee(
+    caller_rel_path: str,
+    caller_pkg: str,
+    imports: [redline_core.domain.taint.ImportBindingFact],
+    callee_name: str,
+    arity: u32,
+    summaries: [redline_core.domain.taint.FunctionTaintSummary],
+) -> Option<u64> {
+    let clean = callee_name.trim()
+    if clean.is_empty() { return .None }
+    let caller_dir = go_file_dir(caller_rel_path)
+
+    // Case 1: `pkgOrRecv.Func`
+    if (try clean.find(".")) is .Ok(dp) {
+        let lhs_v: view str = clean[0..dp]
+        let rhs_v: view str = clean[dp + 1..clean.len()]
+        if rhs_v.contains(".") { return .None }
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+
+        // 1a. Check if `lhs` is an imported Go package alias/ident
+        let import_spec_opt: Option<str> = .None
+        for imp in imports {
+            if imp.local_name == lhs {
+                import_spec_opt = .Some(imp.module_spec.clone())
+                break
+            }
+        }
+        if import_spec_opt is .Some(spec) {
+            // Exported Go functions start with ASCII uppercase `'A'..'Z'`
+            if rhs.is_empty() || rhs.byte(0) < 'A' || rhs.byte(0) > 'Z' {
+                return .None
+            }
+            let matched: Option<u64> = .None
+            for idx in 0..summaries.len() {
+                let s = summaries[idx]
+                if !(s.lang is .Go) || s.file_path == caller_rel_path { continue }
+                if !s.receiver_type.is_empty() { continue }
+                if s.fn_name != rhs || s.arity != arity { continue }
+                let s_dir = go_file_dir(s.file_path)
+                if dir_matches_go_import_spec(s_dir, s.package_or_module, spec) {
+                    if matched.is_some() { return .None }
+                    matched = .Some(idx)
+                }
+            }
+            return matched
+        }
+
+        // 1b. Receiver method call `svc.Process(...)` in same package or imported package (unambiguous receiver method)
+        let recv_match: Option<u64> = .None
+        for idx in 0..summaries.len() {
+            let s = summaries[idx]
+            if !(s.lang is .Go) || s.file_path == caller_rel_path { continue }
+            if s.receiver_type.is_empty() || s.fn_name != rhs || s.arity != arity { continue }
+            let s_dir = go_file_dir(s.file_path)
+            let same_pkg = s_dir == caller_dir && (caller_pkg.is_empty() || s.package_or_module == caller_pkg)
+            let imported_pkg = ({
+                let ok = false
+                if rhs.len() > 0 && rhs.byte(0) >= 'A' && rhs.byte(0) <= 'Z' {
+                    for imp in imports {
+                        if dir_matches_go_import_spec(s_dir, s.package_or_module, imp.module_spec) {
+                            ok = true
+                            break
+                        }
+                    }
+                }
+                ok
+            })
+            if same_pkg || imported_pkg {
+                if recv_match.is_some() { return .None }
+                recv_match = .Some(idx)
+            }
+        }
+        return recv_match
+    }
+
+    // Case 2: Unqualified call `helper(...)` -> sibling `.go` file in the SAME directory & package!
+    let same_match: Option<u64> = .None
+    for idx in 0..summaries.len() {
+        let s = summaries[idx]
+        if !(s.lang is .Go) || s.file_path == caller_rel_path { continue }
+        if !s.receiver_type.is_empty() { continue }
+        if s.fn_name != clean || s.arity != arity { continue }
+        if go_file_dir(s.file_path) == caller_dir
+            && (caller_pkg.is_empty() || s.package_or_module.is_empty() || s.package_or_module == caller_pkg) {
+            if same_match.is_some() { return .None }
+            same_match = .Some(idx)
+        }
+    }
+    same_match
+}

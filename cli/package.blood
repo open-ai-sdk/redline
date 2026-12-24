@@ -1,0 +1,20 @@
+/// `redline_cli`: Redline command-line scanner, SBOM exporter, and upload client.
+Package {
+    name: "redline_cli"
+    version: "0.1.0"
+    entry: "redline_cli.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "redline_core", source: .Path { path: "../core" }, caps: [.Fs, .Process, .Env, .Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "toml", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["getrlimit", "setrlimit"]
+    }
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["cli/tests/*.blood"] }
+        Batch { name: "cli", include: ["cli/src/*.blood"] }
+    ]
+}

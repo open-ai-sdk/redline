@@ -1,0 +1,137 @@
+/// Hard untrusted-input resource guards: file size cap, binary NUL detection, strict UTF-8
+/// validation, explicit nesting cap, and deterministic step/monotonic-deadline budget tracking.
+namespace redline_core.domain
+
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 1_048_576
+pub const DEFAULT_MAX_NESTING_DEPTH: u32 = 256
+pub const DEFAULT_FILE_TIMEOUT_NS: u64 = 2_000_000_000
+pub const DEFAULT_MAX_PARSE_STEPS: u64 = 2_000_000
+pub const BINARY_SNIFF_BYTES: u64 = 8192
+
+@derive(Copy, Eq, Show)
+pub struct ResourceGuards {
+    pub max_file_bytes: u64
+    pub max_nesting_depth: u32
+    pub file_timeout_ns: u64
+    pub max_parse_steps: u64
+}
+
+pub fn ResourceGuards.standard() -> ResourceGuards {
+    ResourceGuards {
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES
+        max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH
+        file_timeout_ns: DEFAULT_FILE_TIMEOUT_NS
+        max_parse_steps: DEFAULT_MAX_PARSE_STEPS
+    }
+}
+
+/// Screens raw untrusted file bytes for size cap, binary NUL bytes, and UTF-8 validity before lexing.
+/// Never panics: violations emit a typed `Warning` so the caller increments `incomplete_files`.
+pub fn validate_source_bytes(
+    rel_path: str,
+    raw: [u8],
+    guards: ResourceGuards,
+) -> Result<str, redline_core.shared.Warning> {
+    if raw.len() > guards.max_file_bytes {
+        return .Err(redline_core.shared.Warning {
+            kind: .OversizedFile
+            path: rel_path.clone()
+            message: "file size (${raw.len()} bytes) exceeds max_file_bytes (${guards.max_file_bytes})"
+        })
+    }
+    let sniff_len = std.num.min<u64>(raw.len(), BINARY_SNIFF_BYTES)
+    for i in 0..sniff_len {
+        if raw[i] == 0 {
+            return .Err(redline_core.shared.Warning {
+                kind: .BinaryFile
+                path: rel_path.clone()
+                message: "skipped binary file containing NUL byte"
+            })
+        }
+    }
+    match try std.text.from_utf8_slice(raw) {
+        .Ok(text) => .Ok(text)
+        .Err(_) => .Err(redline_core.shared.Warning {
+            kind: .InvalidUtf8
+            path: rel_path.clone()
+            message: "skipped file containing invalid UTF-8 bytes"
+        })
+    }
+}
+
+/// Mutable per-file parse & analysis budget tracker passed down from `infra` (which supplies
+/// monotonic `elapsed_ns` snapshots when available, while pure tests use deterministic step caps).
+pub struct AnalysisBudget {
+    pub path: str
+    pub guards: ResourceGuards
+    pub current_depth: u32
+    pub peak_depth: u32
+    pub steps: u64
+    pub elapsed_ns: u64
+}
+
+pub fn AnalysisBudget.new(rel_path: str, guards: ResourceGuards) -> AnalysisBudget {
+    AnalysisBudget {
+        path: rel_path.clone()
+        guards
+        current_depth: 0
+        peak_depth: 0
+        steps: 0
+        elapsed_ns: 0
+    }
+}
+
+pub fn AnalysisBudget.tick(mut b: AnalysisBudget) -> Option<redline_core.shared.Warning> {
+    b.steps += 1
+    if b.guards.max_parse_steps > 0 && b.steps > b.guards.max_parse_steps {
+        return .Some(redline_core.shared.Warning {
+            kind: .DeadlineExceeded
+            path: b.path.clone()
+            message: "exceeded per-file parse step budget (${b.guards.max_parse_steps})"
+        })
+    }
+    if b.guards.file_timeout_ns > 0 && b.elapsed_ns > b.guards.file_timeout_ns {
+        return .Some(redline_core.shared.Warning {
+            kind: .DeadlineExceeded
+            path: b.path.clone()
+            message: "exceeded per-file monotonic deadline (${b.guards.file_timeout_ns} ns)"
+        })
+    }
+    .None
+}
+
+pub fn AnalysisBudget.update_elapsed_ns(
+    mut b: AnalysisBudget,
+    elapsed_ns: u64,
+) -> Option<redline_core.shared.Warning> {
+    b.elapsed_ns = elapsed_ns
+    if b.guards.file_timeout_ns > 0 && b.elapsed_ns > b.guards.file_timeout_ns {
+        return .Some(redline_core.shared.Warning {
+            kind: .DeadlineExceeded
+            path: b.path.clone()
+            message: "exceeded per-file monotonic deadline (${b.guards.file_timeout_ns} ns)"
+        })
+    }
+    .None
+}
+
+pub fn AnalysisBudget.enter_nesting(mut b: AnalysisBudget) -> Option<redline_core.shared.Warning> {
+    b.current_depth += 1
+    if b.current_depth > b.peak_depth {
+        b.peak_depth = b.current_depth
+    }
+    if b.current_depth > b.guards.max_nesting_depth {
+        return .Some(redline_core.shared.Warning {
+            kind: .NestingLimitExceeded
+            path: b.path.clone()
+            message: "nesting depth (${b.current_depth}) exceeds max_nesting_depth (${b.guards.max_nesting_depth})"
+        })
+    }
+    .None
+}
+
+pub fn AnalysisBudget.leave_nesting(mut b: AnalysisBudget) {
+    if b.current_depth > 0 {
+        b.current_depth -= 1
+    }
+}

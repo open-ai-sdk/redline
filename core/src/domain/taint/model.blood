@@ -1,0 +1,223 @@
+/// Language-neutral taint model (`taint/model`): sink kinds, source/sanitizer/sink descriptors,
+/// per-function taint summaries, and cross-file module/call facts reused across all 6 languages
+/// (in-process, `redline __worker` subprocesses, and `--cache` entries).
+namespace redline_core.domain.taint
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum SinkKind {
+    Sql
+    Command
+    Path
+    Xss
+    Ssrf
+    Redirect
+    CodeExec
+}
+
+pub fn SinkKind.rule_suffix(sk: SinkKind) -> str {
+    match sk {
+        .Sql => "sql-injection"
+        .Command => "command-injection"
+        .Path => "path-injection"
+        .Xss => "xss"
+        .Ssrf => "ssrf"
+        .Redirect => "open-redirect"
+        .CodeExec => "code-injection"
+    }
+}
+
+pub fn SinkKind.rule_id_for_lang(sk: SinkKind, lang: redline_core.shared.Lang) -> str {
+    let prefix: str = match lang {
+        .TS | .JS => "js"
+        .Go => "go"
+        .Rust => "rs"
+        .Kotlin => "kt"
+        .Dart => "dart"
+        .Swift => "swift"
+    }
+    "$prefix/${sk.rule_suffix()}"
+}
+
+pub fn SinkKind.severity(sk: SinkKind) -> redline_core.shared.Severity {
+    match sk {
+        .Sql | .Command | .CodeExec => .Blocker
+        .Path | .Xss | .Ssrf => .Critical
+        .Redirect => .Major
+    }
+}
+
+pub fn SinkKind.label(sk: SinkKind) -> str {
+    match sk {
+        .Sql => "SQL query sink"
+        .Command => "OS command sink"
+        .Path => "filesystem path sink"
+        .Xss => "HTML/XSS response sink"
+        .Ssrf => "outbound HTTP/SSRF sink"
+        .Redirect => "HTTP redirect sink"
+        .CodeExec => "dynamic code execution sink"
+    }
+}
+
+/// Tracks provenance hops of a tainted `SymbolId` or expression inside a file.
+@derive(Eq, Show)
+pub struct TaintOrigin {
+    pub label: str
+    pub steps: Vec<redline_core.shared.TaintStep>
+}
+
+/// Records a function parameter reaching an internal sink inside the function body.
+@derive(Eq, Show, std.Json)
+pub struct ParamSinkFlow {
+    pub param_index: u32
+    pub sink_kind: SinkKind
+    pub sink_line: u32
+    pub sink_col: u32
+    pub sink_end_line: u32
+    pub sink_end_col: u32
+    pub sink_callee: str
+    pub sink_snippet: redline_core.shared.SourceSnippet
+}
+
+/// Records a function parameter flowing into an argument of a helper/cross-file call inside the function body.
+@derive(Eq, Show, std.Json)
+pub struct ParamCallEdge {
+    pub param_index: u32
+    pub callee_name: str
+    pub callee_arity: u32
+    pub callee_arg_index: u32
+    pub call_line: u32
+    pub call_col: u32
+    pub call_end_line: u32
+    pub call_end_col: u32
+    pub call_snippet: redline_core.shared.SourceSnippet
+}
+
+/// Records `return callee(...)` inside a function body so `param -> return` and `returns_fresh_source`
+/// propagate across multi-file helper chains.
+@derive(Eq, Show, std.Json)
+pub struct ReturnCallEdge {
+    pub callee_name: str
+    pub callee_arity: u32
+    /// For each argument `j` of `callee(...)`, holds the caller `param_index` flowing into `arg[j]`, or `-1`.
+    pub arg_to_caller_param: Vec<i32>
+    pub call_line: u32
+    pub call_col: u32
+    pub call_end_line: u32
+    pub call_end_col: u32
+    pub call_snippet: redline_core.shared.SourceSnippet
+}
+
+/// Summary of how a declared function propagates taint from parameter `param_index`
+/// to its return value, an internal sink, or another cross-file call (`ADR-0027 T3 + T4`).
+@derive(Eq, Show, std.Json)
+pub struct FunctionTaintSummary {
+    pub file_path: str
+    pub lang: redline_core.shared.Lang
+    pub package_or_module: str
+    pub receiver_type: str
+    pub fn_name: str
+    pub arity: u32
+    pub decl_line: u32
+    pub decl_col: u32
+    pub decl_snippet: redline_core.shared.SourceSnippet
+    pub is_exported: bool
+    pub param_to_return: Vec<u32>
+    pub param_to_sinks: Vec<ParamSinkFlow>
+    pub param_to_calls: Vec<ParamCallEdge>
+    pub return_from_calls: Vec<ReturnCallEdge>
+    pub returns_fresh_source: Option<str>
+}
+
+/// Normalized import binding extracted from a source file for cross-file symbol resolution.
+@derive(Eq, Show, std.Json)
+pub struct ImportBindingFact {
+    pub local_name: str
+    pub module_spec: str
+    /// `"*"` for namespace/wildcard/package imports, `"default"` for default export, or exact symbol name.
+    pub imported_symbol: str
+}
+
+/// Tainted argument passed into a potentially cross-file call site.
+@derive(Eq, Show, std.Json)
+pub struct TaintedCallArg {
+    pub arg_index: u32
+    pub label: str
+    pub steps: Vec<redline_core.shared.TaintStep>
+}
+
+/// Local sink reached by the return value of a cross-file call site (`const q = buildSql(id); db.query(q)`).
+@derive(Eq, Show, std.Json)
+pub struct LocalSinkUse {
+    pub sink_kind: SinkKind
+    pub sink_callee: str
+    pub sink_line: u32
+    pub sink_col: u32
+    pub sink_end_line: u32
+    pub sink_end_col: u32
+    pub sink_snippet: redline_core.shared.SourceSnippet
+    pub context_line_text: str
+}
+
+/// Downstream call reached by the return value of an earlier cross-file call (`const id = readId(req); save(id)`).
+@derive(Eq, Show, std.Json)
+pub struct ChainedCallUse {
+    pub next_callee: str
+    pub next_arity: u32
+    pub next_arg_index: u32
+    pub next_line: u32
+    pub next_col: u32
+    pub next_end_line: u32
+    pub next_end_col: u32
+    pub next_snippet: redline_core.shared.SourceSnippet
+    pub context_line_text: str
+}
+
+/// Per-call-site fact captured during intra-file analysis for cross-file resolution.
+@derive(Eq, Show, std.Json)
+pub struct CrossFileCallSite {
+    pub file_path: str
+    pub lang: redline_core.shared.Lang
+    pub callee_name: str
+    pub arity: u32
+    pub call_line: u32
+    pub call_col: u32
+    pub call_end_line: u32
+    pub call_end_col: u32
+    pub call_snippet: redline_core.shared.SourceSnippet
+    pub context_line_text: str
+    pub tainted_args: Vec<TaintedCallArg>
+    pub result_to_local_sinks: Vec<LocalSinkUse>
+    pub result_to_calls: Vec<ChainedCallUse>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SuppressedRuleLine {
+    pub line: u32
+    pub rule_id: str
+}
+
+/// Serializable per-file cross-file taint facts persisted in `WorkerResponse` and `--cache`.
+@derive(Eq, Show, std.Json)
+pub struct FileTaintFacts {
+    pub rel_path: str
+    pub lang: redline_core.shared.Lang
+    pub package_name: str
+    pub imports: Vec<ImportBindingFact>
+    pub disabled_rules: Vec<str>
+    pub suppressed_all_lines: Vec<u32>
+    pub suppressed_rule_lines: Vec<SuppressedRuleLine>
+    pub call_sites: Vec<CrossFileCallSite>
+}
+
+pub fn FileTaintFacts.empty(rel_path: str, lang: redline_core.shared.Lang) -> FileTaintFacts {
+    FileTaintFacts {
+        rel_path: rel_path.clone()
+        lang
+        package_name: ""
+        imports: []
+        disabled_rules: []
+        suppressed_all_lines: []
+        suppressed_rule_lines: []
+        call_sites: []
+    }
+}

@@ -1,0 +1,1325 @@
+/// Scope-aware intra-file taint analyzer & per-file cross-file taint fact extractor
+/// (`taint/intra`, ADR-0027 T2 + T3 + T4 fact extraction).
+///
+/// Tracks taint strictly by `SemanticModel` `SymbolId` (never raw identifier strings!), so shadowed
+/// variables (`let x = req.query.id; { let x = "safe"; db.query(x); }`) produce ZERO false positives.
+/// Also extracts serializable `FunctionTaintSummary` + `FileTaintFacts` so cross-file taint runs
+/// deterministically on `WorkerResponse[]` without ASTs crossing worker or `--cache` boundaries.
+namespace redline_core.domain.taint
+
+priv fn build_step(
+    ctx: redline_core.domain.rules.FileRuleContext,
+    arena: redline_core.domain.IrArena,
+    node_id: redline_core.domain.NodeId,
+    kind: str,
+    message: str,
+) -> redline_core.shared.TaintStep {
+    let (s_byte, e_byte): (u64, u64) = match arena.node(node_id) {
+        .Some(n) => (n.start.to_u64(), n.end.to_u64())
+        .None => (0, 0)
+    }
+    let sp = ctx.line_idx.span_for(s_byte, e_byte)
+    redline_core.shared.TaintStep {
+        file_path: ctx.rel_path.clone()
+        line: sp.line
+        col: sp.col
+        end_line: sp.end_line
+        end_col: sp.end_col
+        kind: kind.clone()
+        message: message.clone()
+        snippet: redline_core.shared.SourceSnippet.from_source(
+            ctx.src,
+            sp.line,
+            sp.col,
+            sp.end_line,
+            sp.end_col,
+        )
+    }
+}
+
+priv fn line_text_at(lines: [str], line_no: u32) -> str {
+    if line_no >= 1 && line_no.to_u64() <= lines.len() {
+        lines[(line_no - 1).to_u64()].clone()
+    } else {
+        ""
+    }
+}
+
+/// Maps an expression text / call / member access to a request taint source description if it is one.
+pub fn match_source_expr(lang: redline_core.shared.Lang, expr_txt: str) -> Option<str> {
+    let t = expr_txt.trim()
+    match lang {
+        .TS | .JS => {
+            if t.starts_with("req.query") || t.starts_with("req.params") || t.starts_with("req.body")
+                || t.starts_with("req.headers") || t.starts_with("req.cookies")
+                || t.starts_with("request.query") || t.starts_with("request.params") || t.starts_with("request.body")
+                || t.starts_with("ctx.query") || t.starts_with("ctx.request.body") || t.starts_with("c.req.query")
+                || t.starts_with("c.req.param") || t.contains("searchParams.get(")
+                || t.starts_with("event.queryStringParameters") || t.starts_with("event.pathParameters") {
+                return .Some("HTTP request input `$t`")
+            }
+            .None
+        }
+        .Go => specs.match_go_source(t)
+        .Rust => specs.match_rust_source(t)
+        .Kotlin => specs.match_kotlin_source(t)
+        .Dart => specs.match_dart_source(t)
+        .Swift => specs.match_swift_source(t)
+    }
+}
+
+/// Checks whether `callee` cleans/validates untrusted input (either for all sinks or specific sinks).
+pub fn is_sanitizer_call(callee: str, sink: Option<SinkKind>) -> bool {
+    let c = callee.trim()
+    if c == "parseInt" || c == "parseFloat" || c == "Number" || c == "Boolean" || c == "BigInt"
+        || c == "Number.parseInt" || c == "Number.parseFloat" {
+        return true
+    }
+    if c.ends_with("escapeHtml") || c == "DOMPurify.sanitize" || c == "sanitizeHtml" {
+        return match sink {
+            .Some(.Xss) | .None => true
+            _ => false
+        }
+    }
+    if c == "encodeURIComponent" {
+        return match sink {
+            .Some(.Xss) | .Some(.Redirect) | .Some(.Ssrf) | .None => true
+            _ => false
+        }
+    }
+    if c == "path.basename" {
+        return match sink {
+            .Some(.Path) | .None => true
+            _ => false
+        }
+    }
+    specs.is_go_sanitizer(c, sink)
+        || specs.is_rust_sanitizer(c, sink)
+        || specs.is_kotlin_sanitizer(c, sink)
+        || specs.is_dart_sanitizer(c, sink)
+        || specs.is_swift_sanitizer(c, sink)
+}
+
+/// Classifies a `CallExpr` callee into `(SinkKind, target_arg_index)` if it is a dangerous sink.
+pub fn match_call_sink_with_arg(lang: redline_core.shared.Lang, callee: str) -> Option<(SinkKind, u64)> {
+    match lang {
+        .Go => if specs.match_go_sink(callee) is .Some(pair) { return .Some(pair) }
+        .Rust => if specs.match_rust_sink(callee) is .Some(pair) { return .Some(pair) }
+        .Kotlin => if specs.match_kotlin_sink(callee) is .Some(pair) { return .Some(pair) }
+        .Dart => if specs.match_dart_sink(callee) is .Some(pair) { return .Some(pair) }
+        .Swift => if specs.match_swift_sink(callee) is .Some(pair) { return .Some(pair) }
+        .TS | .JS => {}
+    }
+    let c = callee.trim()
+    if c == "eval" || c == "window.eval" || c == "Function" || c == "vm.runInNewContext" || c == "vm.runInThisContext" {
+        return .Some((.CodeExec, 0))
+    }
+    if c.ends_with(".query") || c.ends_with(".execute") || c.ends_with(".exec") && (c.starts_with("db.") || c.starts_with("tx.") || c.starts_with("conn.") || c.starts_with("pool.") || c.starts_with("sqlite"))
+        || c.ends_with(r".$queryRawUnsafe") || c.ends_with(r".$executeRawUnsafe")
+        || c == "sqlx::query" || c.ends_with(".rawQuery") || c.ends_with(".createNativeQuery") {
+        if !c.starts_with("child_process") && !c.starts_with("exec.") {
+            return .Some((.Sql, 0))
+        }
+    }
+    if c == "exec" || c == "execSync" || c == "child_process.exec" || c == "child_process.execSync"
+        || c == "exec.Command" || c == "Command::new" || c == "Process.run" || c == "Process.start"
+        || c == "Runtime.getRuntime().exec" || c == "ProcessBuilder" {
+        return .Some((.Command, 0))
+    }
+    if c == "fs.readFile" || c == "fs.readFileSync" || c == "fs.writeFile" || c == "fs.writeFileSync"
+        || c == "fs.unlink" || c == "fs.unlinkSync" || c == "fs.createReadStream"
+        || c == "readFile" || c == "readFileSync" || c == "writeFile" || c == "writeFileSync"
+        || c == "os.ReadFile" || c == "os.Open" || c == "os.Create" || c == "std::fs::read_to_string"
+        || c == "std::fs::read" || c == "File" || c == "FileManager.default.contents" {
+        return .Some((.Path, 0))
+    }
+    if c == "res.send" || c == "res.write" || c == "res.end" || c == "document.write" || c == "document.writeln"
+        || c == "c.Data" || c == "w.Write" || c == "call.respondText" {
+        return .Some((.Xss, 0))
+    }
+    if c == "fetch" || c == "axios.get" || c == "axios.post" || c == "axios.request" || c == "got"
+        || c.ends_with(".Get") && c.contains("client") || c == "reqwest::get"
+        || c == "URLSession.shared.data" {
+        return .Some((.Ssrf, 0))
+    }
+    if c == "res.redirect" || c == "ctx.redirect" || c == "c.Redirect"
+        || c == "Redirect::to" || c == "call.respondRedirect" || c == "Response.seeOther"
+        || c == "req.redirect" {
+        return .Some((.Redirect, 0))
+    }
+    .None
+}
+
+pub fn match_call_sink(lang: redline_core.shared.Lang, callee: str) -> Option<SinkKind> {
+    match match_call_sink_with_arg(lang, callee) {
+        .Some((sk, _)) => .Some(sk)
+        .None => .None
+    }
+}
+
+priv fn lookup_ref_symbol(
+    sem: redline_core.domain.SemanticModel,
+    ref_node: redline_core.domain.NodeId,
+) -> Option<redline_core.domain.SymbolId> {
+    for r in sem.references {
+        if r.ref_node == ref_node {
+            return r.target
+        }
+    }
+    .None
+}
+
+priv fn lookup_decl_symbol(
+    sem: redline_core.domain.SemanticModel,
+    decl_node: redline_core.domain.NodeId,
+) -> Option<redline_core.domain.SymbolId> {
+    for s in sem.symbols {
+        if s.decl_node == decl_node {
+            return .Some(s.id)
+        }
+    }
+    .None
+}
+
+priv fn find_enclosing_scope(
+    arena: redline_core.domain.IrArena,
+    sem: redline_core.domain.SemanticModel,
+    byte_pos: u32,
+) -> redline_core.domain.ScopeId {
+    let best = redline_core.domain.ScopeId { idx: 0 }
+    let best_span: u32 = 0xffff_ffffu32
+    for sc in sem.scopes {
+        if arena.node(sc.ir_node) is .Some(n) {
+            if byte_pos >= n.start && byte_pos <= n.end {
+                let width = n.end - n.start
+                if width <= best_span {
+                    best_span = width
+                    best = sc.id
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Evaluates whether an expression subtree `expr_id` carries taint from `tainted_syms` (keyed by
+/// `SymbolId.idx`!) or directly from a request source, or from a same-file helper summary.
+priv fn eval_expr_taint(
+    ctx: redline_core.domain.rules.FileRuleContext,
+    arena: redline_core.domain.IrArena,
+    sem: redline_core.domain.SemanticModel,
+    expr_id: redline_core.domain.NodeId,
+    tainted_syms: Map<u32, TaintOrigin>,
+    fn_summaries: Map<str, FunctionTaintSummary>,
+    for_sink: Option<SinkKind>,
+) -> Option<TaintOrigin> {
+    let raw_txt = redline_core.domain.rules.node_source_text(ctx.src, arena, expr_id)
+    if raw_txt.is_empty() { return .None }
+
+    if match_source_expr(ctx.lang, raw_txt) is .Some(src_label) {
+        let step = build_step(ctx, arena, expr_id, "source", src_label)
+        return .Some(TaintOrigin { label: src_label, steps: [step] })
+    }
+
+    let .Some(node) = arena.node(expr_id) else { return .None }
+
+    if node.kind is .CallExpr {
+        let cname = redline_core.domain.rules.callee_full_name(ctx.src, arena, expr_id)
+        if is_sanitizer_call(cname, for_sink) {
+            return .None
+        }
+        let ch = arena.children_of(expr_id)
+        if fn_summaries.get_view(cname) is .Some(summary) {
+            if summary.returns_fresh_source is .Some(fresh_lbl) {
+                let step = build_step(ctx, arena, expr_id, "source", "helper '$cname' returns $fresh_lbl")
+                return .Some(TaintOrigin { label: fresh_lbl.clone(), steps: [step] })
+            }
+            for p_idx in summary.param_to_return {
+                let arg_slot = (p_idx + 1).to_u64()
+                if arg_slot < ch.len() {
+                    if eval_expr_taint(ctx, arena, sem, ch[arg_slot], tainted_syms, fn_summaries, for_sink) is .Some(arg_origin) {
+                        let next_steps = arg_origin.steps.clone()
+                        next_steps.push(build_step(ctx, arena, expr_id, "propagation", "passed through helper '$cname()'"))
+                        return .Some(TaintOrigin { label: arg_origin.label, steps: next_steps })
+                    }
+                }
+            }
+        }
+    }
+
+    if node.kind is .Ident {
+        if lookup_ref_symbol(sem, expr_id) is .Some(sym_id) {
+            if tainted_syms.lookup(sym_id.idx) is .Some(orig) {
+                return .Some(orig)
+            }
+        }
+        return .None
+    }
+
+    if node.kind is .TemplateString {
+        let best_scope = find_enclosing_scope(arena, sem, node.start)
+        let pos: u64 = 0
+        while pos + 1 < raw_txt.len() {
+            let is_dollar_brace = pos + 2 < raw_txt.len() && raw_txt.byte(pos) == '$' && raw_txt.byte(pos + 1) == '{'
+            let is_swift_paren = pos + 2 < raw_txt.len() && raw_txt.byte(pos) == '\\' && raw_txt.byte(pos + 1) == '('
+            if is_dollar_brace || is_swift_paren {
+                let closer: u8 = if is_dollar_brace { '}' } else { ')' }
+                let end_br = pos + 2
+                while end_br < raw_txt.len() && raw_txt.byte(end_br) != closer {
+                    end_br += 1
+                }
+                if end_br < raw_txt.len() {
+                    let inner_v: view str = raw_txt[pos + 2..end_br]
+                    let inner = inner_v.trim()
+                    if match_source_expr(ctx.lang, inner) is .Some(slbl) {
+                        let step = build_step(ctx, arena, expr_id, "source", slbl)
+                        return .Some(TaintOrigin { label: slbl, steps: [step] })
+                    }
+                    if sem.resolve(best_scope, inner) is .Some(sym_id) {
+                        if tainted_syms.lookup(sym_id.idx) is .Some(orig) {
+                            let next_steps = orig.steps.clone()
+                            next_steps.push(build_step(ctx, arena, expr_id, "propagation", "interpolated `$inner` into template string"))
+                            return .Some(TaintOrigin { label: orig.label, steps: next_steps })
+                        }
+                    }
+                }
+                pos = end_br + 1
+                continue
+            }
+            if (ctx.lang is .Kotlin | .Dart) && raw_txt.byte(pos) == '$' {
+                let b1 = raw_txt.byte(pos + 1)
+                if (b1 >= 'a' && b1 <= 'z') || (b1 >= 'A' && b1 <= 'Z') || b1 == '_' {
+                    let id_end = pos + 2
+                    while id_end < raw_txt.len() {
+                        let bc = raw_txt.byte(id_end)
+                        if (bc >= 'a' && bc <= 'z') || (bc >= 'A' && bc <= 'Z') || (bc >= '0' && bc <= '9') || bc == '_' {
+                            id_end += 1
+                        } else {
+                            break
+                        }
+                    }
+                    let id_v: view str = raw_txt[pos + 1..id_end]
+                    let id_name = id_v.to_owned()
+                    if sem.resolve(best_scope, id_name) is .Some(sym_id) {
+                        if tainted_syms.lookup(sym_id.idx) is .Some(orig) {
+                            let next_steps = orig.steps.clone()
+                            next_steps.push(build_step(ctx, arena, expr_id, "propagation", "interpolated `$id_name` into template string"))
+                            return .Some(TaintOrigin { label: orig.label, steps: next_steps })
+                        }
+                    }
+                    pos = id_end
+                    continue
+                }
+            }
+            pos += 1
+        }
+        return .None
+    }
+
+    let work: Vec<redline_core.domain.NodeId> = arena.children_of(expr_id)
+    while (try work.pop()).ok() is .Some(sub) {
+        if arena.node(sub) is .Some(sn) {
+            if sn.kind is .CallExpr {
+                let sc = redline_core.domain.rules.callee_full_name(ctx.src, arena, sub)
+                if is_sanitizer_call(sc, for_sink) {
+                    continue
+                }
+            }
+            if sn.kind is .Ident {
+                if lookup_ref_symbol(sem, sub) is .Some(sym_id) {
+                    if tainted_syms.lookup(sym_id.idx) is .Some(orig) {
+                        return .Some(orig)
+                    }
+                }
+                continue
+            }
+            if sn.kind is .TemplateString {
+                if eval_expr_taint(ctx, arena, sem, sub, tainted_syms, fn_summaries, for_sink) is .Some(to) {
+                    return .Some(to)
+                }
+                continue
+            }
+            let sub_txt = redline_core.domain.rules.node_source_text(ctx.src, arena, sub)
+            if match_source_expr(ctx.lang, sub_txt) is .Some(slbl) {
+                let step = build_step(ctx, arena, sub, "source", slbl)
+                return .Some(TaintOrigin { label: slbl, steps: [step] })
+            }
+            let ch = arena.children_of(sub)
+            if (sn.kind is .MemberExpr) && !ch.is_empty() {
+                work.push(ch[0])
+            } else {
+                for c in ch { work.push(c) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn strip_outer_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && (t.byte(0) == '"' || t.byte(0) == '\'' || t.byte(0) == '`') && t.byte(t.len() - 1) == t.byte(0) {
+        let v: view str = t[1..t.len() - 1]
+        return v.to_owned()
+    }
+    t
+}
+
+/// Extracts `(package_name, imports)` for `ctx.lang` from `arena` + `sem`.
+priv fn extract_module_and_imports(
+    ctx: redline_core.domain.rules.FileRuleContext,
+    arena: redline_core.domain.IrArena,
+    sem: redline_core.domain.SemanticModel,
+) -> (str, Vec<ImportBindingFact>) {
+    let pkg_name: str = ""
+    let imports: Vec<ImportBindingFact> = []
+    let seen_keys: Set<str> = Set.new()
+    let root_id = arena.root ?? redline_core.domain.NodeId { idx: 0 }
+
+    for top_ch in arena.children_of(root_id) {
+        let .Some(tn) = arena.node(top_ch) else { continue }
+        if tn.kind is .ModuleDecl {
+            if arena.get_ext(top_ch) is .Some(me) {
+                if me.tag == "package" {
+                    pkg_name = me.text.trim()
+                } else if me.tag == "part" && (ctx.lang is .Dart) {
+                    let uri = strip_outer_quotes(me.text)
+                    let key = "|$uri|part"
+                    if seen_keys.insert(key) {
+                        imports.push(ImportBindingFact {
+                            local_name: ""
+                            module_spec: uri
+                            imported_symbol: "part"
+                        })
+                    }
+                }
+            }
+        }
+        if tn.kind is .ImportDecl {
+            if arena.get_ext(top_ch) is .Some(ie) {
+                match ctx.lang {
+                    .TS | .JS => {
+                        let mod_spec = strip_outer_quotes(ie.text)
+                        for bch in arena.children_of(top_ch) {
+                            if arena.get_ext(bch) is .Some(be) && !be.text.is_empty() {
+                                let imp_sym = if be.tag == "*" || be.tag == "namespace" {
+                                    "*"
+                                } else if be.tag == "default" {
+                                    "default"
+                                } else if !be.tag.is_empty() && be.tag != "named" && be.tag != "import" && be.tag != "import_binding" {
+                                    be.tag.clone()
+                                } else {
+                                    be.text.clone()
+                                }
+                                let key = "${be.text}|$mod_spec|$imp_sym"
+                                if seen_keys.insert(key) {
+                                    imports.push(ImportBindingFact {
+                                        local_name: be.text.clone()
+                                        module_spec: mod_spec.clone()
+                                        imported_symbol: imp_sym
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    .Kotlin => {
+                        let raw_imp = ie.text.trim()
+                        if raw_imp.ends_with(".*") {
+                            let key = "*|$raw_imp|*"
+                            if seen_keys.insert(key) {
+                                imports.push(ImportBindingFact {
+                                    local_name: "*"
+                                    module_spec: raw_imp
+                                    imported_symbol: "*"
+                                })
+                            }
+                        } else if (try raw_imp.find(" as ")) is .Ok(ap) {
+                            let orig_v: view str = raw_imp[0..ap]
+                            let al_v: view str = raw_imp[ap + 4..raw_imp.len()]
+                            let orig = orig_v.trim()
+                            let al = al_v.trim()
+                            let segs = orig.split(".")
+                            let leaf = if segs.is_empty() { orig.clone() } else { segs[segs.len() - 1].clone() }
+                            let key = "$al|$orig|$leaf"
+                            if seen_keys.insert(key) {
+                                imports.push(ImportBindingFact {
+                                    local_name: al
+                                    module_spec: orig
+                                    imported_symbol: leaf
+                                })
+                            }
+                        } else {
+                            let segs = raw_imp.split(".")
+                            if !segs.is_empty() {
+                                let leaf = segs[segs.len() - 1].trim()
+                                let key = "$leaf|$raw_imp|$leaf"
+                                if seen_keys.insert(key) {
+                                    imports.push(ImportBindingFact {
+                                        local_name: leaf.clone()
+                                        module_spec: raw_imp
+                                        imported_symbol: leaf
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    .Rust => {
+                        let raw_use = ie.text.trim()
+                        if raw_use.ends_with("*") {
+                            let key = "*|$raw_use|*"
+                            if seen_keys.insert(key) {
+                                imports.push(ImportBindingFact {
+                                    local_name: "*"
+                                    module_spec: raw_use
+                                    imported_symbol: "*"
+                                })
+                            }
+                        } else if (try raw_use.find("{")) is .Ok(bp) && (try raw_use.find("}")) is .Ok(ep) && ep > bp {
+                            // `use crate::repo::{save_order, load_order as load};`
+                            let base_v: view str = raw_use[0..bp]
+                            let list_v: view str = raw_use[bp + 1..ep]
+                            let base = base_v.trim()
+                            let list_owned = list_v.to_owned()
+                            for item in list_owned.split(",") {
+                                let it = item.trim()
+                                if it.is_empty() || it == "self" { continue }
+                                if (try it.find(" as ")) is .Ok(ap) {
+                                    let ov: view str = it[0..ap]
+                                    let av: view str = it[ap + 4..it.len()]
+                                    let oname = ov.trim()
+                                    let aname = av.trim()
+                                    let full = "$base$oname"
+                                    let key = "$aname|$full|$oname"
+                                    if seen_keys.insert(key) {
+                                        imports.push(ImportBindingFact {
+                                            local_name: aname
+                                            module_spec: full
+                                            imported_symbol: oname
+                                        })
+                                    }
+                                } else {
+                                    let full = "$base$it"
+                                    let key = "$it|$full|$it"
+                                    if seen_keys.insert(key) {
+                                        imports.push(ImportBindingFact {
+                                            local_name: it.clone()
+                                            module_spec: full
+                                            imported_symbol: it
+                                        })
+                                    }
+                                }
+                            }
+                        } else if (try raw_use.find(" as ")) is .Ok(ap) {
+                            let ov: view str = raw_use[0..ap]
+                            let av: view str = raw_use[ap + 4..raw_use.len()]
+                            let orig = ov.trim()
+                            let alias = av.trim()
+                            let segs = orig.split("::")
+                            let leaf = if segs.is_empty() { orig.clone() } else { segs[segs.len() - 1].clone() }
+                            let key = "$alias|$orig|$leaf"
+                            if seen_keys.insert(key) {
+                                imports.push(ImportBindingFact {
+                                    local_name: alias
+                                    module_spec: orig
+                                    imported_symbol: leaf
+                                })
+                            }
+                        }
+                    }
+                    .Dart => {
+                        let raw_d = ie.text.trim()
+                        if (try raw_d.find(" as ")) is .Ok(ap) {
+                            let uv: view str = raw_d[0..ap]
+                            let av: view str = raw_d[ap + 4..raw_d.len()]
+                            let uri = strip_outer_quotes(uv.trim())
+                            let al_parts = av.trim().split(" ")
+                            let alias = al_parts[0].clone()
+                            let key = "$alias|$uri|*"
+                            if seen_keys.insert(key) {
+                                imports.push(ImportBindingFact {
+                                    local_name: alias
+                                    module_spec: uri
+                                    imported_symbol: "*"
+                                })
+                            }
+                        } else {
+                            let uparts = raw_d.split(" ")
+                            let uri = strip_outer_quotes(uparts[0])
+                            let key = "|$uri|*"
+                            if seen_keys.insert(key) {
+                                imports.push(ImportBindingFact {
+                                    local_name: ""
+                                    module_spec: uri
+                                    imported_symbol: "*"
+                                })
+                            }
+                        }
+                    }
+                    .Swift | .Go => {}
+                }
+            }
+        }
+        // CommonJS `const svc = require('./service')`
+        if (ctx.lang is .TS | .JS) && (tn.kind is .VarDecl) {
+            let vtxt = redline_core.domain.rules.node_source_text(ctx.src, arena, top_ch)
+            if (try vtxt.find("require(")) is .Ok(rp) {
+                let after_v: view str = vtxt[rp + 8..vtxt.len()]
+                if (try after_v.find(")")) is .Ok(cp) {
+                    let arg_v: view str = after_v[0..cp]
+                    let req_mod = strip_outer_quotes(arg_v.trim())
+                    for vch in arena.children_of(top_ch) {
+                        if arena.node(vch) is .Some(vn) && (vn.kind is .Param) {
+                            if arena.get_ext(vch) is .Some(ve) && !ve.text.is_empty() {
+                                let key = "${ve.text}|$req_mod|*"
+                                if seen_keys.insert(key) {
+                                    imports.push(ImportBindingFact {
+                                        local_name: ve.text.clone()
+                                        module_spec: req_mod.clone()
+                                        imported_symbol: "*"
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also harvest any `SymbolKind.Import` declarations recorded by the per-language `SemanticBinder`!
+    for sym in sem.symbols {
+        if sym.kind is .Import {
+            if sym.import_module is .Some(mp) {
+                let clean_mod = strip_outer_quotes(mp)
+                let segs_colon = clean_mod.split("::")
+                let leaf_sym = if (ctx.lang is .Rust) && segs_colon.len() >= 2 {
+                    segs_colon[segs_colon.len() - 1].clone()
+                } else {
+                    sym.name.clone()
+                }
+                let key = "${sym.name}|$clean_mod|$leaf_sym"
+                if seen_keys.insert(key) {
+                    imports.push(ImportBindingFact {
+                        local_name: sym.name.clone()
+                        module_spec: clean_mod
+                        imported_symbol: leaf_sym
+                    })
+                }
+            }
+        }
+    }
+
+    (pkg_name, imports)
+}
+
+/// Maps every `MethodDecl` inside a `ClassDecl` / `StructDecl` / `ImplBlock` to its enclosing receiver type name.
+priv fn build_enclosing_receiver_map(arena: redline_core.domain.IrArena) -> Map<u32, str> {
+    let recv_map: Map<u32, str> = Map.new()
+    for raw_i in 0..arena.nodes.len() {
+        let nid = redline_core.domain.NodeId { idx: raw_i.to_u32() }
+        let node = arena.nodes[raw_i]
+        if node.kind is .ClassDecl | .StructDecl | .ImplBlock {
+            if arena.get_ext(nid) is .Some(te) && !te.text.is_empty() {
+                // For Rust `impl Trait for Type`, extract `Type`
+                let rty: str = if (try te.text.find(" for ")) is .Ok(fp) {
+                    let av: view str = te.text[fp + 5..te.text.len()]
+                    let parts = av.trim().split(" ")
+                    parts[0].clone()
+                } else {
+                    let parts = te.text.trim().split(" ")
+                    parts[0].clone()
+                }
+                if !rty.is_empty() {
+                    let sub_nodes = arena.walk_dfs(nid, { _, _ => true })
+                    for sub_id in sub_nodes {
+                        if arena.node(sub_id) is .Some(sn) && (sn.kind is .MethodDecl) {
+                            recv_map.insert(sub_id.idx, rty.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    recv_map
+}
+
+priv fn infer_fn_is_exported(
+    lang: redline_core.shared.Lang,
+    arena: redline_core.domain.IrArena,
+    sem: redline_core.domain.SemanticModel,
+    fn_id: redline_core.domain.NodeId,
+    fn_name: str,
+) -> bool {
+    for sym in sem.symbols {
+        if sym.decl_node == fn_id {
+            return sym.is_exported
+        }
+    }
+    match lang {
+        .Go => fn_name.len() > 0 && fn_name.byte(0) >= 'A' && fn_name.byte(0) <= 'Z'
+        .Dart => !fn_name.starts_with("_")
+        .Rust => {
+            if arena.get_ext(fn_id) is .Some(fe) {
+                fe.tag == "pub" || (arena.node(fn_id) is .Some(n) && (n.kind is .MethodDecl))
+            } else {
+                false
+            }
+        }
+        .Swift => {
+            if arena.get_ext(fn_id) is .Some(fe) {
+                fe.tag != "private" && fe.tag != "fileprivate"
+            } else {
+                true
+            }
+        }
+        .Kotlin | .TS | .JS => true
+    }
+}
+
+/// Builds per-function intra/cross-file taint summaries (`param -> return`, `param -> sink`,
+/// `param -> call`, `return <- call`, `returns_fresh_source`) for all functions & methods in `arena`.
+pub fn summarize_file_functions(
+    ctx: redline_core.domain.rules.FileRuleContext,
+    arena: redline_core.domain.IrArena,
+    sem: redline_core.domain.SemanticModel,
+    package_or_module: str,
+) -> Vec<FunctionTaintSummary> {
+    let summaries: Vec<FunctionTaintSummary> = []
+    let enclosing_recv = build_enclosing_receiver_map(arena)
+
+    for raw_idx in 0..arena.nodes.len() {
+        let fn_id = redline_core.domain.NodeId { idx: raw_idx.to_u32() }
+        let node = arena.nodes[raw_idx]
+        if !(node.kind is .FunctionDecl | .MethodDecl) { continue }
+        let fn_name_raw: str = match arena.get_ext(fn_id) {
+            .Some(ext) => ext.text.clone()
+            .None => ""
+        }
+        if fn_name_raw.is_empty() || fn_name_raw == "<anon>" { continue }
+
+        // Determine receiver type (Go `(r *Repo)` in `ext.tag`, Kotlin `fun Repo.save` in `fn_name_raw`, or enclosing class/impl)
+        let fn_name = fn_name_raw.clone()
+        let receiver_type: str = enclosing_recv.lookup(fn_id.idx) ?? ""
+        if (ctx.lang is .Go) && (node.kind is .MethodDecl) {
+            if arena.get_ext(fn_id) is .Some(ge) && !ge.tag.is_empty() {
+                let rparts = ge.tag.split(" ")
+                if rparts.len() >= 2 {
+                    receiver_type = rparts[rparts.len() - 1].replace("*", "")
+                }
+            }
+        } else if (ctx.lang is .Kotlin) && (try fn_name_raw.find(".")) is .Ok(dp) {
+            let rv: view str = fn_name_raw[0..dp]
+            let fv: view str = fn_name_raw[dp + 1..fn_name_raw.len()]
+            receiver_type = rv.trim()
+            fn_name = fv.trim()
+        }
+
+        let fn_ch = arena.children_of(fn_id)
+        if fn_ch.is_empty() { continue }
+        let raw_param_nodes = arena.children_of(fn_ch[0])
+
+        // Filter strictly to `.Param` nodes (skipping `TypeAnnotation` siblings) and strip leading Rust `self`
+        let logical_param_nodes: Vec<redline_core.domain.NodeId> = []
+        for rp in raw_param_nodes {
+            let is_param_node = match arena.node(rp) {
+                .Some(rn) => rn.kind is .Param
+                .None => false
+            }
+            if !is_param_node { continue }
+            let is_rust_self = (ctx.lang is .Rust)
+                && (match arena.get_ext(rp) { .Some(pe) => pe.tag == "self", .None => false })
+            if !is_rust_self {
+                logical_param_nodes.push(rp)
+            }
+        }
+        let arity = logical_param_nodes.len().to_u32()
+
+        let decl_sp = ctx.line_idx.span_for(node.start.to_u64(), node.end.to_u64())
+        let decl_end_l = std.num.min<u32>(decl_sp.end_line, decl_sp.line + 2)
+        let decl_snippet = redline_core.shared.SourceSnippet.from_source(
+            ctx.src, decl_sp.line, decl_sp.col, decl_end_l, decl_sp.end_col,
+        )
+        let is_exported = infer_fn_is_exported(ctx.lang, arena, sem, fn_id, fn_name)
+
+        let param_to_return: Vec<u32> = []
+        let param_to_sinks: Vec<ParamSinkFlow> = []
+        let param_to_calls: Vec<ParamCallEdge> = []
+        let return_from_calls: Vec<ReturnCallEdge> = []
+        let returns_fresh: Option<str> = .None
+
+        let body_nodes = arena.walk_dfs(fn_id, { id, n =>
+            id == fn_id || !(n.kind is .FunctionDecl | .MethodDecl | .ClosureExpr)
+        })
+
+        let param_sym_map: Map<u32, u32> = Map.new()
+        for p_idx in 0..logical_param_nodes.len() {
+            let p_node = logical_param_nodes[p_idx]
+            let .Some(p_sym) = lookup_decl_symbol(sem, p_node) else { continue }
+            param_sym_map.insert(p_sym.idx, p_idx.to_u32())
+
+            let seeded: Map<u32, TaintOrigin> = Map.new()
+            let empty_fns: Map<str, FunctionTaintSummary> = Map.new()
+            let p_step = build_step(ctx, arena, p_node, "propagation", "parameter #${p_idx + 1} of '$fn_name'")
+            seeded.insert(p_sym.idx, TaintOrigin { label: "param", steps: [p_step] })
+
+            for b_id in body_nodes {
+                let .Some(bn) = arena.node(b_id) else { continue }
+                if bn.kind is .VarDecl {
+                    let vch = arena.children_of(b_id)
+                    if !vch.is_empty() {
+                        let rhs = vch[vch.len() - 1]
+                        if eval_expr_taint(ctx, arena, sem, rhs, seeded, empty_fns, .None) is .Some(orig) {
+                            for lhs_c in vch {
+                                if arena.node(lhs_c) is .Some(ln) && (ln.kind is .Param) {
+                                    if lookup_decl_symbol(sem, lhs_c) is .Some(vsym) {
+                                        seeded.insert(vsym.idx, orig.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if bn.kind is .AssignExpr {
+                    let ach = arena.children_of(b_id)
+                    if ach.len() == 2 && lookup_ref_symbol(sem, ach[0]) is .Some(asym) {
+                        match eval_expr_taint(ctx, arena, sem, ach[1], seeded, empty_fns, .None) {
+                            .Some(orig) => { seeded.insert(asym.idx, orig) }
+                            .None => { let _ = seeded.remove(asym.idx) }
+                        }
+                    }
+                }
+                if bn.kind is .ReturnStmt {
+                    let rch = arena.children_of(b_id)
+                    if !rch.is_empty() {
+                        if eval_expr_taint(ctx, arena, sem, rch[0], seeded, empty_fns, .None).is_some() {
+                            if !param_to_return.contains(p_idx.to_u32()) {
+                                param_to_return.push(p_idx.to_u32())
+                            }
+                        }
+                    }
+                }
+                if bn.kind is .CallExpr {
+                    let cname = redline_core.domain.rules.callee_full_name(ctx.src, arena, b_id)
+                    let cch = arena.children_of(b_id)
+                    if match_call_sink_with_arg(ctx.lang, cname) is .Some((sk, arg_idx)) {
+                        let slot = arg_idx + 1
+                        if slot < cch.len() && eval_expr_taint(ctx, arena, sem, cch[slot], seeded, empty_fns, .Some(sk)).is_some() {
+                            let sp = ctx.line_idx.span_for(bn.start.to_u64(), bn.end.to_u64())
+                            param_to_sinks.push(ParamSinkFlow {
+                                param_index: p_idx.to_u32()
+                                sink_kind: sk
+                                sink_line: sp.line
+                                sink_col: sp.col
+                                sink_end_line: sp.end_line
+                                sink_end_col: sp.end_col
+                                sink_callee: cname
+                                sink_snippet: redline_core.shared.SourceSnippet.from_source(
+                                    ctx.src, sp.line, sp.col, sp.end_line, sp.end_col,
+                                )
+                            })
+                        }
+                    } else if !cname.is_empty() && !is_sanitizer_call(cname, .None) && cch.len() >= 2 {
+                        let call_arity = (cch.len() - 1).to_u32()
+                        let sp = ctx.line_idx.span_for(bn.start.to_u64(), bn.end.to_u64())
+                        for a_slot in 1..cch.len() {
+                            if eval_expr_taint(ctx, arena, sem, cch[a_slot], seeded, empty_fns, .None).is_some() {
+                                param_to_calls.push(ParamCallEdge {
+                                    param_index: p_idx.to_u32()
+                                    callee_name: cname.clone()
+                                    callee_arity: call_arity
+                                    callee_arg_index: (a_slot - 1).to_u32()
+                                    call_line: sp.line
+                                    call_col: sp.col
+                                    call_end_line: sp.end_line
+                                    call_end_col: sp.end_col
+                                    call_snippet: redline_core.shared.SourceSnippet.from_source(
+                                        ctx.src, sp.line, sp.col, sp.end_line, sp.end_col,
+                                    )
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Record `return callee(...)` edges and direct `returns_fresh_source`
+        let empty_seed: Map<u32, TaintOrigin> = Map.new()
+        let empty_fns2: Map<str, FunctionTaintSummary> = Map.new()
+        for b_id in body_nodes {
+            if arena.node(b_id) is .Some(bn) && (bn.kind is .ReturnStmt) {
+                let rch = arena.children_of(b_id)
+                if !rch.is_empty() {
+                    if returns_fresh.is_none() {
+                        if eval_expr_taint(ctx, arena, sem, rch[0], empty_seed, empty_fns2, .None) is .Some(orig) {
+                            returns_fresh = .Some(orig.label)
+                        }
+                    }
+                    if arena.node(rch[0]) is .Some(cn) && (cn.kind is .CallExpr) {
+                        let rc_name = redline_core.domain.rules.callee_full_name(ctx.src, arena, rch[0])
+                        let rc_ch = arena.children_of(rch[0])
+                        if !rc_name.is_empty() && !is_sanitizer_call(rc_name, .None) && match_call_sink_with_arg(ctx.lang, rc_name).is_none() {
+                            let rc_arity = if rc_ch.len() > 0 { (rc_ch.len() - 1).to_u32() } else { 0 }
+                            let mapping: Vec<i32> = []
+                            for a_slot in 1..rc_ch.len() {
+                                let mapped: i32 = -1
+                                let sub_work: Vec<redline_core.domain.NodeId> = [rc_ch[a_slot]]
+                                while (try sub_work.pop()).ok() is .Some(sn_id) {
+                                    if arena.node(sn_id) is .Some(sn) {
+                                        if sn.kind is .Ident {
+                                            if lookup_ref_symbol(sem, sn_id) is .Some(rsym) {
+                                                if param_sym_map.lookup(rsym.idx) is .Some(p_i) {
+                                                    mapped = p_i.to_i32()
+                                                    break
+                                                }
+                                            }
+                                        } else {
+                                            for sc in arena.children_of(sn_id) { sub_work.push(sc) }
+                                        }
+                                    }
+                                }
+                                mapping.push(mapped)
+                            }
+                            let rsp = ctx.line_idx.span_for(cn.start.to_u64(), cn.end.to_u64())
+                            return_from_calls.push(ReturnCallEdge {
+                                callee_name: rc_name
+                                callee_arity: rc_arity
+                                arg_to_caller_param: mapping
+                                call_line: rsp.line
+                                call_col: rsp.col
+                                call_end_line: rsp.end_line
+                                call_end_col: rsp.end_col
+                                call_snippet: redline_core.shared.SourceSnippet.from_source(
+                                    ctx.src, rsp.line, rsp.col, rsp.end_line, rsp.end_col,
+                                )
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        summaries.push(FunctionTaintSummary {
+            file_path: ctx.rel_path.clone()
+            lang: ctx.lang
+            package_or_module: package_or_module.clone()
+            receiver_type
+            fn_name
+            arity
+            decl_line: decl_sp.line
+            decl_col: decl_sp.col
+            decl_snippet
+            is_exported
+            param_to_return
+            param_to_sinks
+            param_to_calls
+            return_from_calls
+            returns_fresh_source: returns_fresh
+        })
+    }
+
+    summaries
+}
+
+priv fn expr_mentions_symbol(
+    arena: redline_core.domain.IrArena,
+    sem: redline_core.domain.SemanticModel,
+    expr_id: redline_core.domain.NodeId,
+    target_sym_idx: u32,
+    for_sink: Option<SinkKind>,
+    src: str,
+) -> bool {
+    let work: Vec<redline_core.domain.NodeId> = [expr_id]
+    while (try work.pop()).ok() is .Some(cur) {
+        if arena.node(cur) is .Some(n) {
+            if n.kind is .CallExpr {
+                let cn = redline_core.domain.rules.callee_full_name(src, arena, cur)
+                if is_sanitizer_call(cn, for_sink) {
+                    continue
+                }
+            }
+            if n.kind is .Ident {
+                if lookup_ref_symbol(sem, cur) is .Some(sid) && sid.idx == target_sym_idx {
+                    return true
+                }
+                continue
+            }
+            if n.kind is .TemplateString {
+                let raw = redline_core.domain.rules.node_source_text(src, arena, cur)
+                let best_sc = find_enclosing_scope(arena, sem, n.start)
+                if target_sym_idx < sem.symbols.len().to_u32() {
+                    let sym_name = sem.symbols[target_sym_idx.to_u64()].name.clone()
+                    if raw.contains(sym_name) {
+                        if sem.resolve(best_sc, sym_name) is .Some(rsid) && rsid.idx == target_sym_idx {
+                            return true
+                        }
+                    }
+                }
+            }
+            for ch in arena.children_of(cur) { work.push(ch) }
+        }
+    }
+    false
+}
+
+/// Runs intra-file taint propagation across `arena` + `sem`, returning
+/// `(taint_issues, fn_summaries, cross_file_facts)`.
+pub fn run_intra_file_taint(
+    ctx: redline_core.domain.rules.FileRuleContext,
+    arena: redline_core.domain.IrArena,
+    sem: redline_core.domain.SemanticModel,
+    sup: redline_core.domain.FileSuppressions,
+) -> (Vec<redline_core.shared.Issue>, Vec<FunctionTaintSummary>, FileTaintFacts) {
+    let (pkg_name, imports) = extract_module_and_imports(ctx, arena, sem)
+    let eff_pkg = if pkg_name.is_empty() { ctx.rel_path.clone() } else { pkg_name.clone() }
+    let summaries = summarize_file_functions(ctx, arena, sem, pkg_name)
+    let _ = eff_pkg
+
+    let summary_map: Map<str, FunctionTaintSummary> = Map.new()
+    for s in summaries {
+        if s.receiver_type.is_empty() {
+            summary_map.insert(s.fn_name.clone(), s.clone())
+        }
+    }
+
+    let tainted_syms: Map<u32, TaintOrigin> = Map.new()
+    // Track variables assigned directly from unresolved cross-file calls (`let x = helper(req)`) -> `call_site_idx`
+    let call_result_syms: Map<u32, u64> = Map.new()
+    let cross_sites: Vec<CrossFileCallSite> = []
+    let recorded_call_nodes: Map<u32, u64> = Map.new()
+    let issues: Vec<redline_core.shared.Issue> = []
+    let raw_lines = ctx.src.lines()
+
+    let root_id = arena.root ?? redline_core.domain.NodeId { idx: 0 }
+    let ordered_nodes = arena.walk_dfs(root_id, { _, _ => true })
+
+    for nid in ordered_nodes {
+        let .Some(node) = arena.node(nid) else { continue }
+
+        // 1. Variable declaration (`let x = req.query.id`, `const q = buildQuery(id)`, `const raw = readSource(req)`)
+        if node.kind is .VarDecl {
+            let ch = arena.children_of(nid)
+            if !ch.is_empty() {
+                let rhs = ch[ch.len() - 1]
+                if arena.node(rhs) is .Some(rn) && !(rn.kind is .Param | .TypeAnnotation) {
+                    if eval_expr_taint(ctx, arena, sem, rhs, tainted_syms, summary_map, .None) is .Some(orig) {
+                        for lhs_c in ch {
+                            if arena.node(lhs_c) is .Some(ln) && (ln.kind is .Param) {
+                                if lookup_decl_symbol(sem, lhs_c) is .Some(sym_id) {
+                                    let var_name: str = match arena.get_ext(lhs_c) {
+                                        .Some(e) => e.text.clone()
+                                        .None => "var"
+                                    }
+                                    let next_steps = orig.steps.clone()
+                                    next_steps.push(build_step(ctx, arena, lhs_c, "propagation", "assigned to `$var_name`"))
+                                    tainted_syms.insert(sym_id.idx, TaintOrigin {
+                                        label: orig.label.clone()
+                                        steps: next_steps
+                                    })
+                                }
+                            }
+                        }
+                    } else if rn.kind is .CallExpr {
+                        // Record unresolved helper call assigned to variable (`const q = buildSql(id)` or `const id = getUntrusted(req)`)
+                        let cname = redline_core.domain.rules.callee_full_name(ctx.src, arena, rhs)
+                        if !cname.is_empty()
+                            && !is_sanitizer_call(cname, .None)
+                            && match_call_sink_with_arg(ctx.lang, cname).is_none()
+                            && !summary_map.contains(cname) {
+                            let cch = arena.children_of(rhs)
+                            let carity = if cch.len() > 0 { (cch.len() - 1).to_u32() } else { 0 }
+                            let targs: Vec<TaintedCallArg> = []
+                            for a_slot in 1..cch.len() {
+                                if eval_expr_taint(ctx, arena, sem, cch[a_slot], tainted_syms, summary_map, .None) is .Some(ao) {
+                                    targs.push(TaintedCallArg {
+                                        arg_index: (a_slot - 1).to_u32()
+                                        label: ao.label
+                                        steps: ao.steps
+                                    })
+                                }
+                            }
+                            let csp = ctx.line_idx.span_for(rn.start.to_u64(), rn.end.to_u64())
+                            let site_idx = cross_sites.len()
+                            cross_sites.push(CrossFileCallSite {
+                                file_path: ctx.rel_path.clone()
+                                lang: ctx.lang
+                                callee_name: cname
+                                arity: carity
+                                call_line: csp.line
+                                call_col: csp.col
+                                call_end_line: csp.end_line
+                                call_end_col: csp.end_col
+                                call_snippet: redline_core.shared.SourceSnippet.from_source(
+                                    ctx.src, csp.line, csp.col, csp.end_line, csp.end_col,
+                                )
+                                context_line_text: line_text_at(raw_lines.view_of(), csp.line)
+                                tainted_args: targs
+                                result_to_local_sinks: []
+                                result_to_calls: []
+                            })
+                            recorded_call_nodes.insert(rhs.idx, site_idx)
+                            for lhs_c in ch {
+                                if arena.node(lhs_c) is .Some(ln) && (ln.kind is .Param) {
+                                    if lookup_decl_symbol(sem, lhs_c) is .Some(sym_id) {
+                                        call_result_syms.insert(sym_id.idx, site_idx)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Also propagate `call_result_syms` across string concat / template interpolation (`const sql = "SELECT " + q`)
+                        let tracked_keys: Vec<u32> = []
+                        for sym_k in call_result_syms.keys_view() { tracked_keys.push(sym_k) }
+                        for sym_k in tracked_keys {
+                            if call_result_syms.lookup(sym_k) is .Some(s_idx) {
+                                if expr_mentions_symbol(arena, sem, rhs, sym_k, .None, ctx.src) {
+                                    for lhs_c in ch {
+                                        if arena.node(lhs_c) is .Some(ln) && (ln.kind is .Param) {
+                                            if lookup_decl_symbol(sem, lhs_c) is .Some(lhs_sym) {
+                                                call_result_syms.insert(lhs_sym.idx, s_idx)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Reassignment (`x = sanitize(x)` clears taint; `x = req.query.id` taints `x`)
+        if node.kind is .AssignExpr {
+            let ch = arena.children_of(nid)
+            if ch.len() == 2 {
+                let lhs_txt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+                if lhs_txt.ends_with(".innerHTML") || lhs_txt.ends_with(".outerHTML") {
+                    let rule_id = SinkKind.Xss.rule_id_for_lang(ctx.lang)
+                    if ctx.is_rule_enabled(rule_id) {
+                        if eval_expr_taint(ctx, arena, sem, ch[1], tainted_syms, summary_map, .Some(.Xss)) is .Some(orig) {
+                            let steps = orig.steps.clone()
+                            steps.push(build_step(ctx, arena, nid, "sink", "written to DOM HTML sink `$lhs_txt`"))
+                            let iss = redline_core.domain.rules.make_node_issue(
+                                ctx, arena, nid, rule_id, .Critical, .Vulnerability, 25,
+                                "Untrusted input (${orig.label}) flows into DOM HTML sink '$lhs_txt'.",
+                            )
+                            iss.taint_steps = steps
+                            issues.push(iss)
+                        }
+                    }
+                } else if lookup_ref_symbol(sem, ch[0]) is .Some(sym_id) {
+                    let _ = call_result_syms.remove(sym_id.idx)
+                    match eval_expr_taint(ctx, arena, sem, ch[1], tainted_syms, summary_map, .None) {
+                        .Some(orig) => {
+                            let next_steps = orig.steps.clone()
+                            next_steps.push(build_step(ctx, arena, nid, "propagation", "reassigned to `$lhs_txt`"))
+                            tainted_syms.insert(sym_id.idx, TaintOrigin { label: orig.label, steps: next_steps })
+                        }
+                        .None => {
+                            let _ = tainted_syms.remove(sym_id.idx)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Call sinks, same-file helper summaries, AND cross-file call site recording
+        if node.kind is .CallExpr {
+            let cname = redline_core.domain.rules.callee_full_name(ctx.src, arena, nid)
+            let ch = arena.children_of(nid)
+
+            if match_call_sink_with_arg(ctx.lang, cname) is .Some((sk, arg_idx)) {
+                let rule_id = sk.rule_id_for_lang(ctx.lang)
+                let slot = arg_idx + 1
+                if ctx.is_rule_enabled(rule_id) && slot < ch.len() {
+                    if eval_expr_taint(ctx, arena, sem, ch[slot], tainted_syms, summary_map, .Some(sk)) is .Some(orig) {
+                        let steps = orig.steps.clone()
+                        steps.push(build_step(ctx, arena, nid, "sink", "reaches ${sk.label()} `$cname()`"))
+                        let iss = redline_core.domain.rules.make_node_issue(
+                            ctx, arena, nid, rule_id, sk.severity(), .Vulnerability, 30,
+                            "Untrusted input (${orig.label}) flows into ${sk.label()} '$cname()'.",
+                        )
+                        iss.taint_steps = steps
+                        issues.push(iss)
+                    } else {
+                        // Check if `ch[slot]` is an inline cross-file call (`db.query(buildSql(req.query.id))`)
+                        // or references a variable assigned from an earlier cross-file call!
+                        let ssp = ctx.line_idx.span_for(node.start.to_u64(), node.end.to_u64())
+                        let lsu = LocalSinkUse {
+                            sink_kind: sk
+                            sink_callee: cname.clone()
+                            sink_line: ssp.line
+                            sink_col: ssp.col
+                            sink_end_line: ssp.end_line
+                            sink_end_col: ssp.end_col
+                            sink_snippet: redline_core.shared.SourceSnippet.from_source(
+                                ctx.src, ssp.line, ssp.col, ssp.end_line, ssp.end_col,
+                            )
+                            context_line_text: line_text_at(raw_lines.view_of(), ssp.line)
+                        }
+                        if arena.node(ch[slot]) is .Some(arg_n) && (arg_n.kind is .CallExpr) {
+                            let ic_name = redline_core.domain.rules.callee_full_name(ctx.src, arena, ch[slot])
+                            if !ic_name.is_empty() && !is_sanitizer_call(ic_name, .Some(sk)) && !summary_map.contains(ic_name) {
+                                let ic_ch = arena.children_of(ch[slot])
+                                let ic_arity = if ic_ch.len() > 0 { (ic_ch.len() - 1).to_u32() } else { 0 }
+                                let ic_targs: Vec<TaintedCallArg> = []
+                                for ic_s in 1..ic_ch.len() {
+                                    if eval_expr_taint(ctx, arena, sem, ic_ch[ic_s], tainted_syms, summary_map, .Some(sk)) is .Some(iao) {
+                                        ic_targs.push(TaintedCallArg {
+                                            arg_index: (ic_s - 1).to_u32()
+                                            label: iao.label
+                                            steps: iao.steps
+                                        })
+                                    }
+                                }
+                                let icsp = ctx.line_idx.span_for(arg_n.start.to_u64(), arg_n.end.to_u64())
+                                let site_idx = cross_sites.len()
+                                cross_sites.push(CrossFileCallSite {
+                                    file_path: ctx.rel_path.clone()
+                                    lang: ctx.lang
+                                    callee_name: ic_name
+                                    arity: ic_arity
+                                    call_line: icsp.line
+                                    call_col: icsp.col
+                                    call_end_line: icsp.end_line
+                                    call_end_col: icsp.end_col
+                                    call_snippet: redline_core.shared.SourceSnippet.from_source(
+                                        ctx.src, icsp.line, icsp.col, icsp.end_line, icsp.end_col,
+                                    )
+                                    context_line_text: line_text_at(raw_lines.view_of(), icsp.line)
+                                    tainted_args: ic_targs
+                                    result_to_local_sinks: [lsu]
+                                    result_to_calls: []
+                                })
+                                recorded_call_nodes.insert(ch[slot].idx, site_idx)
+                            }
+                        } else {
+                            for sym_k in call_result_syms.keys_view() {
+                                if call_result_syms.lookup(sym_k) is .Some(s_idx) {
+                                    if expr_mentions_symbol(arena, sem, ch[slot], sym_k, .Some(sk), ctx.src) {
+                                        cross_sites[s_idx].result_to_local_sinks.push(lsu.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if summary_map.lookup(cname) is .Some(helper_sum) {
+                for flow in helper_sum.param_to_sinks {
+                    let rule_id = flow.sink_kind.rule_id_for_lang(ctx.lang)
+                    let arg_slot = (flow.param_index + 1).to_u64()
+                    if ctx.is_rule_enabled(rule_id) && arg_slot < ch.len() {
+                        if eval_expr_taint(ctx, arena, sem, ch[arg_slot], tainted_syms, summary_map, .Some(flow.sink_kind)) is .Some(orig) {
+                            let steps = orig.steps.clone()
+                            steps.push(build_step(ctx, arena, nid, "propagation", "passed to helper `$cname()`"))
+                            steps.push(redline_core.shared.TaintStep {
+                                file_path: ctx.rel_path.clone()
+                                line: flow.sink_line
+                                col: flow.sink_col
+                                end_line: flow.sink_end_line
+                                end_col: flow.sink_end_col
+                                kind: "sink"
+                                message: "reaches ${flow.sink_kind.label()} `${flow.sink_callee}()` inside `$cname()`"
+                                snippet: flow.sink_snippet.clone()
+                            })
+                            let iss = redline_core.domain.rules.make_node_issue(
+                                ctx, arena, nid, rule_id, flow.sink_kind.severity(), .Vulnerability, 30,
+                                "Untrusted input (${orig.label}) flows through '$cname()' into ${flow.sink_kind.label()} '${flow.sink_callee}()'.",
+                            )
+                            iss.taint_steps = steps
+                            issues.push(iss)
+                        }
+                    }
+                }
+            } else if !cname.is_empty() && !is_sanitizer_call(cname, .None) && !recorded_call_nodes.contains(nid.idx) {
+                let carity = if ch.len() > 0 { (ch.len() - 1).to_u32() } else { 0 }
+                let csp = ctx.line_idx.span_for(node.start.to_u64(), node.end.to_u64())
+                let targs: Vec<TaintedCallArg> = []
+                for a_slot in 1..ch.len() {
+                    if eval_expr_taint(ctx, arena, sem, ch[a_slot], tainted_syms, summary_map, .None) is .Some(ao) {
+                        targs.push(TaintedCallArg {
+                            arg_index: (a_slot - 1).to_u32()
+                            label: ao.label
+                            steps: ao.steps
+                        })
+                    } else {
+                        for sym_k in call_result_syms.keys_view() {
+                            if call_result_syms.lookup(sym_k) is .Some(prev_site) {
+                                if expr_mentions_symbol(arena, sem, ch[a_slot], sym_k, .None, ctx.src) {
+                                    cross_sites[prev_site].result_to_calls.push(ChainedCallUse {
+                                        next_callee: cname.clone()
+                                        next_arity: carity
+                                        next_arg_index: (a_slot - 1).to_u32()
+                                        next_line: csp.line
+                                        next_col: csp.col
+                                        next_end_line: csp.end_line
+                                        next_end_col: csp.end_col
+                                        next_snippet: redline_core.shared.SourceSnippet.from_source(
+                                            ctx.src, csp.line, csp.col, csp.end_line, csp.end_col,
+                                        )
+                                        context_line_text: line_text_at(raw_lines.view_of(), csp.line)
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                if !targs.is_empty() {
+                    let site_idx = cross_sites.len()
+                    cross_sites.push(CrossFileCallSite {
+                        file_path: ctx.rel_path.clone()
+                        lang: ctx.lang
+                        callee_name: cname
+                        arity: carity
+                        call_line: csp.line
+                        call_col: csp.col
+                        call_end_line: csp.end_line
+                        call_end_col: csp.end_col
+                        call_snippet: redline_core.shared.SourceSnippet.from_source(
+                            ctx.src, csp.line, csp.col, csp.end_line, csp.end_col,
+                        )
+                        context_line_text: line_text_at(raw_lines.view_of(), csp.line)
+                        tainted_args: targs
+                        result_to_local_sinks: []
+                        result_to_calls: []
+                    })
+                    recorded_call_nodes.insert(nid.idx, site_idx)
+                }
+            }
+        }
+    }
+
+    // Export serializable suppression facts for cross-file findings reported in `ctx.rel_path`
+    let sup_all_lines: Vec<u32> = []
+    if sup.suppress_all_file {
+        sup_all_lines.push(0)
+    }
+    for ln in sup.line_all.keys_view() {
+        sup_all_lines.push(ln)
+    }
+    sup_all_lines.sort()
+
+    let sup_rule_lines: Vec<SuppressedRuleLine> = []
+    for fr in sup.file_rules {
+        sup_rule_lines.push(SuppressedRuleLine { line: 0, rule_id: fr.clone() })
+    }
+    for ln in sup.line_rules.keys_view() {
+        if sup.line_rules.lookup(ln) is .Some(rlist) {
+            for r in rlist {
+                sup_rule_lines.push(SuppressedRuleLine { line: ln, rule_id: r.clone() })
+            }
+        }
+    }
+
+    let facts = FileTaintFacts {
+        rel_path: ctx.rel_path.clone()
+        lang: ctx.lang
+        package_name: pkg_name
+        imports
+        disabled_rules: ctx.disabled_rules.clone()
+        suppressed_all_lines: sup_all_lines
+        suppressed_rule_lines: sup_rule_lines
+        call_sites: cross_sites
+    }
+
+    (issues, summaries, facts)
+}

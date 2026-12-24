@@ -1,0 +1,463 @@
+/// Fail-closed Authentication, Argon2id KDF, DB-backed `sign_in_throttle`, `SameSite=Strict`
+/// session cookies, CSRF + `Origin` protection, and `admin` / `member` / project-token RBAC
+/// (`server/src/auth`).
+namespace redline_server
+
+pub const CSRF_HEADER_NAME: str = "x-redline-csrf"
+pub const SESSION_TTL_SECS: i64 = 86_400
+pub const THROTTLE_WINDOW_SECS: i64 = 900
+pub const THROTTLE_THRESHOLD: i64 = 5
+pub const ARGON2_M_KIB: u32 = 19_456
+pub const ARGON2_T_COST: u32 = 2
+pub const ARGON2_P_LANES: u32 = 1
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Role {
+    Admin
+    Member
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .Admin => "admin"
+        .Member => "member"
+    }
+}
+
+pub fn Role.from_str(s: str) -> Option<Role> {
+    if s == "admin" { return .Some(.Admin) }
+    if s == "member" { return .Some(.Member) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuthKind {
+    BrowserSession
+    UserApiToken
+    ProjectAnalysisToken
+    GlobalAnalysisToken
+}
+
+pub struct AuthPrincipal {
+    pub kind: AuthKind
+    pub user_id: Option<i64>
+    pub username: str
+    pub role: Role
+    pub scoped_project_key: Option<str>
+    pub token_id: Option<i64>
+    pub csrf_token: str
+}
+
+pub fn AuthPrincipal.can_manage_admin(p: AuthPrincipal) -> bool {
+    (p.kind is .BrowserSession) && (p.role is .Admin)
+}
+
+pub fn AuthPrincipal.can_read_and_triage(p: AuthPrincipal) -> bool {
+    p.kind is .BrowserSession | .UserApiToken
+}
+
+pub fn AuthPrincipal.can_upload_project(p: AuthPrincipal, project_key: str) -> bool {
+    match p.kind {
+        .BrowserSession | .UserApiToken | .GlobalAnalysisToken => true
+        .ProjectAnalysisToken => match p.scoped_project_key {
+            .Some(allowed) => allowed == project_key
+            .None => false
+        }
+    }
+}
+
+pub fn AuthPrincipal.can_pull_rules(p: AuthPrincipal, project_key: str) -> bool {
+    p.can_upload_project(project_key)
+}
+
+/// Formats an Argon2id hash string `$argon2id$v=19$m=19456,t=2,p=1$<salt_hex>$<tag_hex>`.
+pub fn hash_password_argon2id(password: str, salt_16b: [u8]) -> Result<str, str> {
+    if password.len() < 12 || password.len() > 256 {
+        return .Err("password must be 12..=256 bytes")
+    }
+    let tag = match try std.crypto.argon2id(password, salt_16b, ARGON2_M_KIB, ARGON2_T_COST, ARGON2_P_LANES, 32) {
+        .Ok(t) => t
+        .Err(_) => return .Err("argon2id derivation failed")
+    }
+    let salt_hex = std.enc.hex_str(salt_16b)
+    let tag_hex = std.enc.hex_str(tag.view_of())
+    .Ok("argon2id:v19:$ARGON2_M_KIB:$ARGON2_T_COST:$ARGON2_P_LANES:$salt_hex:$tag_hex")
+}
+
+/// Verifies `password` against stored `argon2id:v19:m:t:p:salt_hex:tag_hex` in constant time.
+pub fn verify_password_argon2id(password: str, stored: str) -> bool {
+    let parts = stored.split(":")
+    if parts.len() != 7 || parts[0] != "argon2id" || parts[1] != "v19" {
+        return false
+    }
+    let m_opt: Option<u64> = try { std.num.parse_u64(parts[2])? }
+    let t_opt: Option<u64> = try { std.num.parse_u64(parts[3])? }
+    let p_opt: Option<u64> = try { std.num.parse_u64(parts[4])? }
+    let .Some(m_v) = m_opt else { return false }
+    let .Some(t_v) = t_opt else { return false }
+    let .Some(p_v) = p_opt else { return false }
+    let .Ok(salt) = try std.enc.hex_decode_vec(parts[5]) else { return false }
+    let .Ok(expected_tag) = try std.enc.hex_decode_vec(parts[6]) else { return false }
+    if expected_tag.len() != 32 { return false }
+    let .Ok(actual_tag) = try std.crypto.argon2id(
+        password,
+        salt.view_of(),
+        m_v.to_u32(),
+        t_v.to_u32(),
+        p_v.to_u32(),
+        32,
+    ) else {
+        return false
+    }
+    std.crypto.ct_eq(actual_tag.view_of(), expected_tag.view_of())
+}
+
+/// Runs a dummy Argon2id derivation with identical cost parameters when a username does not exist,
+/// preventing username enumeration via response timing.
+pub fn run_dummy_argon2id_defense(password: str) {
+    let dummy_salt = "0011223344556677"
+    let _ = (try std.crypto.argon2id(password, dummy_salt, ARGON2_M_KIB, ARGON2_T_COST, ARGON2_P_LANES, 32)).is_ok()
+}
+
+pub fn session_cookie_name(cookie_secure_tls: bool) -> str {
+    if cookie_secure_tls {
+        "__Host-redline_session"
+    } else {
+        "redline_session"
+    }
+}
+
+pub fn format_session_set_cookie(raw_session_token: str, cookie_secure_tls: bool, max_age_secs: i64) -> str {
+    let name = session_cookie_name(cookie_secure_tls)
+    if cookie_secure_tls {
+        "$name=$raw_session_token; Path=/; Max-Age=$max_age_secs; HttpOnly; Secure; SameSite=Strict"
+    } else {
+        "$name=$raw_session_token; Path=/; Max-Age=$max_age_secs; HttpOnly; SameSite=Strict"
+    }
+}
+
+pub fn extract_cookie_value(cookie_header: Option<str>, target_name: str) -> Option<str> {
+    let .Some(raw) = cookie_header else { return .None }
+    let prefix = "$target_name="
+    for part in raw.split(";") {
+        let trimmed = part.trim()
+        if trimmed.starts_with(prefix) {
+            let val_v: view str = trimmed[prefix.len()..trimmed.len()]
+            let val = val_v.trim()
+            if !val.is_empty() {
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+/// Enforces CSRF protection (`X-Redline-CSRF` constant-time match + `Origin` verification when
+/// `Origin` header is present) on every state-changing browser-session request (`POST`/`PUT`/`PATCH`/`DELETE`).
+pub fn verify_csrf_and_origin(
+    req: http.Request,
+    principal: AuthPrincipal,
+    expected_public_base_url: str,
+) -> Result<(), str> {
+    if !(principal.kind is .BrowserSession) {
+        // Bearer API tokens are immune to ambient browser cookie CSRF.
+        return .Ok(())
+    }
+    let .Some(sent_csrf) = req.header(CSRF_HEADER_NAME) else {
+        return .Err("missing required X-Redline-CSRF header")
+    }
+    if sent_csrf.is_empty() || !std.crypto.ct_eq(sent_csrf, principal.csrf_token) {
+        return .Err("invalid X-Redline-CSRF token")
+    }
+    if req.header("origin") is .Some(origin_val) {
+        let clean_orig = redline_core.shared.to_ascii_lowercase_str(origin_val.trim())
+        let clean_exp = redline_core.shared.to_ascii_lowercase_str(expected_public_base_url.trim())
+        // Compare `<scheme>://<authority>` prefix
+        let exp_origin: str = if clean_exp.starts_with("https://") || clean_exp.starts_with("http://") {
+            let scheme_end: u64 = if clean_exp.starts_with("https://") { 8 } else { 7 }
+            let rest_v: view str = clean_exp[scheme_end..clean_exp.len()]
+            let rest = rest_v.to_owned()
+            match try rest.find("/") {
+                .Ok(sl) => {
+                    let ov: view str = clean_exp[0..scheme_end + sl]
+                    ov.to_owned()
+                }
+                .Err(_) => clean_exp
+            }
+        } else {
+            clean_exp
+        }
+        if !exp_origin.is_empty() && clean_orig != exp_origin {
+            return .Err("Origin header '$clean_orig' does not match '$exp_origin'")
+        }
+    }
+    .Ok(())
+}
+
+/// Computes exponential sign-in throttle wait seconds (`0` when `< 5` failures in 15m window;
+/// `1, 2, 4, 8, ...` capped at `900` seconds once `failures >= 5`).
+pub fn compute_throttle_backoff_secs(failures: i64) -> i64 {
+    if failures < THROTTLE_THRESHOLD {
+        return 0
+    }
+    let shift = std.num.min<i64>(failures - THROTTLE_THRESHOLD, 10)
+    let wait: i64 = (1u64 << shift.to_u64()).to_i64()
+    std.num.min<i64>(wait, THROTTLE_WINDOW_SECS)
+}
+
+/// Bootstraps the initial `admin` user after migrations ONLY when zero users exist in `users`
+/// and `bootstrap_admin_password` is configured.
+pub fn maybe_bootstrap_admin(
+    mut conn: pg.Conn,
+    cfg: ServerConfig,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(admin_pw) = cfg.bootstrap_admin_password else {
+        return .Ok(())
+    }
+    let empty_p: [pg.Param; 0] = []
+    let qr = match try conn.query("SELECT COUNT(*) FROM users", empty_p, 0, .None) {
+        .Ok(q) => q
+        .Err(e) => return .Err("failed checking users table: $e")
+    }
+    let count = cell_i64(qr, 0, 0) ?? 0
+    if count > 0 {
+        return .Ok(())
+    }
+    let salt = match try std.sys.Random.bytes(16) {
+        .Ok(b) => b
+        .Err(_) => return .Err("CSPRNG failed drawing Argon2id salt")
+    }
+    let pw_hash = hash_password_argon2id(admin_pw, salt.view_of())?
+    let params: [pg.Param; 3] = [
+        pg.Param.text(cfg.bootstrap_admin_username),
+        pg.Param.text("Administrator"),
+        pg.Param.text(pw_hash),
+    ]
+    if (try conn.exec(
+        "INSERT INTO users (username, display_name, role, password_hash) VALUES ($1, $2, 'admin', $3)",
+        params,
+        0,
+        .None,
+    )).is_err() {
+        return .Err("failed inserting bootstrap admin user")
+    }
+    .Ok(())
+}
+
+/// Authenticates an incoming HTTP request via `Authorization: Bearer <token>` OR session cookie
+/// against PostgreSQL (`api_tokens`, `sessions` + `users`, or optional legacy `shared_api_token`).
+pub fn authenticate_request_pg(
+    mut conn: pg.Conn,
+    req: http.Request,
+    cfg: ServerConfig,
+    now_epoch: i64,
+) -> Option<AuthPrincipal> needs { std.sys.Net, std.sys.Poll } {
+    // 1. Bearer API token (`rlp_...`, `rlu_...`, `rla_...`, or configured shared token)
+    if req.bearer() is .Some(raw_tok) && !raw_tok.is_empty() {
+        if cfg.shared_api_token is .Some(shared) && !shared.is_empty() {
+            if std.crypto.ct_eq(raw_tok, shared) {
+                return .Some(AuthPrincipal {
+                    kind: .UserApiToken
+                    user_id: .None
+                    username: "api-token"
+                    role: .Member
+                    scoped_project_key: .None
+                    token_id: .None
+                    csrf_token: ""
+                })
+            }
+        }
+        let tok_hash = redline_core.shared.sha256_hex(raw_tok)
+        let p: [pg.Param; 2] = [pg.Param.text(tok_hash), pg.Param.text("$now_epoch")]
+        let sql = """
+SELECT t.id, t.token_type, t.project_key, t.owner_username, COALESCE(u.role, 'member'), COALESCE(u.disabled, false)
+FROM api_tokens t
+LEFT JOIN users u ON u.username = t.owner_username
+WHERE t.token_sha256 = $1
+  AND t.revoked_at IS NULL
+  AND (t.expires_epoch IS NULL OR t.expires_epoch > $2::bigint)
+"""
+        if (try conn.query(sql, p, 0, .None)) is .Ok(qr) && !qr.rows.is_empty() {
+            let owner_disabled = cell_bool(qr, 0, 5)
+            if owner_disabled { return .None }
+            let tid = cell_i64(qr, 0, 0)
+            let ttype = cell_str(qr, 0, 1) ?? "project_analysis"
+            let pkey = cell_str(qr, 0, 2)
+            let owner = cell_str(qr, 0, 3) ?? "token"
+            let role = Role.from_str(cell_str(qr, 0, 4) ?? "member") ?? .Member
+            let kind: AuthKind = if ttype == "user" {
+                .UserApiToken
+            } else if ttype == "global_analysis" {
+                .GlobalAnalysisToken
+            } else {
+                .ProjectAnalysisToken
+            }
+            return .Some(AuthPrincipal {
+                kind
+                user_id: .None
+                username: owner
+                role
+                scoped_project_key: pkey
+                token_id: tid
+                csrf_token: ""
+            })
+        }
+        return .None
+    }
+
+    // 2. Browser session cookie (`__Host-redline_session` or `redline_session`)
+    let cname = session_cookie_name(cfg.cookie_secure_tls)
+    let .Some(raw_sess) = extract_cookie_value(req.header("cookie"), cname) else {
+        return .None
+    }
+    let sess_hash = redline_core.shared.sha256_hex(raw_sess)
+    let sp: [pg.Param; 2] = [pg.Param.text(sess_hash), pg.Param.text("$now_epoch")]
+    let s_sql = """
+SELECT u.id, u.username, u.role, u.disabled, s.csrf_token
+FROM sessions s
+JOIN users u ON u.id = s.user_id
+WHERE s.session_sha256 = $1 AND s.expires_epoch > $2::bigint
+"""
+    let .Ok(sqr) = try conn.query(s_sql, sp, 0, .None) else { return .None }
+    if sqr.rows.is_empty() { return .None }
+    if cell_bool(sqr, 0, 3) { return .None }
+    let uid = cell_i64(sqr, 0, 0)
+    let uname = cell_str(sqr, 0, 1) ?? ""
+    let urole = Role.from_str(cell_str(sqr, 0, 2) ?? "member") ?? .Member
+    let csrf = cell_str(sqr, 0, 4) ?? ""
+    .Some(AuthPrincipal {
+        kind: .BrowserSession
+        user_id: uid
+        username: uname
+        role: urole
+        scoped_project_key: .None
+        token_id: .None
+        csrf_token: csrf
+    })
+}
+
+/// Executes throttled username+password login: checks `sign_in_throttle` BEFORE running Argon2id
+/// (returning HTTP `429` if inside backoff window), runs dummy Argon2id hash if user is missing,
+/// and issues a fresh CSPRNG session + CSRF token on success.
+pub fn login_with_password_pg(
+    mut conn: pg.Conn,
+    raw_username: str,
+    password: str,
+    now_epoch: i64,
+) -> Result<(u16, str, str, Role), str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let uname = redline_core.shared.to_ascii_lowercase_str(raw_username.trim())
+    if uname.len() < 2 || uname.len() > 64 {
+        run_dummy_argon2id_defense(password)
+        return .Ok((401, "", "", .Member))
+    }
+
+    // 1. Check `sign_in_throttle` BEFORE running expensive Argon2id!
+    let tp: [pg.Param; 1] = [pg.Param.text(uname)]
+    let tqr = match try conn.query(
+        "SELECT failures, window_start_epoch, blocked_until_epoch FROM sign_in_throttle WHERE username = $1",
+        tp,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("throttle query failed: $e")
+    }
+    let prev_failures: i64 = if !tqr.rows.is_empty() { cell_i64(tqr, 0, 0) ?? 0 } else { 0 }
+    let win_start: i64 = if !tqr.rows.is_empty() { cell_i64(tqr, 0, 1) ?? 0 } else { now_epoch }
+    let blocked_until: i64 = if !tqr.rows.is_empty() { cell_i64(tqr, 0, 2) ?? 0 } else { 0 }
+
+    if blocked_until > now_epoch {
+        return .Ok((429, "", "", .Member))
+    }
+
+    // 2. Lookup user row
+    let up: [pg.Param; 1] = [pg.Param.text(uname)]
+    let uqr = match try conn.query(
+        "SELECT id, role, password_hash, disabled FROM users WHERE username = $1",
+        up,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("user lookup failed: $e")
+    }
+
+    let valid_user_id: Option<i64> = .None
+    let valid_role: Role = .Member
+    if uqr.rows.is_empty() {
+        run_dummy_argon2id_defense(password)
+    } else {
+        let uid = cell_i64(uqr, 0, 0)
+        let role = Role.from_str(cell_str(uqr, 0, 1) ?? "member") ?? .Member
+        let pw_hash = cell_str(uqr, 0, 2) ?? ""
+        let disabled = cell_bool(uqr, 0, 3)
+        if !disabled && !pw_hash.is_empty() && verify_password_argon2id(password, pw_hash) {
+            valid_user_id = uid
+            valid_role = role
+        }
+    }
+
+    let .Some(uid) = valid_user_id else {
+        // Record failure & compute exponential backoff wait
+        let active_failures = if now_epoch - win_start > THROTTLE_WINDOW_SECS { 1 } else { prev_failures + 1 }
+        let new_win = if now_epoch - win_start > THROTTLE_WINDOW_SECS { now_epoch } else { win_start }
+        let wait_secs = compute_throttle_backoff_secs(active_failures)
+        let next_blocked = if wait_secs > 0 { now_epoch + wait_secs } else { 0 }
+        let fp: [pg.Param; 4] = [
+            pg.Param.text(uname),
+            pg.Param.text("$active_failures"),
+            pg.Param.text("$new_win"),
+            pg.Param.text("$next_blocked"),
+        ]
+        let _ = (try conn.exec(
+            """
+INSERT INTO sign_in_throttle (username, failures, window_start_epoch, blocked_until_epoch)
+VALUES ($1, $2::integer, $3::bigint, $4::bigint)
+ON CONFLICT (username) DO UPDATE SET
+  failures = EXCLUDED.failures,
+  window_start_epoch = EXCLUDED.window_start_epoch,
+  blocked_until_epoch = EXCLUDED.blocked_until_epoch
+""",
+            fp,
+            0,
+            .None,
+        )).is_ok()
+        return .Ok((401, "", "", .Member))
+    }
+
+    // Clear throttle on successful login and mint CSPRNG session + CSRF tokens
+    let cp: [pg.Param; 1] = [pg.Param.text(uname)]
+    let _ = (try conn.exec("DELETE FROM sign_in_throttle WHERE username = $1", cp, 0, .None)).is_ok()
+
+    let sess_bytes = match try std.sys.Random.bytes(32) {
+        .Ok(b) => b
+        .Err(_) => return .Err("CSPRNG failed")
+    }
+    let csrf_bytes = match try std.sys.Random.bytes(24) {
+        .Ok(b) => b
+        .Err(_) => return .Err("CSPRNG failed")
+    }
+    let raw_session_tok = std.enc.hex_str(sess_bytes.view_of())
+    let session_sha = redline_core.shared.sha256_hex(raw_session_tok)
+    let csrf_tok = std.enc.hex_str(csrf_bytes.view_of())
+    let expires = now_epoch + SESSION_TTL_SECS
+
+    let sp: [pg.Param; 4] = [
+        pg.Param.text(session_sha),
+        pg.Param.text("$uid"),
+        pg.Param.text(csrf_tok),
+        pg.Param.text("$expires"),
+    ]
+    if (try conn.exec(
+        "INSERT INTO sessions (session_sha256, user_id, csrf_token, expires_epoch) VALUES ($1, $2::bigint, $3, $4::bigint)",
+        sp,
+        0,
+        .None,
+    )).is_err() {
+        return .Err("failed creating session row")
+    }
+    let lp: [pg.Param; 1] = [pg.Param.text("$uid")]
+    let _ = (try conn.exec("UPDATE users SET last_login_at = now() WHERE id = $1::bigint", lp, 0, .None)).is_ok()
+
+    .Ok((200, raw_session_tok, csrf_tok, valid_role))
+}

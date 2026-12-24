@@ -1,0 +1,20 @@
+/// `redline_server`: Redline self-hosted HTTP API server, PostgreSQL ingest, and outbound GitHub App bot.
+Package {
+    name: "redline_server"
+    version: "0.1.0"
+    entry: "redline_server.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Db, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Db, .Scheduler]
+    deps: [
+        Dep { name: "redline_core", source: .Path { path: "../core" }, caps: [.Fs, .Process, .Env, .Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pool", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "zip", source: .Blood }
+    ]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["server/tests/*.blood"] }
+        Batch { name: "server", include: ["server/src/*.blood"] }
+    ]
+}

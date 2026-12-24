@@ -1,0 +1,197 @@
+/// Pure-Blood Dart/Flutter `pubspec.lock` `LockfileParser` (`deps/pubspec`).
+/// - Parses `pubspec.lock`'s fixed 2-space-indented `packages:` map directly without any general-purpose
+///   YAML parser (zero anchor/alias bomb surface!).
+/// - Distinguishes `dependency: "direct main"` / `"direct dev"` (`direct: true`) from `"transitive"`
+///   (`direct: false`), emitting RFC Package URLs (`pkg:pub/<name>@<version>`) with ecosystem `"pub"`.
+namespace redline_core.domain.deps
+
+@derive(Copy)
+pub struct PubspecLockfileParser {}
+
+pub fn PubspecLockfileParser.new() -> PubspecLockfileParser {
+    PubspecLockfileParser {}
+}
+
+priv fn count_leading_spaces(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' {
+        n += 1
+    }
+    n
+}
+
+priv fn unquote_scalar(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let a = t.byte(0)
+        let b = t.byte(t.len() - 1)
+        if (a == '"' || a == '\'') && a == b {
+            let inner: view str = t[1..t.len() - 1]
+            return inner.to_owned()
+        }
+    }
+    t
+}
+
+pub fn parse_pubspec_lock(
+    rel_path: str,
+    raw: [u8],
+    max_bytes: u64,
+) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+    if raw.len() > max_bytes {
+        return .Err(redline_core.shared.Warning {
+            kind: .MalformedLockfile
+            path: rel_path.clone()
+            message: "pubspec.lock (${raw.len()} bytes) exceeds max_bytes ($max_bytes)"
+        })
+    }
+    let text = match try std.text.from_utf8_slice(raw) {
+        .Ok(t) => t
+        .Err(_) => {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "pubspec.lock contains invalid UTF-8"
+            })
+        }
+    }
+
+    let deps_by_purl: Map<str, redline_core.shared.Dependency> = Map.new()
+    let in_packages = false
+    let saw_top_key = false
+    let cur_pkg: str = ""
+    let cur_ver: str = ""
+    let cur_direct = false
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        // Reject YAML anchors/aliases explicitly
+        if trimmed.contains("&") || trimmed.starts_with("*") || trimmed.contains("<<:") {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "rejected YAML anchor/alias construct in pubspec.lock"
+            })
+        }
+
+        let indent = count_leading_spaces(raw_line)
+        if indent == 0 {
+            if !cur_pkg.is_empty() && !cur_ver.is_empty() {
+                let purl = redline_core.shared.format_purl("pub", .None, cur_pkg, cur_ver)
+                deps_by_purl.insert(purl.clone(), redline_core.shared.Dependency {
+                    ecosystem: "pub"
+                    name: cur_pkg
+                    version: cur_ver
+                    purl
+                    direct: cur_direct
+                    license: ""
+                    lockfile_path: rel_path.clone()
+                })
+                cur_pkg = ""
+                cur_ver = ""
+                cur_direct = false
+            }
+            if !trimmed.contains(":") {
+                return .Err(redline_core.shared.Warning {
+                    kind: .MalformedLockfile
+                    path: rel_path.clone()
+                    message: "malformed top-level line '$trimmed' in pubspec.lock"
+                })
+            }
+            saw_top_key = true
+            in_packages = trimmed == "packages:"
+            continue
+        }
+
+        if !in_packages {
+            continue
+        }
+
+        if indent == 2 && trimmed.ends_with(":") {
+            if !cur_pkg.is_empty() && !cur_ver.is_empty() {
+                let purl = redline_core.shared.format_purl("pub", .None, cur_pkg, cur_ver)
+                deps_by_purl.insert(purl.clone(), redline_core.shared.Dependency {
+                    ecosystem: "pub"
+                    name: cur_pkg
+                    version: cur_ver
+                    purl
+                    direct: cur_direct
+                    license: ""
+                    lockfile_path: rel_path.clone()
+                })
+            }
+            let pv: view str = trimmed[0..trimmed.len() - 1]
+            cur_pkg = unquote_scalar(pv.to_owned())
+            cur_ver = ""
+            cur_direct = false
+            continue
+        }
+
+        if indent == 4 && !cur_pkg.is_empty() {
+            if (try trimmed.find(":")) is .Ok(colon) {
+                let k_v: view str = trimmed[0..colon]
+                let v_v: view str = trimmed[colon + 1..trimmed.len()]
+                let k = k_v.trim()
+                let v = unquote_scalar(v_v.to_owned())
+                if k == "version" {
+                    cur_ver = v
+                } else if k == "dependency" {
+                    cur_direct = v.starts_with("direct")
+                }
+            }
+        }
+    }
+
+    if !cur_pkg.is_empty() && !cur_ver.is_empty() {
+        let purl = redline_core.shared.format_purl("pub", .None, cur_pkg, cur_ver)
+        deps_by_purl.insert(purl.clone(), redline_core.shared.Dependency {
+            ecosystem: "pub"
+            name: cur_pkg
+            version: cur_ver
+            purl
+            direct: cur_direct
+            license: ""
+            lockfile_path: rel_path.clone()
+        })
+    }
+
+    if !saw_top_key && !text.trim().is_empty() {
+        return .Err(redline_core.shared.Warning {
+            kind: .MalformedLockfile
+            path: rel_path.clone()
+            message: "pubspec.lock missing top-level mapping"
+        })
+    }
+
+    let list: Vec<redline_core.shared.Dependency> = []
+    for k in deps_by_purl.keys_view() {
+        if deps_by_purl.lookup(k) is .Some(d) { list.push(d) }
+    }
+    list.sort_by { a, b => redline_core.shared.Dependency.cmp_canonical(a, b) }
+    .Ok(list)
+}
+
+impl redline_core.shared.LockfileParser for PubspecLockfileParser {
+    fn ecosystem(parser: Self) -> str {
+        let _ = parser
+        "pub"
+    }
+
+    fn matches_path(parser: Self, rel_path: str) -> bool {
+        let _ = parser
+        rel_path == "pubspec.lock" || rel_path.ends_with("/pubspec.lock")
+    }
+
+    fn parse_lockfile(
+        parser: Self,
+        rel_path: str,
+        raw: [u8],
+        max_bytes: u64,
+    ) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+        let _ = parser
+        parse_pubspec_lock(rel_path, raw, max_bytes)
+    }
+}

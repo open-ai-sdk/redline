@@ -1,0 +1,254 @@
+/// Dual rule execution engine (`rules/engine`): matches declarative TOML AST/metavariable/regex
+/// rules over `IrArena` with per-rule step budgets and zero backtracking.
+namespace redline_core.domain.rules
+
+pub const DEFAULT_RULE_STEP_BUDGET: u64 = 100_000
+
+pub struct FileRuleContext {
+    pub rel_path: str
+    pub lang: redline_core.shared.Lang
+    pub src: str
+    pub line_idx: redline_core.domain.LineIndex
+    pub disabled_rules: Vec<str>
+}
+
+pub fn FileRuleContext.is_rule_enabled(ctx: FileRuleContext, rule_id: str) -> bool {
+    !ctx.disabled_rules.contains(rule_id)
+}
+
+pub fn node_source_text(
+    src: str,
+    arena: redline_core.domain.IrArena,
+    id: redline_core.domain.NodeId,
+) -> str {
+    let .Some(n) = arena.node(id) else { return "" }
+    let s = std.num.min<u64>(n.start.to_u64(), src.len())
+    let e = std.num.max<u64>(s, std.num.min<u64>(n.end.to_u64(), src.len()))
+    let sub: view str = src[s..e]
+    sub.trim()
+}
+
+pub fn make_node_issue(
+    ctx: FileRuleContext,
+    arena: redline_core.domain.IrArena,
+    node_id: redline_core.domain.NodeId,
+    rule_id: str,
+    severity: redline_core.shared.Severity,
+    category: redline_core.shared.Category,
+    effort_minutes: u32,
+    message: str,
+) -> redline_core.shared.Issue {
+    let (s_byte, e_byte): (u64, u64) = match arena.node(node_id) {
+        .Some(n) => (n.start.to_u64(), n.end.to_u64())
+        .None => (0, 0)
+    }
+    let sp = ctx.line_idx.span_for(s_byte, e_byte)
+    let snippet = redline_core.shared.SourceSnippet.from_source(
+        ctx.src,
+        sp.line,
+        sp.col,
+        sp.end_line,
+        sp.end_col,
+    )
+    redline_core.shared.Issue {
+        rule_id: rule_id.clone()
+        severity
+        category
+        status: .Open
+        message: message.clone()
+        path: ctx.rel_path.clone()
+        line: sp.line
+        col: sp.col
+        end_line: sp.end_line
+        end_col: sp.end_col
+        effort_minutes
+        is_new: false
+        fingerprint: ""
+        snippet
+        taint_steps: []
+    }
+}
+
+/// Resolves callee name (`eval`, `setTimeout`, `crypto.createHash`, `Function`) for a `CallExpr`.
+pub fn callee_full_name(
+    src: str,
+    arena: redline_core.domain.IrArena,
+    call_id: redline_core.domain.NodeId,
+) -> str {
+    let ch = arena.children_of(call_id)
+    if ch.is_empty() { return "" }
+    node_source_text(src, arena, ch[0])
+}
+
+/// Executes validated custom `DeclarativeRule`s on `arena` within `step_budget_per_rule`.
+pub fn execute_declarative_rules(
+    ctx: FileRuleContext,
+    arena: redline_core.domain.IrArena,
+    rules: [DeclarativeRule],
+    step_budget_per_rule: u64,
+) -> (Vec<redline_core.shared.Issue>, Vec<redline_core.shared.Warning>) {
+    let issues: Vec<redline_core.shared.Issue> = []
+    let warnings: Vec<redline_core.shared.Warning> = []
+
+    for rule in rules {
+        if rule.meta.lang != ctx.lang || !ctx.is_rule_enabled(rule.meta.id) {
+            continue
+        }
+
+        if rule.pattern_kind is .RegexOnSourceLine {
+            if rule.regex_matcher is .Some(m) {
+                let lines = ctx.src.lines()
+                let steps: u64 = 0
+                for idx in 0..lines.len() {
+                    steps += 1
+                    if step_budget_per_rule > 0 && steps > step_budget_per_rule {
+                        warnings.push(redline_core.shared.Warning {
+                            kind: .DeadlineExceeded
+                            path: ctx.rel_path.clone()
+                            message: "custom rule '${rule.meta.id}' exceeded step budget"
+                        })
+                        break
+                    }
+                    let line_s = lines[idx]
+                    if regex.is_match_bytes(m, line_s) {
+                        let ln = (idx + 1).to_u32()
+                        let end_c = (line_s.len() + 1).to_u32()
+                        issues.push(redline_core.shared.Issue {
+                            rule_id: rule.meta.id.clone()
+                            severity: rule.meta.severity
+                            category: rule.meta.category
+                            status: .Open
+                            message: rule.message.clone()
+                            path: ctx.rel_path.clone()
+                            line: ln
+                            col: 1
+                            end_line: ln
+                            end_col: end_c
+                            effort_minutes: rule.meta.effort_minutes
+                            is_new: false
+                            fingerprint: ""
+                            snippet: redline_core.shared.SourceSnippet.from_source(ctx.src, ln, 1, ln, end_c)
+                            taint_steps: []
+                        })
+                    }
+                }
+            }
+            continue
+        }
+
+        // AST walk matching `CallCallee`, `MemberWrite`, `BinarySelfCompare`, `IdentMatch`
+        let steps: u64 = 0
+        for raw_idx in 0..arena.nodes.len() {
+            steps += 1
+            if step_budget_per_rule > 0 && steps > step_budget_per_rule {
+                warnings.push(redline_core.shared.Warning {
+                    kind: .DeadlineExceeded
+                    path: ctx.rel_path.clone()
+                    message: "custom rule '${rule.meta.id}' exceeded step budget"
+                })
+                break
+            }
+            let nid = redline_core.domain.NodeId { idx: raw_idx.to_u32() }
+            let node = arena.nodes[raw_idx]
+            let matched = false
+            let captured_text: str = ""
+
+            match rule.pattern_kind {
+                .CallCallee => {
+                    if node.kind is .CallExpr {
+                        let cname = callee_full_name(ctx.src, arena, nid)
+                        if cname == rule.target_name || cname.ends_with(".${rule.target_name}") {
+                            let ch = arena.children_of(nid)
+                            if rule.arg_metavar is .Some(mv) {
+                                if ch.len() >= 2 {
+                                    let arg0 = node_source_text(ctx.src, arena, ch[1])
+                                    if mv.starts_with("$") || arg0.contains(mv) {
+                                        matched = true
+                                        captured_text = arg0
+                                    }
+                                }
+                            } else {
+                                matched = true
+                                captured_text = node_source_text(ctx.src, arena, nid)
+                            }
+                        }
+                    }
+                }
+                .MemberWrite => {
+                    if node.kind is .AssignExpr {
+                        let ch = arena.children_of(nid)
+                        if ch.len() == 2 {
+                            let lhs_txt = node_source_text(ctx.src, arena, ch[0])
+                            if lhs_txt.ends_with(".${rule.target_name}") {
+                                matched = true
+                                captured_text = node_source_text(ctx.src, arena, ch[1])
+                            }
+                        }
+                    }
+                }
+                .BinarySelfCompare => {
+                    if node.kind is .BinaryExpr {
+                        let ch = arena.children_of(nid)
+                        if ch.len() == 2 {
+                            let l_txt = node_source_text(ctx.src, arena, ch[0])
+                            let r_txt = node_source_text(ctx.src, arena, ch[1])
+                            if !l_txt.is_empty() && l_txt == r_txt {
+                                matched = true
+                                captured_text = l_txt
+                            }
+                        }
+                    }
+                }
+                .IdentMatch => {
+                    if node.kind is .Ident {
+                        if node_source_text(ctx.src, arena, nid) == rule.target_name {
+                            matched = true
+                            captured_text = rule.target_name.clone()
+                        }
+                    }
+                }
+                .RegexOnSourceLine => {}
+            }
+
+            if matched {
+                let regex_ok = match rule.regex_matcher {
+                    .Some(m) => regex.is_match_bytes(m, captured_text)
+                    .None => true
+                }
+                if regex_ok {
+                    let has_mv = match rule.arg_metavar {
+                        .Some(mv) => mv.starts_with("$")
+                        .None => false
+                    }
+                    if has_mv {
+                        let mv_str = rule.arg_metavar ?? ""
+                        let msg = rule.message.replace(mv_str, captured_text)
+                        issues.push(make_node_issue(
+                            ctx,
+                            arena,
+                            nid,
+                            rule.meta.id,
+                            rule.meta.severity,
+                            rule.meta.category,
+                            rule.meta.effort_minutes,
+                            msg,
+                        ))
+                    } else {
+                        issues.push(make_node_issue(
+                            ctx,
+                            arena,
+                            nid,
+                            rule.meta.id,
+                            rule.meta.severity,
+                            rule.meta.category,
+                            rule.meta.effort_minutes,
+                            rule.message,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    (issues, warnings)
+}

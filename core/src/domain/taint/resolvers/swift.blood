@@ -1,0 +1,79 @@
+/// Swift cross-file module/target symbol resolver (`taint/resolvers/swift`).
+///
+/// In Swift (SwiftPM & Xcode targets), all `.swift` files belonging to the same module target
+/// (`Sources/<TargetName>/...` or `Tests/<TargetName>/...`, or the root workspace when flat) share
+/// internal module visibility without per-file relative imports (`private` and `fileprivate`
+/// declarations have `is_exported == false` and never resolve across files).
+namespace redline_core.domain.taint.resolvers.swift
+
+/// Infers the Swift module target name from `rel_path` (e.g. `Sources/App/Routes/Order.swift` -> `"Sources/App"`,
+/// `App/Services/OrderService.swift` -> `""` workspace module).
+pub fn swift_target_module(rel_path: str) -> str {
+    let clean = rel_path.replace("\\", "/")
+    let parts = clean.split("/")
+    for i in 0..parts.len() {
+        if (parts[i] == "Sources" || parts[i] == "Tests") && i + 1 < parts.len() - 1 {
+            return "${parts[i]}/${parts[i + 1]}"
+        }
+    }
+    ""
+}
+
+pub fn resolve_swift_callee(
+    caller_rel_path: str,
+    imports: [redline_core.domain.taint.ImportBindingFact],
+    callee_name: str,
+    arity: u32,
+    summaries: [redline_core.domain.taint.FunctionTaintSummary],
+) -> Option<u64> {
+    let clean = callee_name.trim()
+    if clean.is_empty() { return .None }
+
+    let caller_mod = swift_target_module(caller_rel_path)
+    let imported_targets: Vec<str> = []
+    for imp in imports {
+        if !imp.module_spec.is_empty() {
+            imported_targets.push("Sources/${imp.module_spec}")
+        }
+    }
+
+    // 1. Qualified `TypeName.method(...)` or receiver `service.process(...)`
+    if (try clean.find(".")) is .Ok(dp) {
+        let lhs_v: view str = clean[0..dp]
+        let rhs_v: view str = clean[dp + 1..clean.len()]
+        if rhs_v.contains(".") { return .None }
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+        let lhs_is_upper = lhs.len() > 0 && lhs.byte(0) >= 'A' && lhs.byte(0) <= 'Z'
+
+        let matched: Option<u64> = .None
+        for idx in 0..summaries.len() {
+            let s = summaries[idx]
+            if !(s.lang is .Swift) || s.file_path == caller_rel_path { continue }
+            if !s.is_exported || s.receiver_type.is_empty() { continue }
+            if s.fn_name != rhs || s.arity != arity { continue }
+            if lhs_is_upper && s.receiver_type != lhs { continue }
+            let cand_mod = swift_target_module(s.file_path)
+            if cand_mod == caller_mod || imported_targets.contains(cand_mod) {
+                if matched.is_some() { return .None }
+                matched = .Some(idx)
+            }
+        }
+        return matched
+    }
+
+    // 2. Module-scoped top-level function `processOrder(...)`
+    let matched: Option<u64> = .None
+    for idx in 0..summaries.len() {
+        let s = summaries[idx]
+        if !(s.lang is .Swift) || s.file_path == caller_rel_path { continue }
+        if !s.is_exported || !s.receiver_type.is_empty() { continue }
+        if s.fn_name != clean || s.arity != arity { continue }
+        let cand_mod = swift_target_module(s.file_path)
+        if cand_mod == caller_mod || imported_targets.contains(cand_mod) {
+            if matched.is_some() { return .None }
+            matched = .Some(idx)
+        }
+    }
+    matched
+}

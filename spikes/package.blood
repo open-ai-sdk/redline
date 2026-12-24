@@ -1,0 +1,25 @@
+/// `redline_spikes`: Phase 1 empirical verification spikes for Blood v0.0.22 stdlib and runtime primitives.
+Package {
+    name: "redline_spikes"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Db, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Db, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pool", source: .Blood }
+        Dep { name: "jwt", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["getrlimit", "setrlimit", "sandbox_init", "sandbox_free_error", "prctl"]
+    }
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["spikes/*_spike.blood"] }
+        Batch { name: "spikes", include: ["spikes/lib.blood"] }
+    ]
+}

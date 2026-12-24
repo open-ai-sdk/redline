@@ -1,0 +1,70 @@
+/// Rust intra/cross-file taint specification (`taint/specs/rust`, ADR-0026 & ADR-0027):
+/// Axum, Actix-web, and Rocket extractors/requests, sanitizers, and SQL/Command/Path/Redirect/SSRF sinks.
+namespace redline_core.domain.taint.specs
+
+pub fn match_rust_source(expr_txt: str) -> Option<str> {
+    let t = expr_txt.trim()
+    if t.starts_with("req.query_string(")
+        || t.starts_with("req.headers(")
+        || t.starts_with("req.match_info(")
+        || t.contains(".uri().query(")
+        || t.starts_with("query.")
+        || t.starts_with("params.")
+        || t.starts_with("form.") {
+        return .Some("Rust HTTP handler input `$t`")
+    }
+    .None
+}
+
+pub fn is_rust_sanitizer(callee: str, sink: Option<redline_core.domain.taint.SinkKind>) -> bool {
+    let c = callee.trim()
+    if c.ends_with(".parse") || c == "i32::from_str" || c == "i64::from_str"
+        || c == "u32::from_str" || c == "u64::from_str" || c == "usize::from_str" {
+        return true
+    }
+    if c == "html_escape::encode_text" || c == "html_escape::encode_safe" {
+        return match sink {
+            .Some(.Xss) | .None => true
+            _ => false
+        }
+    }
+    if c == "urlencoding::encode" {
+        return match sink {
+            .Some(.Xss) | .Some(.Redirect) | .Some(.Ssrf) | .None => true
+            _ => false
+        }
+    }
+    if c.ends_with(".file_name") {
+        return match sink {
+            .Some(.Path) | .None => true
+            _ => false
+        }
+    }
+    false
+}
+
+pub fn match_rust_sink(callee: str) -> Option<(redline_core.domain.taint.SinkKind, u64)> {
+    let c = callee.trim()
+    if c == "sqlx::query" || c == "sqlx::raw_sql" || c == "diesel::sql_query"
+        || c == "conn.execute" || c == "client.query" || c == "pool.execute" {
+        return .Some((.Sql, 0))
+    }
+    if c == "Command::new" || c == "std::process::Command::new" || c == "tokio::process::Command::new" {
+        return .Some((.Command, 0))
+    }
+    if c == "std::fs::read_to_string" || c == "std::fs::read" || c == "std::fs::write"
+        || c == "std::fs::remove_file" || c == "tokio::fs::read_to_string"
+        || c == "fs::read_to_string" || c == "fs::read" || c == "File::open" || c == "File::create" {
+        return .Some((.Path, 0))
+    }
+    if c == "Redirect::to" || c == "Redirect::temporary" || c == "Redirect::permanent" {
+        return .Some((.Redirect, 0))
+    }
+    if c == "reqwest::get" || c == "client.get" || c == "client.post" {
+        return .Some((.Ssrf, 0))
+    }
+    if c == "Html" {
+        return .Some((.Xss, 0))
+    }
+    .None
+}

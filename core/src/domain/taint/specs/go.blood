@@ -1,0 +1,107 @@
+/// Go intra/cross-file taint specification (`taint/specs/go`, ADR-0027 & ADR-0031):
+/// `net/http`, `gin`, `echo`, `fiber`, `chi`, and `gorilla/mux` sources, sanitizers, and sinks.
+namespace redline_core.domain.taint.specs
+
+pub fn match_go_source(expr_txt: str) -> Option<str> {
+    let t = expr_txt.trim()
+    if t.contains(".URL.Query(")
+        || t.contains(".FormValue(")
+        || t.contains(".PostFormValue(")
+        || t.contains(".PathValue(")
+        || t.contains(".Header.Get(")
+        || t.contains(".Cookie(")
+        || t.starts_with("c.Query(")
+        || t.starts_with("c.DefaultQuery(")
+        || t.starts_with("c.Param(")
+        || t.starts_with("c.Params(")
+        || t.starts_with("c.PostForm(")
+        || t.starts_with("c.GetHeader(")
+        || t.starts_with("c.QueryParam(")
+        || t.starts_with("c.FormValue(")
+        || t.starts_with("chi.URLParam(")
+        || t.starts_with("mux.Vars(") {
+        return .Some("Go HTTP request input `$t`")
+    }
+    .None
+}
+
+pub fn is_go_sanitizer(callee: str, sink: Option<redline_core.domain.taint.SinkKind>) -> bool {
+    let c = callee.trim()
+    if c == "strconv.Atoi" || c == "strconv.ParseInt" || c == "strconv.ParseUint"
+        || c == "strconv.ParseFloat" || c == "strconv.ParseBool" {
+        return true
+    }
+    if c == "filepath.Base" || c == "path.Base" || c == "filepath.IsLocal" {
+        return match sink {
+            .Some(.Path) | .None => true
+            _ => false
+        }
+    }
+    if c == "html.EscapeString" || c == "template.HTMLEscapeString" {
+        return match sink {
+            .Some(.Xss) | .None => true
+            _ => false
+        }
+    }
+    if c == "url.QueryEscape" || c == "url.PathEscape" || c == "path.Clean" {
+        return match sink {
+            .Some(.Redirect) | .Some(.Ssrf) | .Some(.Xss) | .None => true
+            _ => false
+        }
+    }
+    false
+}
+
+pub fn match_go_sink(callee: str) -> Option<(redline_core.domain.taint.SinkKind, u64)> {
+    let c = callee.trim()
+    // SQL sinks (`db.Query`, `db.Exec`, `tx.Query`, `gorm.Raw`): arg 0 is SQL query text
+    if (c.ends_with(".Query") || c.ends_with(".QueryRow") || c.ends_with(".Exec") || c.ends_with(".Raw"))
+        && (c.starts_with("db.") || c.starts_with("tx.") || c.starts_with("conn.")) {
+        return .Some((.Sql, 0))
+    }
+    if (c.ends_with(".QueryContext") || c.ends_with(".QueryRowContext") || c.ends_with(".ExecContext"))
+        && (c.starts_with("db.") || c.starts_with("tx.") || c.starts_with("conn.")) {
+        return .Some((.Sql, 1))
+    }
+    // OS Command sinks
+    if c == "exec.Command" || c == "syscall.Exec" {
+        return .Some((.Command, 0))
+    }
+    if c == "exec.CommandContext" {
+        return .Some((.Command, 1))
+    }
+    // Filesystem Path sinks
+    if c == "os.ReadFile" || c == "os.WriteFile" || c == "os.Open" || c == "os.OpenFile"
+        || c == "os.Create" || c == "os.Remove" || c == "os.RemoveAll" || c == "ioutil.ReadFile" {
+        return .Some((.Path, 0))
+    }
+    // Open Redirect sinks (`Redirect(w, r, url, code)` -> arg 2; `c.Redirect(code, url)` -> arg 1)
+    if is_pkg_call_go(c, "http", "Redirect") {
+        return .Some((.Redirect, 2))
+    }
+    if c == "c.Redirect" {
+        return .Some((.Redirect, 1))
+    }
+    // SSRF outbound HTTP sinks
+    if is_pkg_call_go(c, "http", "Get")
+        || is_pkg_call_go(c, "http", "Post")
+        || is_pkg_call_go(c, "http", "Head")
+        || c == "client.Get" {
+        return .Some((.Ssrf, 0))
+    }
+    // XSS sinks
+    if c == "w.Write" {
+        return .Some((.Xss, 0))
+    }
+    if c == "c.Data" {
+        return .Some((.Xss, 2))
+    }
+    .None
+}
+
+priv fn is_pkg_call_go(callee: str, pkg: str, fn_name: str) -> bool {
+    callee.len() == pkg.len() + 1 + fn_name.len()
+        && callee.starts_with(pkg)
+        && callee.byte(pkg.len()) == '.'
+        && callee.ends_with(fn_name)
+}

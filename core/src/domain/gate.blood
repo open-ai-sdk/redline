@@ -1,0 +1,76 @@
+/// Quality Gate evaluator (`gate`, including `GateState.Partial`).
+///
+/// Invariants:
+/// 1. Small-change guard: when `new_lines < 20` (`< 2000` in `value_scaled_100`), percentage/density
+///    conditions on `new_coverage`, `new_duplicated_lines`, and `new_duplicated_lines_density` are
+///    not enforced so tiny 3-line hotfixes do not spuriously fail coverage density thresholds.
+/// 2. If >= 1 evaluated condition fails -> `GateState.Failed`.
+/// 3. Otherwise, if `incomplete_files > 0 || worker_crashes > 0` -> `GateState.Partial` (maps to
+///    GitHub Check Run `neutral` and CLI exit `0` + warning by default, or exit `1` when
+///    `--fail-on-incomplete` / `scan.fail_on_incomplete = true`).
+/// 4. Otherwise -> `GateState.Passed`.
+namespace redline_core.domain
+
+pub const MIN_NEW_LINES_FOR_DENSITY_GATE_SCALED: i64 = 2000
+
+priv fn lookup_metric_scaled(
+    metrics: [redline_core.shared.MetricValue],
+    target: redline_core.shared.Metric,
+) -> Option<i64> {
+    for mv in metrics {
+        if mv.metric == target {
+            return .Some(mv.value_scaled_100)
+        }
+    }
+    .None
+}
+
+priv fn requires_minimum_new_lines(metric: redline_core.shared.Metric) -> bool {
+    metric is .NewCoverage | .NewDuplicatedLines | .NewDuplicatedLinesDensity
+}
+
+pub fn evaluate_quality_gate(
+    metrics: [redline_core.shared.MetricValue],
+    conditions: [redline_core.shared.Condition],
+    incomplete_files: u64,
+    worker_crashes: u64,
+) -> redline_core.shared.GateVerdict {
+    let new_lines_scaled = lookup_metric_scaled(metrics, .NewLines) ?? 0
+    let failed: Vec<redline_core.shared.Condition> = []
+
+    for cond in conditions {
+        if requires_minimum_new_lines(cond.metric) && new_lines_scaled < MIN_NEW_LINES_FOR_DENSITY_GATE_SCALED {
+            continue
+        }
+        let .Some(actual) = lookup_metric_scaled(metrics, cond.metric) else { continue }
+        let breached: bool = match cond.op {
+            .Gt => actual > cond.threshold_scaled_100
+            .Lt => actual < cond.threshold_scaled_100
+        }
+        if breached {
+            failed.push(cond)
+        }
+    }
+
+    let state: redline_core.shared.GateState = if !failed.is_empty() {
+        .Failed
+    } else if incomplete_files > 0 || worker_crashes > 0 {
+        .Partial
+    } else {
+        .Passed
+    }
+
+    redline_core.shared.GateVerdict {
+        state
+        failed_conditions: failed
+    }
+}
+
+/// Maps a `GateVerdict` and `fail_on_incomplete` flag to the canonical CLI exit code (`0` or `1`).
+pub fn gate_exit_code(verdict: redline_core.shared.GateVerdict, fail_on_incomplete: bool) -> u8 {
+    match verdict.state {
+        .Failed => EXIT_GATE_FAILED
+        .Partial => if fail_on_incomplete { EXIT_GATE_FAILED } else { EXIT_OK }
+        .Passed => EXIT_OK
+    }
+}

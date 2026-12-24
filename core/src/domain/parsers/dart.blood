@@ -1,0 +1,976 @@
+/// Pure-Blood iterative Dart 3 AST parser (`parsers/dart`, `docs/grammars/dart.md`).
+///
+/// Key Dart constructs handled iteratively (zero recursion):
+/// - `library`, `import '...' [as alias]`, `export '...'`, `part '...'`, `@annotation`.
+/// - `class` / `mixin` / `extension Name on Target` / `enum` declarations, generative/named/factory
+///   constructors (`Order(this.id, {required this.total})`, `factory Order.fromJson(...)`).
+/// - Typed & untyped functions/methods (`Future<Response> handle(Request req) async { ... }`,
+///   `int sum(int a, int b) => a + b;`), flattening positional `[...]` and named `{...}` parameter
+///   groups into `ParamList` `Param` nodes.
+/// - `final` / `const` / `var` / `late` and typed local declarations (`String q = ...;`), `if`/`else`,
+///   `switch` (`default:` tagged `"default"`), `for`/`await for`, `while`, `do-while`,
+///   `try`/`on Type catch (e)`/`catch (e)`/`finally`, `return`, `throw`, `rethrow`.
+namespace redline_core.domain.parsers.dart
+
+pub struct DartParseOutcome {
+    pub arena: redline_core.domain.IrArena
+    pub tokens: Vec<redline_core.domain.LexToken>
+    pub warnings: Vec<redline_core.shared.Warning>
+    pub parse_errors: u32
+    pub incomplete: bool
+}
+
+priv fn tok_text(src: str, tok: redline_core.domain.LexToken) -> str {
+    let s = std.num.min<u64>(tok.start.to_u64(), src.len())
+    let e = std.num.max<u64>(s, std.num.min<u64>(tok.end.to_u64(), src.len()))
+    let sub: view str = src[s..e]
+    sub.to_owned()
+}
+
+priv fn is_trivia(k: redline_core.domain.LexKind) -> bool {
+    k is .LineComment | .BlockComment
+}
+
+priv fn next_non_trivia(tokens: [redline_core.domain.LexToken], from_idx: u64) -> u64 {
+    let i = from_idx
+    while i < tokens.len() && is_trivia(tokens[i].kind) { i += 1 }
+    i
+}
+
+priv fn find_matching_delim(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    open_idx: u64,
+    limit_idx: u64,
+    open_s: str,
+    close_s: str,
+    mut budget: redline_core.domain.AnalysisBudget,
+) -> Result<u64, redline_core.shared.Warning> {
+    let depth: u32 = 0
+    let i = open_idx
+    while i < limit_idx && !(tokens[i].kind is .Eof) {
+        if budget.tick() is .Some(w) { return .Err(w) }
+        let tk = tokens[i]
+        if !is_trivia(tk.kind) {
+            let t = tok_text(src, tk)
+            if t == open_s {
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                depth += 1
+            } else if t == close_s {
+                if depth > 0 {
+                    depth -= 1
+                    budget.leave_nesting()
+                    if depth == 0 { return .Ok(i + 1) }
+                }
+            }
+        }
+        i += 1
+    }
+    while depth > 0 {
+        depth -= 1
+        budget.leave_nesting()
+    }
+    .Ok(limit_idx)
+}
+
+priv fn find_dart_stmt_end(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    start_idx: u64,
+    limit_idx: u64,
+) -> u64 {
+    let i = start_idx
+    let d: u32 = 0
+    while i < limit_idx && !(tokens[i].kind is .Eof) {
+        let tk = tokens[i]
+        if !is_trivia(tk.kind) {
+            let t = tok_text(src, tk)
+            if d == 0 && (t == ";" || t == "}") { return i }
+            if (tk.kind is .Punct) && (t == "(" || t == "[" || t == "{") { d += 1 }
+            else if (tk.kind is .Punct) && (t == ")" || t == "]" || t == "}") && d > 0 { d -= 1 }
+        }
+        i += 1
+    }
+    limit_idx
+}
+
+priv fn is_dart_modifier(w: str) -> bool {
+    w == "abstract" || w == "base" || w == "interface" || w == "sealed"
+        || w == "static" || w == "external" || w == "covariant" || w == "override"
+        || w == "late" || w == "factory"
+}
+
+priv fn parse_dart_param_list(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    open_p: u64,
+    close_after: u64,
+    mut arena: redline_core.domain.IrArena,
+) -> redline_core.domain.NodeId {
+    let p_start = tokens[open_p].start
+    let p_end = if close_after > open_p { tokens[close_after - 1].end } else { p_start }
+    let params: Vec<redline_core.domain.NodeId> = []
+    let cur = next_non_trivia(tokens, open_p + 1)
+    let inner_end = if close_after > 0 { close_after - 1 } else { open_p }
+
+    while cur < inner_end {
+        let tk0 = tokens[cur]
+        let t0 = tok_text(src, tk0)
+        // Flatten optional `{required int a}` / `[int b = 0]` delimiters inside `( ... )`!
+        if (tk0.kind is .Punct) && (t0 == "{" || t0 == "}" || t0 == "[" || t0 == "]" || t0 == ",") {
+            cur = next_non_trivia(tokens, cur + 1)
+            continue
+        }
+        let seg_s = cur
+        let d: u32 = 0
+        while cur < inner_end {
+            let tk = tokens[cur]
+            if !is_trivia(tk.kind) {
+                let t = tok_text(src, tk)
+                if d == 0 && (t == "," || t == "}" || t == "]") { break }
+                if t == "(" || t == "<" { d += 1 }
+                else if (t == ")" || t == ">") && d > 0 { d -= 1 }
+            }
+            cur += 1
+        }
+        // Extract parameter name (last Ident before `=` or end of segment; supports `this.x` / `super.x`)
+        let pname: str = ""
+        let ptype: str = ""
+        let is_this_field = false
+        let si = seg_s
+        while si < cur {
+            let stk = tokens[si]
+            if !is_trivia(stk.kind) {
+                let sw = tok_text(src, stk)
+                if sw == "=" { break }
+                if sw == "this" {
+                    is_this_field = true
+                } else if (stk.kind is .Ident) && sw != "required" && sw != "final" && sw != "var" && sw != "covariant" {
+                    if !pname.is_empty() && ptype.is_empty() {
+                        ptype = pname.clone()
+                    }
+                    pname = sw
+                }
+            }
+            si += 1
+        }
+        if !pname.is_empty() {
+            if ptype == "dynamic" {
+                let tid = arena.alloc(.TypeAnnotation, tokens[seg_s].start, tokens[seg_s].end, [])
+                arena.set_ext(tid, "type", "dynamic", 0)
+            }
+            let pid = arena.alloc(.Param, tokens[seg_s].start, tokens[if cur > seg_s { cur - 1 } else { seg_s }].end, [])
+            let tag = if is_this_field { "this:$ptype" } else { ptype }
+            arena.set_ext(pid, tag, pname, 1)
+            params.push(pid)
+        }
+    }
+    arena.alloc(.ParamList, p_start, p_end, params.view_of())
+}
+
+/// Checks if `idx` starts a Dart function/method signature `[RetType] name[<T>](params) [async] { | =>`
+priv fn try_match_dart_callable(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    idx: u64,
+    limit_idx: u64,
+    mut budget: redline_core.domain.AnalysisBudget,
+) -> Result<Option<(str, str, u64, u64, u64)>, redline_core.shared.Warning> {
+    let cur = idx
+    if cur >= limit_idx || !(tokens[cur].kind is .Ident) { return .Ok(.None) }
+    let w0 = tok_text(src, tokens[cur])
+    if w0 == "if" || w0 == "for" || w0 == "while" || w0 == "switch" || w0 == "catch" || w0 == "return" || w0 == "throw" || w0 == "var" || w0 == "final" || w0 == "const" {
+        return .Ok(.None)
+    }
+
+    // Consume optional return type (`Future<Response>`, `String?`, `void`, `int`)
+    let ret_ty: str = ""
+    let name_tok_i = cur
+    let after0 = next_non_trivia(tokens, cur + 1)
+    let after_ret = if after0 < limit_idx && tok_text(src, tokens[after0]) == "<" {
+        let ag = find_matching_delim(src, tokens, after0, limit_idx, "<", ">", mut budget)?
+        next_non_trivia(tokens, ag)
+    } else if after0 < limit_idx && tok_text(src, tokens[after0]) == "?" {
+        next_non_trivia(tokens, after0 + 1)
+    } else {
+        after0
+    }
+
+    let paren_i: u64 = 0
+    let fn_name: str = ""
+    if after0 < limit_idx && tok_text(src, tokens[after0]) == "(" {
+        // Untyped function or constructor `Order(...)`
+        fn_name = w0
+        paren_i = after0
+    } else if after0 < limit_idx && tok_text(src, tokens[after0]) == "." {
+        // Named constructor `Order.fromJson(...)`
+        let n2 = next_non_trivia(tokens, after0 + 1)
+        let n3 = next_non_trivia(tokens, n2 + 1)
+        if n2 < limit_idx && (tokens[n2].kind is .Ident) && n3 < limit_idx && tok_text(src, tokens[n3]) == "(" {
+            fn_name = "$w0.${tok_text(src, tokens[n2])}"
+            paren_i = n3
+        } else {
+            return .Ok(.None)
+        }
+    } else if after_ret < limit_idx && (tokens[after_ret].kind is .Ident) {
+        let rt_buf = std.bytes.Bytes.new()
+        let rti = cur
+        while rti < after_ret {
+            if !is_trivia(tokens[rti].kind) { rt_buf.push_str(tok_text(src, tokens[rti])) }
+            rti += 1
+        }
+        ret_ty = rt_buf.to_str() ?? w0
+        name_tok_i = after_ret
+        fn_name = tok_text(src, tokens[name_tok_i])
+        let p0 = next_non_trivia(tokens, name_tok_i + 1)
+        let p1 = if p0 < limit_idx && tok_text(src, tokens[p0]) == "<" {
+            next_non_trivia(tokens, find_matching_delim(src, tokens, p0, limit_idx, "<", ">", mut budget)?)
+        } else {
+            p0
+        }
+        if p1 < limit_idx && tok_text(src, tokens[p1]) == "(" {
+            paren_i = p1
+        } else {
+            return .Ok(.None)
+        }
+    } else {
+        return .Ok(.None)
+    }
+
+    let after_p = find_matching_delim(src, tokens, paren_i, limit_idx, "(", ")", mut budget)?
+    let body_i = next_non_trivia(tokens, after_p)
+    // Skip optional `: super(...)` initializer list and `async` / `async*` / `sync*`
+    while body_i < limit_idx {
+        let bw = tok_text(src, tokens[body_i])
+        if bw == "{" || bw == "=>" {
+            return .Ok(.Some((ret_ty, fn_name, paren_i, after_p, body_i)))
+        }
+        if bw == ";" {
+            // Bodyless generative/redirecting Dart constructor (`OrderService(this.db);`) inside a class!
+            if ret_ty.is_empty() && fn_name.len() > 0 && fn_name.byte(0) >= 'A' && fn_name.byte(0) <= 'Z' {
+                return .Ok(.Some((ret_ty, fn_name, paren_i, after_p, body_i)))
+            }
+            return .Ok(.None)
+        }
+        if bw == "async" || bw == "sync" || bw == "*" {
+            body_i = next_non_trivia(tokens, body_i + 1)
+            continue
+        }
+        if bw == ":" {
+            // Constructor initializer list `: assert(...), super(...)` before `{` or `;`
+            while body_i < limit_idx && tok_text(src, tokens[body_i]) != "{" && tok_text(src, tokens[body_i]) != ";" {
+                if tok_text(src, tokens[body_i]) == "(" {
+                    body_i = find_matching_delim(src, tokens, body_i, limit_idx, "(", ")", mut budget)?
+                } else {
+                    body_i += 1
+                }
+            }
+            continue
+        }
+        break
+    }
+    .Ok(.None)
+}
+
+@derive(Copy, Eq, Show)
+priv enum DartWrap {
+    PlainBlock
+    ClassBody { decl_kind: redline_core.shared.IrKind, start_byte: u32 }
+    FuncBody { fn_kind: redline_core.shared.IrKind, start_byte: u32, param_list: redline_core.domain.NodeId }
+    IfBody { start_byte: u32, cond_id: redline_core.domain.NodeId }
+    ElseBody { start_byte: u32, if_start: u32, cond_id: redline_core.domain.NodeId, then_block: redline_core.domain.NodeId }
+    LoopBody { loop_kind: redline_core.shared.IrKind, start_byte: u32, hdr_opt: Option<redline_core.domain.NodeId> }
+    SwitchBody { start_byte: u32, subj_id: redline_core.domain.NodeId }
+    TryBody { start_byte: u32 }
+    CatchBody { start_byte: u32, try_start: u32, try_block: redline_core.domain.NodeId }
+}
+
+priv struct DartFrame {
+    pub wrap: DartWrap
+    pub name_text: str
+    pub extra_text: str
+    pub in_class: bool
+    pub cur_idx: u64
+    pub end_idx: u64
+    pub stmts: Vec<redline_core.domain.NodeId>
+    pub in_case: bool
+    pub case_is_default: bool
+    pub case_start: u32
+    pub case_label: str
+    pub case_stmts: Vec<redline_core.domain.NodeId>
+}
+
+priv fn flush_dart_case(mut frame: DartFrame, end_b: u32, mut arena: redline_core.domain.IrArena) {
+    if frame.in_case {
+        let cid = arena.alloc(.SwitchCase, frame.case_start, end_b, frame.case_stmts.view_of())
+        arena.set_ext(cid, if frame.case_is_default { "default" } else { "case" }, frame.case_label, 0)
+        frame.stmts.push(cid)
+        frame.case_stmts.clear()
+        frame.in_case = false
+    }
+}
+
+priv fn push_dart_stmt(mut frame: DartFrame, sid: redline_core.domain.NodeId) {
+    if frame.in_case {
+        frame.case_stmts.push(sid)
+    } else {
+        frame.stmts.push(sid)
+    }
+}
+
+priv fn parse_dart_frames(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    limit_idx: u64,
+    mut arena: redline_core.domain.IrArena,
+    mut budget: redline_core.domain.AnalysisBudget,
+) -> Result<Vec<redline_core.domain.NodeId>, redline_core.shared.Warning> {
+    let stack: Vec<DartFrame> = [DartFrame {
+        wrap: .PlainBlock
+        name_text: ""
+        extra_text: ""
+        in_class: false
+        cur_idx: 0
+        end_idx: limit_idx
+        stmts: []
+        in_case: false
+        case_is_default: false
+        case_start: 0
+        case_label: ""
+        case_stmts: []
+    }]
+
+    while !stack.is_empty() {
+        if budget.tick() is .Some(w) { return .Err(w) }
+        let top = stack.len() - 1
+        let idx = next_non_trivia(tokens, stack[top].cur_idx)
+
+        if idx >= stack[top].end_idx || (idx < tokens.len() && (tokens[idx].kind is .Eof)) {
+            let close_b: u32 = if stack[top].end_idx > 0 && stack[top].end_idx <= tokens.len() {
+                tokens[stack[top].end_idx - 1].end
+            } else {
+                src.len().to_u32()
+            }
+            flush_dart_case(mut stack[top], close_b, mut arena)
+            if stack.len() == 1 {
+                return .Ok(stack[0].stmts.clone())
+            }
+            let done = match try stack.pop() {
+                .Ok(f) => f
+                .Err(_) => break
+            }
+            budget.leave_nesting()
+            let p_top = stack.len() - 1
+
+            match done.wrap {
+                .PlainBlock => {
+                    let bid = arena.alloc(.Block, 0, close_b, done.stmts.view_of())
+                    push_dart_stmt(mut stack[p_top], bid)
+                }
+                .ClassBody { decl_kind, start_byte } => {
+                    let cid = arena.alloc(decl_kind, start_byte, close_b, done.stmts.view_of())
+                    arena.set_ext(cid, done.extra_text, done.name_text, 0)
+                    push_dart_stmt(mut stack[p_top], cid)
+                }
+                .FuncBody { fn_kind, start_byte, param_list } => {
+                    let bid = arena.alloc(.Block, start_byte, close_b, done.stmts.view_of())
+                    let fch: [redline_core.domain.NodeId; 2] = [param_list, bid]
+                    let fid = arena.alloc(fn_kind, start_byte, close_b, fch)
+                    arena.set_ext(fid, done.extra_text, done.name_text, 0)
+                    push_dart_stmt(mut stack[p_top], fid)
+                }
+                .IfBody { start_byte, cond_id } => {
+                    let then_b = arena.alloc(.Block, start_byte, close_b, done.stmts.view_of())
+                    let after_if = next_non_trivia(tokens, stack[p_top].cur_idx)
+                    if after_if < stack[p_top].end_idx && tok_text(src, tokens[after_if]) == "else" {
+                        let el_tok = tokens[after_if]
+                        let after_el = next_non_trivia(tokens, after_if + 1)
+                        if after_el < stack[p_top].end_idx && tok_text(src, tokens[after_el]) == "{" {
+                            let el_end = find_matching_delim(src, tokens, after_el, stack[p_top].end_idx, "{", "}", mut budget)?
+                            stack[p_top].cur_idx = el_end
+                            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                            stack.push(DartFrame {
+                                wrap: .ElseBody { start_byte: el_tok.start, if_start: start_byte, cond_id, then_block: then_b }
+                                name_text: ""
+                                extra_text: ""
+                                in_class: stack[p_top].in_class
+                                cur_idx: after_el + 1
+                                end_idx: if el_end > 0 { el_end - 1 } else { after_el }
+                                stmts: []
+                                in_case: false
+                                case_is_default: false
+                                case_start: 0
+                                case_label: ""
+                                case_stmts: []
+                            })
+                            continue
+                        } else if after_el < stack[p_top].end_idx && tok_text(src, tokens[after_el]) == "if" {
+                            let sc = after_el
+                            let c_end = stack[p_top].end_idx
+                            while sc < stack[p_top].end_idx {
+                                if tok_text(src, tokens[sc]) == "{" {
+                                    let be = find_matching_delim(src, tokens, sc, stack[p_top].end_idx, "{", "}", mut budget)?
+                                    let nx = next_non_trivia(tokens, be)
+                                    if nx < stack[p_top].end_idx && tok_text(src, tokens[nx]) == "else" {
+                                        sc = nx + 1
+                                        continue
+                                    }
+                                    c_end = be
+                                    break
+                                }
+                                sc += 1
+                            }
+                            stack[p_top].cur_idx = c_end
+                            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                            stack.push(DartFrame {
+                                wrap: .ElseBody { start_byte: el_tok.start, if_start: start_byte, cond_id, then_block: then_b }
+                                name_text: ""
+                                extra_text: ""
+                                in_class: stack[p_top].in_class
+                                cur_idx: after_el
+                                end_idx: c_end
+                                stmts: []
+                                in_case: false
+                                case_is_default: false
+                                case_start: 0
+                                case_label: ""
+                                case_stmts: []
+                            })
+                            continue
+                        }
+                    }
+                    let ich: [redline_core.domain.NodeId; 2] = [cond_id, then_b]
+                    let if_id = arena.alloc(.IfStmt, start_byte, close_b, ich)
+                    push_dart_stmt(mut stack[p_top], if_id)
+                }
+                .ElseBody { start_byte, if_start, cond_id, then_block } => {
+                    let el_id = arena.alloc(.ElseClause, start_byte, close_b, done.stmts.view_of())
+                    let ich: [redline_core.domain.NodeId; 3] = [cond_id, then_block, el_id]
+                    let if_id = arena.alloc(.IfStmt, if_start, close_b, ich)
+                    push_dart_stmt(mut stack[p_top], if_id)
+                }
+                .LoopBody { loop_kind, start_byte, hdr_opt } => {
+                    let bid = arena.alloc(.Block, start_byte, close_b, done.stmts.view_of())
+                    let lch: Vec<redline_core.domain.NodeId> = []
+                    if hdr_opt is .Some(h) { lch.push(h) }
+                    lch.push(bid)
+                    let lid = arena.alloc(loop_kind, start_byte, close_b, lch.view_of())
+                    push_dart_stmt(mut stack[p_top], lid)
+                }
+                .SwitchBody { start_byte, subj_id } => {
+                    let sch: Vec<redline_core.domain.NodeId> = [subj_id]
+                    for cs in done.stmts { sch.push(cs) }
+                    let sid = arena.alloc(.SwitchStmt, start_byte, close_b, sch.view_of())
+                    push_dart_stmt(mut stack[p_top], sid)
+                }
+                .TryBody { start_byte } => {
+                    let tb = arena.alloc(.Block, start_byte, close_b, done.stmts.view_of())
+                    let after_t = next_non_trivia(tokens, stack[p_top].cur_idx)
+                    if after_t < stack[p_top].end_idx && (tok_text(src, tokens[after_t]) == "catch" || tok_text(src, tokens[after_t]) == "on") {
+                        let c_tok = tokens[after_t]
+                        let cur_c = after_t
+                        while cur_c < stack[p_top].end_idx && tok_text(src, tokens[cur_c]) != "{" {
+                            if tok_text(src, tokens[cur_c]) == "(" {
+                                cur_c = find_matching_delim(src, tokens, cur_c, stack[p_top].end_idx, "(", ")", mut budget)?
+                            } else {
+                                cur_c += 1
+                            }
+                        }
+                        if cur_c < stack[p_top].end_idx && tok_text(src, tokens[cur_c]) == "{" {
+                            let c_end = find_matching_delim(src, tokens, cur_c, stack[p_top].end_idx, "{", "}", mut budget)?
+                            stack[p_top].cur_idx = c_end
+                            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                            stack.push(DartFrame {
+                                wrap: .CatchBody { start_byte: c_tok.start, try_start: start_byte, try_block: tb }
+                                name_text: ""
+                                extra_text: ""
+                                in_class: stack[p_top].in_class
+                                cur_idx: cur_c + 1
+                                end_idx: if c_end > 0 { c_end - 1 } else { cur_c }
+                                stmts: []
+                                in_case: false
+                                case_is_default: false
+                                case_start: 0
+                                case_label: ""
+                                case_stmts: []
+                            })
+                            continue
+                        }
+                    }
+                    let tch: [redline_core.domain.NodeId; 1] = [tb]
+                    let tid = arena.alloc(.TryStmt, start_byte, close_b, tch)
+                    push_dart_stmt(mut stack[p_top], tid)
+                }
+                .CatchBody { start_byte, try_start, try_block } => {
+                    let cb = arena.alloc(.CatchClause, start_byte, close_b, done.stmts.view_of())
+                    let after_c = next_non_trivia(tokens, stack[p_top].cur_idx)
+                    if after_c < stack[p_top].end_idx && tok_text(src, tokens[after_c]) == "finally" {
+                        let f_br = next_non_trivia(tokens, after_c + 1)
+                        if f_br < stack[p_top].end_idx && tok_text(src, tokens[f_br]) == "{" {
+                            let f_end = find_matching_delim(src, tokens, f_br, stack[p_top].end_idx, "{", "}", mut budget)?
+                            let fi = f_br + 1
+                            let fin_stmts: Vec<redline_core.domain.NodeId> = []
+                            while fi + 1 < f_end {
+                                if !is_trivia(tokens[fi].kind) && tok_text(src, tokens[fi]) == "return" {
+                                    let rid = arena.alloc(.ReturnStmt, tokens[fi].start, tokens[fi].end, [])
+                                    arena.set_ext(rid, "in_finally", "return", 0)
+                                    fin_stmts.push(rid)
+                                }
+                                fi += 1
+                            }
+                            let fb = arena.alloc(.Block, tokens[after_c].start, tokens[f_end - 1].end, fin_stmts.view_of())
+                            stack[p_top].cur_idx = f_end
+                            let tch: [redline_core.domain.NodeId; 3] = [try_block, cb, fb]
+                            let tid = arena.alloc(.TryStmt, try_start, tokens[f_end - 1].end, tch)
+                            push_dart_stmt(mut stack[p_top], tid)
+                            continue
+                        }
+                    }
+                    let tch: [redline_core.domain.NodeId; 2] = [try_block, cb]
+                    let tid = arena.alloc(.TryStmt, try_start, close_b, tch)
+                    push_dart_stmt(mut stack[p_top], tid)
+                }
+            }
+            continue
+        }
+
+        let tok = tokens[idx]
+        let txt = tok_text(src, tok)
+
+        if (tok.kind is .Punct) && txt == ";" {
+            stack[top].cur_idx = idx + 1
+            continue
+        }
+
+        // Switch `case ...:` / `default:`
+        if (stack[top].wrap is .SwitchBody { .. }) && (tok.kind is .Ident) && (txt == "case" || txt == "default") {
+            flush_dart_case(mut stack[top], tok.start, mut arena)
+            let is_def = txt == "default"
+            let colon_i = idx + 1
+            let lbl_buf = std.bytes.Bytes.new()
+            while colon_i < stack[top].end_idx && tok_text(src, tokens[colon_i]) != ":" {
+                if !is_trivia(tokens[colon_i].kind) { lbl_buf.push_str(tok_text(src, tokens[colon_i])) }
+                colon_i += 1
+            }
+            stack[top].in_case = true
+            stack[top].case_is_default = is_def
+            stack[top].case_start = tok.start
+            stack[top].case_label = lbl_buf.to_str() ?? ""
+            stack[top].cur_idx = if colon_i < stack[top].end_idx { colon_i + 1 } else { colon_i }
+            continue
+        }
+
+        // Annotations `@override`, `@pragma(...)`
+        if (tok.kind is .Operator) && txt == "@" {
+            let n1 = next_non_trivia(tokens, idx + 1)
+            let aname = if n1 < stack[top].end_idx { tok_text(src, tokens[n1]) } else { "" }
+            let n2 = next_non_trivia(tokens, n1 + 1)
+            let after_a = if n2 < stack[top].end_idx && tok_text(src, tokens[n2]) == "(" {
+                find_matching_delim(src, tokens, n2, stack[top].end_idx, "(", ")", mut budget)?
+            } else {
+                n1 + 1
+            }
+            let aid = arena.alloc(.Attribute, tok.start, tokens[if after_a > idx { after_a - 1 } else { idx }].end, [])
+            arena.set_ext(aid, "annotation", aname, 0)
+            push_dart_stmt(mut stack[top], aid)
+            stack[top].cur_idx = after_a
+            continue
+        }
+
+        // `library` / `import` / `export` / `part`
+        if (tok.kind is .Ident) && (txt == "library" || txt == "import" || txt == "export" || txt == "part") {
+            let send = find_dart_stmt_end(src, tokens, idx + 1, stack[top].end_idx)
+            let ibuf = std.bytes.Bytes.new()
+            let ii = idx + 1
+            while ii < send {
+                if !is_trivia(tokens[ii].kind) {
+                    let w = tok_text(src, tokens[ii])
+                    if w == "as" { ibuf.push_str(" as ") } else { ibuf.push_str(w) }
+                }
+                ii += 1
+            }
+            let dk: redline_core.shared.IrKind = if txt == "import" {
+                .ImportDecl
+            } else if txt == "export" {
+                .ExportDecl
+            } else {
+                .ModuleDecl
+            }
+            let did = arena.alloc(dk, tok.start, tokens[if send > idx { send - 1 } else { idx }].end, [])
+            arena.set_ext(did, txt, ibuf.to_str() ?? "", 0)
+            push_dart_stmt(mut stack[top], did)
+            stack[top].cur_idx = if send < stack[top].end_idx { send + 1 } else { send }
+            continue
+        }
+
+        // Modifiers
+        if (tok.kind is .Ident) && is_dart_modifier(txt) {
+            stack[top].cur_idx = idx + 1
+            continue
+        }
+
+        // `class` / `mixin` / `extension` / `enum`
+        if (tok.kind is .Ident) && (txt == "class" || txt == "mixin" || txt == "extension" || txt == "enum") {
+            let n1 = next_non_trivia(tokens, idx + 1)
+            let cname = if n1 < stack[top].end_idx && (tokens[n1].kind is .Ident) { tok_text(src, tokens[n1]) } else { txt }
+            let cur_c = n1
+            let on_target: str = ""
+            while cur_c < stack[top].end_idx && tok_text(src, tokens[cur_c]) != "{" {
+                if tok_text(src, tokens[cur_c]) == "on" {
+                    let ot = next_non_trivia(tokens, cur_c + 1)
+                    if ot < stack[top].end_idx { on_target = tok_text(src, tokens[ot]) }
+                }
+                cur_c += 1
+            }
+            let dk: redline_core.shared.IrKind = if txt == "enum" { .EnumDecl } else { .ClassDecl }
+            if cur_c < stack[top].end_idx && tok_text(src, tokens[cur_c]) == "{" {
+                let b_end = find_matching_delim(src, tokens, cur_c, stack[top].end_idx, "{", "}", mut budget)?
+                stack[top].cur_idx = b_end
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                stack.push(DartFrame {
+                    wrap: .ClassBody { decl_kind: dk, start_byte: tok.start }
+                    name_text: cname
+                    extra_text: on_target
+                    in_class: true
+                    cur_idx: cur_c + 1
+                    end_idx: if b_end > 0 { b_end - 1 } else { cur_c }
+                    stmts: []
+                    in_case: false
+                    case_is_default: false
+                    case_start: 0
+                    case_label: ""
+                    case_stmts: []
+                })
+                continue
+            }
+        }
+
+        // Function / Method / Constructor declaration `[RetType] name(params) [async] { ... } | => expr; | ;`
+        if try_match_dart_callable(src, tokens, idx, stack[top].end_idx, mut budget)? is .Some((ret_ty, fname, paren_i, after_p, body_i)) {
+            let plist = parse_dart_param_list(src, tokens, paren_i, after_p, mut arena)
+            let fk: redline_core.shared.IrKind = if stack[top].in_class { .MethodDecl } else { .FunctionDecl }
+            if ret_ty == "dynamic" || ret_ty.contains("<dynamic>") || ret_ty.contains(",dynamic") || ret_ty.contains("<dynamic,") {
+                let tid = arena.alloc(.TypeAnnotation, tok.start, tok.end, [])
+                arena.set_ext(tid, "type", "dynamic", 0)
+                push_dart_stmt(mut stack[top], tid)
+            }
+            if tok_text(src, tokens[body_i]) == ";" {
+                let bid = arena.alloc(.Block, tokens[body_i].start, tokens[body_i].end, [])
+                let fch: [redline_core.domain.NodeId; 2] = [plist, bid]
+                let fid = arena.alloc(fk, tok.start, tokens[body_i].end, fch)
+                arena.set_ext(fid, ret_ty, fname, 0)
+                push_dart_stmt(mut stack[top], fid)
+                stack[top].cur_idx = body_i + 1
+                continue
+            }
+            if tok_text(src, tokens[body_i]) == "{" {
+                let b_end = find_matching_delim(src, tokens, body_i, stack[top].end_idx, "{", "}", mut budget)?
+                stack[top].cur_idx = b_end
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                stack.push(DartFrame {
+                    wrap: .FuncBody { fn_kind: fk, start_byte: tok.start, param_list: plist }
+                    name_text: fname
+                    extra_text: ret_ty
+                    in_class: stack[top].in_class
+                    cur_idx: body_i + 1
+                    end_idx: if b_end > 0 { b_end - 1 } else { body_i }
+                    stmts: []
+                    in_case: false
+                    case_is_default: false
+                    case_start: 0
+                    case_label: ""
+                    case_stmts: []
+                })
+                continue
+            } else {
+                // `=> expr;`
+                let send = find_dart_stmt_end(src, tokens, body_i + 1, stack[top].end_idx)
+                let (be, _) = redline_core.domain.parse_pratt_expr(src, tokens, body_i + 1, mut arena, mut budget)?
+                let rch: [redline_core.domain.NodeId; 1] = [be]
+                let rid = arena.alloc(.ReturnStmt, tokens[body_i].start, tokens[if send > body_i { send - 1 } else { body_i }].end, rch)
+                let bch: [redline_core.domain.NodeId; 1] = [rid]
+                let bid = arena.alloc(.Block, tokens[body_i].start, tokens[if send > body_i { send - 1 } else { body_i }].end, bch)
+                let fch: [redline_core.domain.NodeId; 2] = [plist, bid]
+                let fid = arena.alloc(fk, tok.start, tokens[if send > body_i { send - 1 } else { body_i }].end, fch)
+                arena.set_ext(fid, ret_ty, fname, 0)
+                push_dart_stmt(mut stack[top], fid)
+                stack[top].cur_idx = if send < stack[top].end_idx { send + 1 } else { send }
+                continue
+            }
+        }
+
+        // `final` / `const` / `var` / `dynamic` OR typed variable declaration `String q = ...;`
+        let is_var_kw = (tok.kind is .Ident) && (txt == "final" || txt == "const" || txt == "var" || txt == "dynamic")
+        let n_after_ty = next_non_trivia(tokens, idx + 1)
+        let is_typed_var = !is_var_kw
+            && (tok.kind is .Ident)
+            && n_after_ty < stack[top].end_idx
+            && (tokens[n_after_ty].kind is .Ident)
+            && txt != "return"
+            && txt != "throw"
+            && txt != "await"
+            && ({
+                let n2 = next_non_trivia(tokens, n_after_ty + 1)
+                n2 < stack[top].end_idx && (tok_text(src, tokens[n2]) == "=" || tok_text(src, tokens[n2]) == ";")
+            })
+        if is_var_kw || is_typed_var {
+            if txt == "dynamic" {
+                let tid = arena.alloc(.TypeAnnotation, tok.start, tok.end, [])
+                arena.set_ext(tid, "type", "dynamic", 0)
+                push_dart_stmt(mut stack[top], tid)
+            }
+            let send = find_dart_stmt_end(src, tokens, idx + 1, stack[top].end_idx)
+            // Locate variable name right before `=` or `;`
+            let eq_i = idx + 1
+            while eq_i < send && tok_text(src, tokens[eq_i]) != "=" { eq_i += 1 }
+            let name_tok_i = if eq_i > idx + 1 { eq_i - 1 } else { n_after_ty }
+            while name_tok_i > idx && is_trivia(tokens[name_tok_i].kind) { name_tok_i -= 1 }
+            let vch: Vec<redline_core.domain.NodeId> = []
+            let vname: str = ""
+            if name_tok_i < send && (tokens[name_tok_i].kind is .Ident) {
+                vname = tok_text(src, tokens[name_tok_i])
+                let pid = arena.alloc(.Param, tokens[name_tok_i].start, tokens[name_tok_i].end, [])
+                arena.set_ext(pid, txt, vname, 1)
+                vch.push(pid)
+            }
+            if eq_i < send && eq_i + 1 < send {
+                let (rhs_id, _) = redline_core.domain.parse_pratt_expr(src, tokens, eq_i + 1, mut arena, mut budget)?
+                vch.push(rhs_id)
+            }
+            let vid = arena.alloc(.VarDecl, tok.start, tokens[if send > idx { send - 1 } else { idx }].end, vch.view_of())
+            arena.set_ext(vid, txt, vname, 1)
+            push_dart_stmt(mut stack[top], vid)
+            stack[top].cur_idx = if send < stack[top].end_idx { send + 1 } else { send }
+            continue
+        }
+
+        // `if (cond) { ... }`
+        if (tok.kind is .Ident) && txt == "if" {
+            let n1 = next_non_trivia(tokens, idx + 1)
+            if n1 < stack[top].end_idx && tok_text(src, tokens[n1]) == "(" {
+                let ap = find_matching_delim(src, tokens, n1, stack[top].end_idx, "(", ")", mut budget)?
+                let (cid, _) = redline_core.domain.parse_pratt_expr(src, tokens, n1 + 1, mut arena, mut budget)?
+                let br = next_non_trivia(tokens, ap)
+                if br < stack[top].end_idx && tok_text(src, tokens[br]) == "{" {
+                    let b_end = find_matching_delim(src, tokens, br, stack[top].end_idx, "{", "}", mut budget)?
+                    stack[top].cur_idx = b_end
+                    if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                    stack.push(DartFrame {
+                        wrap: .IfBody { start_byte: tok.start, cond_id: cid }
+                        name_text: ""
+                        extra_text: ""
+                        in_class: stack[top].in_class
+                        cur_idx: br + 1
+                        end_idx: if b_end > 0 { b_end - 1 } else { br }
+                        stmts: []
+                        in_case: false
+                        case_is_default: false
+                        case_start: 0
+                        case_label: ""
+                        case_stmts: []
+                    })
+                    continue
+                }
+            }
+        }
+
+        // `switch (subj) { ... }`
+        if (tok.kind is .Ident) && txt == "switch" {
+            let n1 = next_non_trivia(tokens, idx + 1)
+            if n1 < stack[top].end_idx && tok_text(src, tokens[n1]) == "(" {
+                let ap = find_matching_delim(src, tokens, n1, stack[top].end_idx, "(", ")", mut budget)?
+                let (sid, _) = redline_core.domain.parse_pratt_expr(src, tokens, n1 + 1, mut arena, mut budget)?
+                let br = next_non_trivia(tokens, ap)
+                if br < stack[top].end_idx && tok_text(src, tokens[br]) == "{" {
+                    let b_end = find_matching_delim(src, tokens, br, stack[top].end_idx, "{", "}", mut budget)?
+                    stack[top].cur_idx = b_end
+                    if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                    stack.push(DartFrame {
+                        wrap: .SwitchBody { start_byte: tok.start, subj_id: sid }
+                        name_text: ""
+                        extra_text: ""
+                        in_class: stack[top].in_class
+                        cur_idx: br + 1
+                        end_idx: if b_end > 0 { b_end - 1 } else { br }
+                        stmts: []
+                        in_case: false
+                        case_is_default: false
+                        case_start: 0
+                        case_label: ""
+                        case_stmts: []
+                    })
+                    continue
+                }
+            }
+        }
+
+        // `for (...) { ... }` / `while (...) { ... }`
+        if (tok.kind is .Ident) && (txt == "for" || txt == "while") {
+            let n1 = next_non_trivia(tokens, idx + 1)
+            if n1 < stack[top].end_idx && tok_text(src, tokens[n1]) == "(" {
+                let ap = find_matching_delim(src, tokens, n1, stack[top].end_idx, "(", ")", mut budget)?
+                let br = next_non_trivia(tokens, ap)
+                let lk: redline_core.shared.IrKind = if txt == "for" { .ForStmt } else { .WhileStmt }
+                if br < stack[top].end_idx && tok_text(src, tokens[br]) == "{" {
+                    let b_end = find_matching_delim(src, tokens, br, stack[top].end_idx, "{", "}", mut budget)?
+                    stack[top].cur_idx = b_end
+                    if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                    stack.push(DartFrame {
+                        wrap: .LoopBody { loop_kind: lk, start_byte: tok.start, hdr_opt: .None }
+                        name_text: ""
+                        extra_text: ""
+                        in_class: stack[top].in_class
+                        cur_idx: br + 1
+                        end_idx: if b_end > 0 { b_end - 1 } else { br }
+                        stmts: []
+                        in_case: false
+                        case_is_default: false
+                        case_start: 0
+                        case_label: ""
+                        case_stmts: []
+                    })
+                    continue
+                }
+            }
+        }
+
+        // `try { ... }`
+        if (tok.kind is .Ident) && txt == "try" {
+            let br = next_non_trivia(tokens, idx + 1)
+            if br < stack[top].end_idx && tok_text(src, tokens[br]) == "{" {
+                let b_end = find_matching_delim(src, tokens, br, stack[top].end_idx, "{", "}", mut budget)?
+                stack[top].cur_idx = b_end
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                stack.push(DartFrame {
+                    wrap: .TryBody { start_byte: tok.start }
+                    name_text: ""
+                    extra_text: ""
+                    in_class: stack[top].in_class
+                    cur_idx: br + 1
+                    end_idx: if b_end > 0 { b_end - 1 } else { br }
+                    stmts: []
+                    in_case: false
+                    case_is_default: false
+                    case_start: 0
+                    case_label: ""
+                    case_stmts: []
+                })
+                continue
+            }
+        }
+
+        // `return` / `throw` / `rethrow` / `break` / `continue`
+        if (tok.kind is .Ident) && (txt == "return" || txt == "throw" || txt == "rethrow" || txt == "break" || txt == "continue") {
+            let send = find_dart_stmt_end(src, tokens, idx + 1, stack[top].end_idx)
+            let rch: Vec<redline_core.domain.NodeId> = []
+            let arg_s = next_non_trivia(tokens, idx + 1)
+            if (txt == "return" || txt == "throw") && arg_s < send {
+                let (re, _) = redline_core.domain.parse_pratt_expr(src, tokens, arg_s, mut arena, mut budget)?
+                rch.push(re)
+            }
+            let rk: redline_core.shared.IrKind = if txt == "return" {
+                .ReturnStmt
+            } else if txt == "throw" || txt == "rethrow" {
+                .ThrowStmt
+            } else if txt == "break" {
+                .BreakStmt
+            } else {
+                .ContinueStmt
+            }
+            let rid = arena.alloc(rk, tok.start, tokens[if send > idx { send - 1 } else { idx }].end, rch.view_of())
+            push_dart_stmt(mut stack[top], rid)
+            stack[top].cur_idx = if send < stack[top].end_idx { send + 1 } else { send }
+            continue
+        }
+
+        // Standalone `{ ... }` block
+        if (tok.kind is .Punct) && txt == "{" {
+            let b_end = find_matching_delim(src, tokens, idx, stack[top].end_idx, "{", "}", mut budget)?
+            stack[top].cur_idx = b_end
+            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+            stack.push(DartFrame {
+                wrap: .PlainBlock
+                name_text: ""
+                extra_text: ""
+                in_class: stack[top].in_class
+                cur_idx: idx + 1
+                end_idx: if b_end > 0 { b_end - 1 } else { idx }
+                stmts: []
+                in_case: false
+                case_is_default: false
+                case_start: 0
+                case_label: ""
+                case_stmts: []
+            })
+            continue
+        }
+
+        let send = find_dart_stmt_end(src, tokens, idx, stack[top].end_idx)
+        let (expr_id, after_e) = redline_core.domain.parse_pratt_expr(src, tokens, idx, mut arena, mut budget)?
+        push_dart_stmt(mut stack[top], expr_id)
+        let next_pos = if send < stack[top].end_idx && tok_text(src, tokens[send]) == ";" {
+            send + 1
+        } else if send > after_e {
+            send
+        } else if after_e > idx {
+            after_e
+        } else {
+            idx + 1
+        }
+        stack[top].cur_idx = next_pos
+    }
+
+    .Ok([])
+}
+
+pub fn parse_dart_source(
+    rel_path: str,
+    src: str,
+    guards: redline_core.domain.ResourceGuards,
+) -> DartParseOutcome {
+    let tokens = redline_core.domain.tokenize_source(
+        src,
+        redline_core.domain.LexerOptions.for_lang(.Dart),
+    )
+    let arena = redline_core.domain.IrArena.new(.Dart)
+    let budget = redline_core.domain.AnalysisBudget.new(rel_path, guards)
+    let warnings: Vec<redline_core.shared.Warning> = []
+    let limit = if !tokens.is_empty() && (tokens[tokens.len() - 1].kind is .Eof) {
+        tokens.len() - 1
+    } else {
+        tokens.len()
+    }
+
+    match parse_dart_frames(src, tokens.view_of(), limit, mut arena, mut budget) {
+        .Ok(stmts) => {
+            let root = arena.alloc(.SourceFile, 0, src.len().to_u32(), stmts.view_of())
+            arena.set_root(root)
+            let errs: u32 = 0
+            for n in arena.nodes {
+                if n.kind is .ErrorNode { errs += 1 }
+            }
+            for t in tokens {
+                if t.kind is .Invalid { errs += 1 }
+            }
+            DartParseOutcome {
+                arena
+                tokens
+                warnings
+                parse_errors: errs
+                incomplete: false
+            }
+        }
+        .Err(w) => {
+            warnings.push(w)
+            let root = arena.alloc(.SourceFile, 0, src.len().to_u32(), [])
+            arena.set_root(root)
+            DartParseOutcome {
+                arena
+                tokens
+                warnings
+                parse_errors: 1
+                incomplete: true
+            }
+        }
+    }
+}

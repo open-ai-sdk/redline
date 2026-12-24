@@ -1,0 +1,602 @@
+/// Reusable pure-Blood UTF-8 lexer toolkit shared across Redline's 6 AST parsers.
+/// Handles identifiers (ASCII + Unicode scalar continuations), numeric literals, escaped/raw
+/// strings, line & nested block comments, multi-character operators, and FNV-1a duplication hashes.
+namespace redline_core.domain
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum LexKind {
+    Ident
+    Number
+    StringLit
+    TemplateLit
+    Operator
+    Punct
+    LineComment
+    BlockComment
+    Invalid
+    Eof
+}
+
+pub fn LexKind.tag(k: LexKind) -> u16 {
+    match k {
+        .Ident => 1
+        .Number => 2
+        .StringLit => 3
+        .TemplateLit => 4
+        .Operator => 5
+        .Punct => 6
+        .LineComment => 7
+        .BlockComment => 8
+        .Invalid => 9
+        .Eof => 10
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LexToken {
+    pub kind: LexKind
+    pub start: u32
+    pub end: u32
+    pub line: u32
+    pub col: u32
+    pub hash: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LexerOptions {
+    pub nested_block_comments: bool
+    pub allow_dollar_ident: bool
+    pub allow_backtick_strings: bool
+    pub allow_hash_line_comments: bool
+    pub rust_lifetimes_and_raw: bool = false
+    pub triple_quoted_strings: bool = false
+}
+
+pub fn LexerOptions.for_lang(lang: redline_core.shared.Lang) -> LexerOptions {
+    match lang {
+        .TS | .JS => LexerOptions {
+            nested_block_comments: false
+            allow_dollar_ident: true
+            allow_backtick_strings: true
+            allow_hash_line_comments: false
+            rust_lifetimes_and_raw: false
+            triple_quoted_strings: false
+        }
+        .Go => LexerOptions {
+            nested_block_comments: false
+            allow_dollar_ident: false
+            allow_backtick_strings: true
+            allow_hash_line_comments: false
+            rust_lifetimes_and_raw: false
+            triple_quoted_strings: false
+        }
+        .Rust => LexerOptions {
+            nested_block_comments: true
+            allow_dollar_ident: false
+            allow_backtick_strings: false
+            allow_hash_line_comments: false
+            rust_lifetimes_and_raw: true
+            triple_quoted_strings: false
+        }
+        .Kotlin => LexerOptions {
+            nested_block_comments: true
+            allow_dollar_ident: true
+            allow_backtick_strings: true
+            allow_hash_line_comments: false
+            rust_lifetimes_and_raw: false
+            triple_quoted_strings: true
+        }
+        .Dart => LexerOptions {
+            nested_block_comments: false
+            allow_dollar_ident: true
+            allow_backtick_strings: false
+            allow_hash_line_comments: false
+            rust_lifetimes_and_raw: false
+            triple_quoted_strings: true
+        }
+        .Swift => LexerOptions {
+            nested_block_comments: true
+            allow_dollar_ident: true
+            allow_backtick_strings: true
+            allow_hash_line_comments: false
+            rust_lifetimes_and_raw: false
+            triple_quoted_strings: true
+        }
+    }
+}
+
+priv fn is_ident_start_byte(b: u8, allow_dollar: bool) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || b == '_'
+        || (allow_dollar && b == '$')
+        || b >= 0x80
+}
+
+priv fn is_ident_cont_byte(b: u8, allow_dollar: bool) -> bool {
+    is_ident_start_byte(b, allow_dollar) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex_or_num_cont(b: u8) -> bool {
+    (b >= '0' && b <= '9')
+        || (b >= 'a' && b <= 'f')
+        || (b >= 'A' && b <= 'F')
+        || b == '_'
+        || b == 'x'
+        || b == 'X'
+        || b == 'o'
+        || b == 'O'
+        || b == 'b'
+        || b == 'B'
+}
+
+priv fn is_punct_byte(b: u8) -> bool {
+    b == '(' || b == ')' || b == '{' || b == '}' || b == '[' || b == ']'
+        || b == ',' || b == ';'
+}
+
+priv fn is_op_byte(b: u8) -> bool {
+    b == '+' || b == '-' || b == '*' || b == '/' || b == '%' || b == '='
+        || b == '!' || b == '<' || b == '>' || b == '&' || b == '|' || b == '^'
+        || b == '~' || b == '?' || b == ':' || b == '.' || b == '@' || b == '#'
+        || b == '$' || b == '\\'
+}
+
+priv fn is_ascii_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ascii_ident_cont(b: u8) -> bool {
+    is_ascii_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn match_multi_op_len(bytes: [u8], pos: u64, opts: LexerOptions) -> u64 {
+    let rem = bytes.len() - pos
+    if rem >= 3 {
+        let a = bytes[pos]
+        let b = bytes[pos + 1]
+        let c = bytes[pos + 2]
+        if (a == '=' && b == '=' && c == '=')
+            || (a == '!' && b == '=' && c == '=')
+            || (a == '.' && b == '.' && c == '.')
+            || (a == '.' && b == '.' && c == '=')
+            || (a == '.' && b == '.' && c == '<')
+            || (a == '?' && b == '.' && c == '.')
+            || (a == '<' && b == '<' && c == '=')
+            || (a == '>' && b == '>' && c == '>')
+            || (a == '>' && b == '>' && c == '=')
+            || (a == '?' && b == '?' && c == '=')
+            || (a == '*' && b == '*' && c == '=') {
+            return 3
+        }
+    }
+    if rem >= 2 {
+        let a = bytes[pos]
+        let b = bytes[pos + 1]
+        if (b == '=' && (a == '=' || a == '!' || a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' || a == '%' || a == '&' || a == '|' || a == '^' || a == ':'))
+            || (a == '*' && b == '*')
+            || (a == '=' && b == '>')
+            || (a == '-' && b == '>')
+            || (a == '<' && b == '-')
+            || (opts.triple_quoted_strings && a == '!' && b == '!')
+            || (a == '~' && b == '/')
+            || (a == '&' && b == '&')
+            || (a == '|' && b == '|')
+            || (a == '?' && (b == '?' || b == '.' || b == ':'))
+            || (a == ':' && b == ':')
+            || (a == '.' && b == '.')
+            || (a == '<' && b == '<')
+            || (a == '>' && b == '>')
+            || (a == '+' && b == '+')
+            || (a == '-' && b == '-') {
+            return 2
+        }
+    }
+    1
+}
+
+/// Tokenizes `src` deterministically into `Vec<LexToken>`, recovering cleanly from unterminated
+/// strings or comments (`LexKind.Invalid`) and attaching stable FNV-1a token hashes.
+pub fn tokenize_source(src: str, opts: LexerOptions) -> Vec<LexToken> {
+    let line_idx = LineIndex.new(src)
+    let bytes: [u8] = src
+    let n = bytes.len()
+    let tokens: Vec<LexToken> = []
+    let pos: u64 = 0
+
+    while pos < n {
+        let b = bytes[pos]
+        // Skip ASCII whitespace.
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c {
+            pos += 1
+            continue
+        }
+
+        let start = pos
+        let (line, col) = line_idx.line_col(start)
+
+        // Line comments: `//...` or optional `#...`
+        if (b == '/' && pos + 1 < n && bytes[pos + 1] == '/')
+            || (opts.allow_hash_line_comments && b == '#') {
+            pos += 1
+            while pos < n && bytes[pos] != '\n' {
+                pos += 1
+            }
+            let slice = bytes[start..pos]
+            tokens.push(LexToken {
+                kind: .LineComment
+                start: start.to_u32()
+                end: pos.to_u32()
+                line
+                col
+                hash: redline_core.shared.fnv1a_token(LexKind.LineComment.tag(), slice)
+            })
+            continue
+        }
+
+        // Block comments: `/* ... */` (supports nesting when `opts.nested_block_comments` is true)
+        if b == '/' && pos + 1 < n && bytes[pos + 1] == '*' {
+            pos += 2
+            let depth: u32 = 1
+            while pos < n && depth > 0 {
+                if opts.nested_block_comments && pos + 1 < n && bytes[pos] == '/' && bytes[pos + 1] == '*' {
+                    depth += 1
+                    pos += 2
+                } else if pos + 1 < n && bytes[pos] == '*' && bytes[pos + 1] == '/' {
+                    depth -= 1
+                    pos += 2
+                } else {
+                    pos += 1
+                }
+            }
+            let k: LexKind = if depth == 0 { .BlockComment } else { .Invalid }
+            let slice = bytes[start..pos]
+            tokens.push(LexToken {
+                kind: k
+                start: start.to_u32()
+                end: pos.to_u32()
+                line
+                col
+                hash: redline_core.shared.fnv1a_token(k.tag(), slice)
+            })
+            continue
+        }
+
+        // Rust raw identifiers (`r#type`), raw/byte strings (`r"..."`, `r#"..."#`, `b"..."`, `br#"..."#`, `c"..."`) & lifetimes (`'a`, `'static`)
+        if opts.rust_lifetimes_and_raw {
+            if b == 'r' && pos + 2 < n && bytes[pos + 1] == '#' && is_ascii_ident_start(bytes[pos + 2]) {
+                pos += 3
+                while pos < n && is_ascii_ident_cont(bytes[pos]) {
+                    pos += 1
+                }
+                let rislice = bytes[start..pos]
+                tokens.push(LexToken {
+                    kind: .Ident
+                    start: start.to_u32()
+                    end: pos.to_u32()
+                    line
+                    col
+                    hash: redline_core.shared.fnv1a_token(LexKind.Ident.tag(), rislice)
+                })
+                continue
+            }
+            // Raw/byte string prefixes
+            if (b == 'r' || b == 'b' || b == 'c') && pos + 1 < n {
+                let scan = pos
+                if (bytes[scan] == 'b' || bytes[scan] == 'c') && scan + 1 < n && bytes[scan + 1] == 'r' {
+                    scan += 2
+                } else if bytes[scan] == 'r' {
+                    scan += 1
+                } else if (bytes[scan] == 'b' || bytes[scan] == 'c') && (bytes[scan + 1] == '"' || bytes[scan + 1] == '\'') {
+                    // `b"..."` or `b'x'` -> advance `pos` by 1 and fall through to standard string/char scanner below!
+                    pos += 1
+                    b = bytes[pos]
+                }
+                if scan > pos {
+                    let hashes: u64 = 0
+                    while scan < n && bytes[scan] == '#' {
+                        hashes += 1
+                        scan += 1
+                    }
+                    if scan < n && bytes[scan] == '"' {
+                        scan += 1
+                        let closed_raw = false
+                        while scan < n {
+                            if bytes[scan] == '"' {
+                                scan += 1
+                                let matched_h: u64 = 0
+                                while matched_h < hashes && scan + matched_h < n && bytes[scan + matched_h] == '#' {
+                                    matched_h += 1
+                                }
+                                if matched_h == hashes {
+                                    scan += hashes
+                                    closed_raw = true
+                                    break
+                                }
+                            } else {
+                                scan += 1
+                            }
+                        }
+                        pos = scan
+                        let rk: LexKind = if closed_raw { .StringLit } else { .Invalid }
+                        let rslice = bytes[start..pos]
+                        tokens.push(LexToken {
+                            kind: rk
+                            start: start.to_u32()
+                            end: pos.to_u32()
+                            line
+                            col
+                            hash: redline_core.shared.fnv1a_token(rk.tag(), rslice)
+                        })
+                        continue
+                    }
+                }
+            }
+            // Rust lifetime (`'a`, `'static`, `'de`, `'_`) vs char literal (`'x'`, `'é'`, `'\n'`, `'\u{10}'`):
+            if b == '\'' && pos + 1 < n && is_ascii_ident_start(bytes[pos + 1]) {
+                let end_lt = pos + 2
+                while end_lt < n && is_ascii_ident_cont(bytes[end_lt]) {
+                    end_lt += 1
+                }
+                let is_closed_char_lit = end_lt < n && bytes[end_lt] == '\''
+                if !is_closed_char_lit {
+                    pos = end_lt
+                    let lslice = bytes[start..pos]
+                    tokens.push(LexToken {
+                        kind: .Ident
+                        start: start.to_u32()
+                        end: pos.to_u32()
+                        line
+                        col
+                        hash: redline_core.shared.fnv1a_token(LexKind.Ident.tag(), lslice)
+                    })
+                    continue
+                }
+            }
+        }
+
+        // Triple-quoted multiline strings (`"""..."""` or `'''...'''`) & Dart raw strings (`r"..."`, `r'...'`)
+        if opts.triple_quoted_strings {
+            if b == 'r' && pos + 1 < n && (bytes[pos + 1] == '"' || bytes[pos + 1] == '\'') {
+                let rq = bytes[pos + 1]
+                pos += 2
+                let rclosed = false
+                while pos < n && bytes[pos] != '\n' && bytes[pos] != '\r' {
+                    if bytes[pos] == rq {
+                        pos += 1
+                        rclosed = true
+                        break
+                    }
+                    pos += 1
+                }
+                let rk: LexKind = if rclosed { .StringLit } else { .Invalid }
+                let rslice = bytes[start..pos]
+                tokens.push(LexToken {
+                    kind: rk
+                    start: start.to_u32()
+                    end: pos.to_u32()
+                    line
+                    col
+                    hash: redline_core.shared.fnv1a_token(rk.tag(), rslice)
+                })
+                continue
+            }
+            if (b == '"' || b == '\'') && pos + 2 < n && bytes[pos + 1] == b && bytes[pos + 2] == b {
+                let tq = b
+                pos += 3
+                let tclosed = false
+                let has_interp = false
+                while pos < n {
+                    if bytes[pos] == '\\' && pos + 1 < n {
+                        if bytes[pos + 1] == '(' { has_interp = true }
+                        pos += 2
+                        continue
+                    }
+                    if bytes[pos] == '$' { has_interp = true }
+                    if pos + 2 < n && bytes[pos] == tq && bytes[pos + 1] == tq && bytes[pos + 2] == tq {
+                        pos += 3
+                        tclosed = true
+                        break
+                    }
+                    pos += 1
+                }
+                let tk: LexKind = if !tclosed {
+                    .Invalid
+                } else if has_interp {
+                    .TemplateLit
+                } else {
+                    .StringLit
+                }
+                let tslice = bytes[start..pos]
+                tokens.push(LexToken {
+                    kind: tk
+                    start: start.to_u32()
+                    end: pos.to_u32()
+                    line
+                    col
+                    hash: redline_core.shared.fnv1a_token(tk.tag(), tslice)
+                })
+                continue
+            }
+        }
+
+        // Quoted strings (`"..."`, `'...'`, or backtick `` `...` ``).
+        // Note: in TS/JS/JSX/TSX (`allow_dollar_ident`), an apostrophe immediately following an ASCII
+        // letter (`foo's`, `didn't` in JSX prose) cannot start a JS string literal — emit 1-byte `.Punct`
+        // so `didn't ... {' '}` on a single JSX line preserves `{ ' ' }` and closing `</Tag>` tags!
+        let is_prose_apostrophe = opts.allow_dollar_ident
+            && !opts.triple_quoted_strings
+            && b == '\''
+            && pos > 0
+            && ((bytes[pos - 1] >= 'a' && bytes[pos - 1] <= 'z') || (bytes[pos - 1] >= 'A' && bytes[pos - 1] <= 'Z'))
+        if !is_prose_apostrophe && (b == '"' || b == '\'' || (opts.allow_backtick_strings && b == '`')) {
+            let quote = b
+            let is_backtick = quote == '`'
+            pos += 1
+            let closed = false
+            let has_interp = false
+            while pos < n {
+                let c = bytes[pos]
+                if c == '\\' && pos + 1 < n {
+                    if opts.triple_quoted_strings && bytes[pos + 1] == '(' {
+                        has_interp = true
+                    }
+                    pos += 2
+                    continue
+                }
+                if opts.triple_quoted_strings && quote == '"' && c == '$' {
+                    has_interp = true
+                }
+                if !is_backtick && !(opts.rust_lifetimes_and_raw && quote == '"') && (c == '\n' || c == '\r') {
+                    break
+                }
+                pos += 1
+                if c == quote {
+                    closed = true
+                    break
+                }
+            }
+            let k: LexKind = if !closed {
+                .Invalid
+            } else if is_backtick && !opts.triple_quoted_strings {
+                .TemplateLit
+            } else if is_backtick && opts.triple_quoted_strings {
+                // Kotlin & Swift backtick-escaped identifiers `` `when` `` / `` `default` ``!
+                .Ident
+            } else if has_interp {
+                .TemplateLit
+            } else {
+                .StringLit
+            }
+            let slice = bytes[start..pos]
+            tokens.push(LexToken {
+                kind: k
+                start: start.to_u32()
+                end: pos.to_u32()
+                line
+                col
+                hash: redline_core.shared.fnv1a_token(k.tag(), slice)
+            })
+            continue
+        }
+
+        // Identifiers & keywords
+        if is_ident_start_byte(b, opts.allow_dollar_ident) {
+            pos += 1
+            while pos < n && is_ident_cont_byte(bytes[pos], opts.allow_dollar_ident) {
+                pos += 1
+            }
+            let slice = bytes[start..pos]
+            tokens.push(LexToken {
+                kind: .Ident
+                start: start.to_u32()
+                end: pos.to_u32()
+                line
+                col
+                hash: redline_core.shared.fnv1a_token(LexKind.Ident.tag(), slice)
+            })
+            continue
+        }
+
+        // Numeric literals (integer, hex/bin/octal, decimal float, scientific exponent)
+        if is_digit_byte(b) {
+            pos += 1
+            while pos < n && is_hex_or_num_cont(bytes[pos]) {
+                pos += 1
+            }
+            if pos + 1 < n && bytes[pos] == '.' && is_digit_byte(bytes[pos + 1]) {
+                pos += 2
+                while pos < n && (is_digit_byte(bytes[pos]) || bytes[pos] == '_') {
+                    pos += 1
+                }
+            }
+            if pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+                let next_p = pos + 1
+                if next_p < n && (bytes[next_p] == '+' || bytes[next_p] == '-') {
+                    if next_p + 1 < n && is_digit_byte(bytes[next_p + 1]) {
+                        pos = next_p + 2
+                        while pos < n && (is_digit_byte(bytes[pos]) || bytes[pos] == '_') {
+                            pos += 1
+                        }
+                    }
+                } else if next_p < n && is_digit_byte(bytes[next_p]) {
+                    pos = next_p + 1
+                    while pos < n && (is_digit_byte(bytes[pos]) || bytes[pos] == '_') {
+                        pos += 1
+                    }
+                }
+            }
+            let slice = bytes[start..pos]
+            tokens.push(LexToken {
+                kind: .Number
+                start: start.to_u32()
+                end: pos.to_u32()
+                line
+                col
+                hash: redline_core.shared.fnv1a_token(LexKind.Number.tag(), slice)
+            })
+            continue
+        }
+
+        // Single-byte punctuation delimiters
+        if is_punct_byte(b) {
+            pos += 1
+            let slice = bytes[start..pos]
+            tokens.push(LexToken {
+                kind: .Punct
+                start: start.to_u32()
+                end: pos.to_u32()
+                line
+                col
+                hash: redline_core.shared.fnv1a_token(LexKind.Punct.tag(), slice)
+            })
+            continue
+        }
+
+        // Operators
+        if is_op_byte(b) {
+            let op_len = match_multi_op_len(bytes, pos, opts)
+            pos += op_len
+            let slice = bytes[start..pos]
+            tokens.push(LexToken {
+                kind: .Operator
+                start: start.to_u32()
+                end: pos.to_u32()
+                line
+                col
+                hash: redline_core.shared.fnv1a_token(LexKind.Operator.tag(), slice)
+            })
+            continue
+        }
+
+        // Unknown / control byte recovery: advance by UTF-8 scalar boundary or 1 byte without trapping.
+        pos += 1
+        while pos < n && !src.is_char_boundary(pos) {
+            pos += 1
+        }
+        let slice = bytes[start..pos]
+        tokens.push(LexToken {
+            kind: .Invalid
+            start: start.to_u32()
+            end: pos.to_u32()
+            line
+            col
+            hash: redline_core.shared.fnv1a_token(LexKind.Invalid.tag(), slice)
+        })
+    }
+
+    let (eof_line, eof_col) = line_idx.line_col(n)
+    tokens.push(LexToken {
+        kind: .Eof
+        start: n.to_u32()
+        end: n.to_u32()
+        line: eof_line
+        col: eof_col
+        hash: 0
+    })
+    tokens
+}

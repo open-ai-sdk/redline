@@ -1,0 +1,211 @@
+/// Rust cross-file module & `use` resolver (`taint/resolvers/rust`, ADR-0026 & ADR-0027).
+///
+/// Resolves:
+/// 1. `use crate::service::process_order;` / `use super::repo::save_order as save;`
+/// 2. Qualified module calls `service::process_order(...)`, `crate::repo::save_order(...)`,
+///    `super::repo::save_order(...)`
+/// 3. `Type::method(...)` or unambiguous receiver method `repo.save(...)` across crate modules.
+namespace redline_core.domain.taint.resolvers.rust
+
+/// Computes the normalized module stem of a Rust source file (e.g. `src/service/mod.rs` -> `service`,
+/// `src/db/repo.rs` -> `db::repo`, `src/lib.rs` -> ``).
+pub fn rust_file_module_path(rel_path: str) -> str {
+    let clean = rel_path.replace("\\", "/")
+    let stripped = if clean.starts_with("src/") {
+        let v: view str = clean[4..clean.len()]
+        v.to_owned()
+    } else if (try clean.find("/src/")) is .Ok(sp) {
+        let v: view str = clean[sp + 5..clean.len()]
+        v.to_owned()
+    } else {
+        clean
+    }
+    let no_ext = if stripped.ends_with(".rs") {
+        let v: view str = stripped[0..stripped.len() - 3]
+        v.to_owned()
+    } else {
+        stripped
+    }
+    if no_ext == "lib" || no_ext == "main" || no_ext == "mod" {
+        return ""
+    }
+    if no_ext.ends_with("/mod") {
+        let v: view str = no_ext[0..no_ext.len() - 4]
+        let owned = v.to_owned()
+        return owned.replace("/", "::")
+    }
+    no_ext.replace("/", "::")
+}
+
+priv fn strip_rust_path_roots(path: str) -> str {
+    let p = path.trim()
+    while p.starts_with("crate::") || p.starts_with("super::") || p.starts_with("self::") || p.starts_with("::") {
+        if p.starts_with("crate::") {
+            let v: view str = p[7..p.len()]
+            p = v.to_owned()
+        } else if p.starts_with("super::") {
+            let v: view str = p[7..p.len()]
+            p = v.to_owned()
+        } else if p.starts_with("self::") {
+            let v: view str = p[6..p.len()]
+            p = v.to_owned()
+        } else {
+            let v: view str = p[2..p.len()]
+            p = v.to_owned()
+        }
+    }
+    p
+}
+
+priv fn rust_mod_matches(cand_mod: str, wanted_mod: str) -> bool {
+    if wanted_mod.is_empty() { return true }
+    cand_mod == wanted_mod
+        || cand_mod.ends_with("::$wanted_mod")
+        || wanted_mod.ends_with("::$cand_mod")
+}
+
+pub fn resolve_rust_callee(
+    caller_rel_path: str,
+    imports: [redline_core.domain.taint.ImportBindingFact],
+    callee_name: str,
+    arity: u32,
+    summaries: [redline_core.domain.taint.FunctionTaintSummary],
+) -> Option<u64> {
+    let clean = callee_name.trim()
+    if clean.is_empty() { return .None }
+
+    // 1. Qualified `path::to::func` or `Type::method`
+    if clean.contains("::") {
+        let norm = strip_rust_path_roots(clean)
+        let segs = norm.split("::")
+        if segs.len() < 2 { return .None }
+        let fn_leaf = segs[segs.len() - 1].clone()
+        let prefix_segs: Vec<str> = []
+        for i in 0..(segs.len() - 1) {
+            prefix_segs.push(segs[i].clone())
+        }
+        // Check if first segment is an imported module alias (`use crate::db::repo as r; r::save(...)`)
+        let expanded_prefix = if prefix_segs.len() == 1 {
+            let p0 = prefix_segs[0].clone()
+            let found_mod: Option<str> = .None
+            for imp in imports {
+                if imp.local_name == p0 {
+                    found_mod = .Some(strip_rust_path_roots(imp.module_spec))
+                    break
+                }
+            }
+            found_mod ?? p0
+        } else {
+            std.text.join(prefix_segs, "::")
+        }
+
+        let matched: Option<u64> = .None
+        for idx in 0..summaries.len() {
+            let s = summaries[idx]
+            if !(s.lang is .Rust) || s.file_path == caller_rel_path { continue }
+            if s.fn_name != fn_leaf || s.arity != arity { continue }
+            let cand_mod = rust_file_module_path(s.file_path)
+            let mod_ok = rust_mod_matches(cand_mod, expanded_prefix)
+            let assoc_ok = !s.receiver_type.is_empty() && s.receiver_type == segs[segs.len() - 2]
+            if mod_ok || assoc_ok {
+                if matched.is_some() { return .None }
+                matched = .Some(idx)
+            }
+        }
+        return matched
+    }
+
+    // 2. Method call `receiver.method(...)` -> unambiguous `&self` method across crate modules
+    if (try clean.find(".")) is .Ok(dp) {
+        let mv: view str = clean[dp + 1..clean.len()]
+        if mv.contains(".") { return .None }
+        let mname = mv.trim()
+        let matched: Option<u64> = .None
+        for idx in 0..summaries.len() {
+            let s = summaries[idx]
+            if !(s.lang is .Rust) || s.file_path == caller_rel_path { continue }
+            if s.receiver_type.is_empty() || s.fn_name != mname || s.arity != arity { continue }
+            if matched.is_some() { return .None }
+            matched = .Some(idx)
+        }
+        return matched
+    }
+
+    // 3. Bare call `func(...)` resolved through `use ...::func [as alias];` or wildcard `use ...::*;`
+    let target_mod_opt: Option<str> = .None
+    let target_fn = clean.clone()
+    let has_wildcard_use = false
+    let wildcard_mods: Vec<str> = []
+
+    for imp in imports {
+        if imp.local_name == clean && imp.imported_symbol != "*" {
+            let stripped_spec = strip_rust_path_roots(imp.module_spec)
+            let segs = stripped_spec.split("::")
+            if segs.len() >= 2 {
+                target_fn = if !imp.imported_symbol.is_empty() {
+                    imp.imported_symbol.clone()
+                } else {
+                    segs[segs.len() - 1].clone()
+                }
+                let mparts: Vec<str> = []
+                for i in 0..(segs.len() - 1) { mparts.push(segs[i].clone()) }
+                target_mod_opt = .Some(std.text.join(mparts, "::"))
+            } else {
+                target_mod_opt = .Some("")
+            }
+            break
+        }
+        if imp.imported_symbol == "*" {
+            has_wildcard_use = true
+            let sw = strip_rust_path_roots(imp.module_spec)
+            let clean_w = if sw.ends_with("::*") {
+                let v: view str = sw[0..sw.len() - 3]
+                v.to_owned()
+            } else {
+                sw
+            }
+            wildcard_mods.push(clean_w)
+        }
+    }
+
+    if target_mod_opt is .Some(tmod) {
+        let matched: Option<u64> = .None
+        for idx in 0..summaries.len() {
+            let s = summaries[idx]
+            if !(s.lang is .Rust) || s.file_path == caller_rel_path { continue }
+            if !s.receiver_type.is_empty() { continue }
+            if s.fn_name != target_fn || s.arity != arity { continue }
+            let cmod = rust_file_module_path(s.file_path)
+            if rust_mod_matches(cmod, tmod) {
+                if matched.is_some() { return .None }
+                matched = .Some(idx)
+            }
+        }
+        return matched
+    }
+
+    if has_wildcard_use {
+        let matched: Option<u64> = .None
+        for idx in 0..summaries.len() {
+            let s = summaries[idx]
+            if !(s.lang is .Rust) || s.file_path == caller_rel_path { continue }
+            if !s.receiver_type.is_empty() || !s.is_exported { continue }
+            if s.fn_name != clean || s.arity != arity { continue }
+            let cmod = rust_file_module_path(s.file_path)
+            let ok = false
+            for wm in wildcard_mods {
+                if wm == "super" || rust_mod_matches(cmod, wm) {
+                    ok = true
+                    break
+                }
+            }
+            if ok {
+                if matched.is_some() { return .None }
+                matched = .Some(idx)
+            }
+        }
+        return matched
+    }
+
+    .None
+}

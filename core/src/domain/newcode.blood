@@ -1,0 +1,168 @@
+/// Pure-Blood bounded Myers O(ND) line-diff engine (`newcode`).
+/// Computes exact 1-indexed added/modified line numbers in `new_src` relative to `base_src`
+/// within a deterministic edit-distance / step cap so hostile huge diffs cannot stall a scan.
+namespace redline_core.domain
+
+pub const MAX_MYERS_EDIT_DISTANCE: u64 = 4096
+pub const MAX_DIFF_LINES: u64 = 25_000
+
+priv fn strip_cr(s: str) -> str {
+    if s.ends_with("\r") {
+        let sub: view str = s[0..s.len() - 1]
+        sub.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn hash_lines(src: str) -> Vec<u64> {
+    if src.is_empty() { return [] }
+    let raw = src.lines()
+    let out: Vec<u64> = Vec.with_capacity(raw.len())
+    for l in raw {
+        out.push(redline_core.shared.fnv1a_str(strip_cr(l)))
+    }
+    out
+}
+
+/// Computes the 1-indexed set of lines in `new_src` that are new or modified compared to
+/// `base_src`. When `base_opt` is `.None` (brand-new file not present in merge-base), every line
+/// `1..=line_count` is marked new. If the edit distance exceeds `max_edit_distance`, returns `.Err`
+/// so the caller emits a non-fatal warning and conservatively marks changed suffix/window lines.
+pub fn compute_new_lines_myers(
+    base_opt: Option<str>,
+    new_src: str,
+    max_edit_distance: u64,
+) -> Result<Set<u32>, str> {
+    let new_hashes = hash_lines(new_src)
+    let m = new_hashes.len()
+    let new_set: Set<u32> = Set.new()
+    if m == 0 {
+        return .Ok(new_set)
+    }
+
+    let .Some(base_src) = base_opt else {
+        for idx in 0..m {
+            let _ = new_set.insert((idx + 1).to_u32())
+        }
+        return .Ok(new_set)
+    }
+
+    let old_hashes = hash_lines(base_src)
+    let n = old_hashes.len()
+
+    // Trim identical prefix & suffix lines in O(N + M) before running Myers on the middle core!
+    let prefix: u64 = 0
+    while prefix < n && prefix < m && old_hashes[prefix] == new_hashes[prefix] {
+        prefix += 1
+    }
+    if prefix == n && prefix == m {
+        return .Ok(new_set)
+    }
+
+    let old_end = n
+    let new_end = m
+    while old_end > prefix && new_end > prefix && old_hashes[old_end - 1] == new_hashes[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
+    }
+
+    let core_n = old_end - prefix
+    let core_m = new_end - prefix
+    if core_n == 0 {
+        // Pure insertion of `new_hashes[prefix..new_end]`
+        for idx in prefix..new_end {
+            let _ = new_set.insert((idx + 1).to_u32())
+        }
+        return .Ok(new_set)
+    }
+    if core_m == 0 {
+        // Pure deletion -> zero new lines in `new_src`
+        return .Ok(new_set)
+    }
+
+    if core_n + core_m > MAX_DIFF_LINES {
+        return .Err("diff core (${core_n + core_m} lines) exceeds MAX_DIFF_LINES ($MAX_DIFF_LINES)")
+    }
+
+    let max_d = std.num.min<u64>(core_n + core_m, if max_edit_distance == 0 { MAX_MYERS_EDIT_DISTANCE } else { max_edit_distance })
+    let offset = max_d + 1
+    let v_len = (max_d * 2) + 3
+    let v_curr = Vec.filled<i64>(v_len, 0)
+    let trace: Vec<Vec<i64>> = []
+    let reached = false
+    let final_d: u64 = 0
+
+    let d: u64 = 0
+    while d <= max_d {
+        trace.push(v_curr.clone())
+        let k_min: i64 = -(d.to_i64())
+        let k_max: i64 = d.to_i64()
+        let k: i64 = k_min
+        while k <= k_max {
+            let idx = (k + offset.to_i64()).to_u64()
+            let down: bool = (k == k_min) || (k != k_max && v_curr[idx - 1] < v_curr[idx + 1])
+            let x_start: i64 = if down {
+                v_curr[idx + 1]
+            } else {
+                v_curr[idx - 1] + 1
+            }
+            let x = x_start
+            let y = x - k
+            while x >= 0 && y >= 0 && x.to_u64() < core_n && y.to_u64() < core_m
+                && old_hashes[prefix + x.to_u64()] == new_hashes[prefix + y.to_u64()] {
+                x += 1
+                y += 1
+            }
+            v_curr[idx] = x
+            if x.to_u64() >= core_n && y.to_u64() >= core_m {
+                reached = true
+                final_d = d
+                break
+            }
+            k += 2
+        }
+        if reached { break }
+        d += 1
+    }
+
+    if !reached {
+        return .Err("Myers diff exceeded edit-distance budget ($max_d)")
+    }
+
+    // Backtrack `trace[0..=final_d]` to record every diagonal match `(x, y)` and mark inserted `y`s.
+    let matched_new: Set<u32> = Set.new()
+    let cur_x: i64 = core_n.to_i64()
+    let cur_y: i64 = core_m.to_i64()
+    let step_d = final_d
+    loop {
+        let v_prev = trace[step_d].view_of()
+        let k = cur_x - cur_y
+        let k_min = -(step_d.to_i64())
+        let k_max = step_d.to_i64()
+        let idx = (k + offset.to_i64()).to_u64()
+        let down: bool = (k == k_min) || (k != k_max && v_prev[idx - 1] < v_prev[idx + 1])
+        let prev_k: i64 = if down { k + 1 } else { k - 1 }
+        let prev_x: i64 = v_prev[(prev_k + offset.to_i64()).to_u64()]
+        let prev_y: i64 = prev_x - prev_k
+
+        while cur_x > prev_x && cur_y > prev_y {
+            cur_x -= 1
+            cur_y -= 1
+            let line_1based = (prefix + cur_y.to_u64() + 1).to_u32()
+            let _ = matched_new.insert(line_1based)
+        }
+        if step_d == 0 { break }
+        cur_x = prev_x
+        cur_y = prev_y
+        step_d -= 1
+    }
+
+    for idx in prefix..new_end {
+        let ln = (idx + 1).to_u32()
+        if !matched_new.contains(ln) {
+            let _ = new_set.insert(ln)
+        }
+    }
+    .Ok(new_set)
+}

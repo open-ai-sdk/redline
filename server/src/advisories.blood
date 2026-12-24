@@ -1,0 +1,348 @@
+/// Safe OSV advisory `.zip` importer, ecosystem version comparator (`npm`, `cargo`/`crates.io`,
+/// `go`/`Go`, `gradle`/`Maven`, `pub`/`Pub`, `swiftpm`/`SwiftURL` with explicit `"unchecked"`
+/// fallback), and SSRF-guarded HTTPS sync (`server/src/advisories`).
+namespace redline_server
+
+pub const MAX_OSV_ZIP_ENTRIES: u64 = 16_384
+pub const MAX_OSV_ARCHIVE_BYTES: u64 = 134_217_728
+pub const MAX_OSV_ENTRY_BYTES: u64 = 16_777_216
+pub const MAX_OSV_TOTAL_INFLATED_BYTES: u64 = 268_435_456
+pub const MAX_ZIP_INFLATE_RATIO: u64 = 100
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedAdvisory {
+    pub id: str
+    pub ecosystem: str
+    pub package_name: str
+    pub severity: str
+    pub summary: str
+    pub introduced_version: str
+    pub fixed_version: str
+    pub raw_json: str
+}
+
+pub fn normalize_osv_ecosystem(raw_eco: str) -> str {
+    let lo = redline_core.shared.to_ascii_lowercase_str(raw_eco.trim())
+    if lo == "npm" { return "npm" }
+    if lo == "crates.io" || lo == "cargo" { return "cargo" }
+    if lo == "go" || lo == "golang" { return "go" }
+    if lo == "maven" || lo == "gradle" { return "gradle" }
+    if lo == "pub" || lo == "dart" { return "pub" }
+    if lo == "swifturl" || lo == "swiftpm" || lo == "swift" { return "swiftpm" }
+    lo
+}
+
+priv fn normalize_osv_severity(raw_sev: str) -> str {
+    let lo = redline_core.shared.to_ascii_lowercase_str(raw_sev.trim())
+    if lo == "critical" || lo == "blocker" { return "critical" }
+    if lo == "high" || lo == "major" { return "major" }
+    if lo == "moderate" || lo == "medium" || lo == "minor" { return "minor" }
+    if lo == "low" || lo == "info" { return "info" }
+    "major"
+}
+
+/// Parses dotted numeric SemVer `v?MAJOR.MINOR.PATCH` (ignoring simple `-rc.1` suffix only after
+/// extracting core triplet; returns `.None` on non-standard git SHAs, pseudo-versions, or wildcards
+/// so callers explicitly mark those dependencies `"unchecked"`!).
+pub fn parse_comparable_semver(ver: str) -> Option<(u64, u64, u64)> {
+    let t0 = ver.trim()
+    if t0.is_empty() { return .None }
+    let t_v: view str = if t0.starts_with("v") || t0.starts_with("V") {
+        t0[1..t0.len()]
+    } else {
+        t0
+    }
+    let clean = t_v.to_owned()
+    if clean.contains("*") || clean.contains(" ") || clean.contains("/") || clean.contains(":") || clean.starts_with("0.0.0-") {
+        return .None
+    }
+    let core_part: str = match try clean.find("-") {
+        .Ok(hp) => {
+            let cv: view str = clean[0..hp]
+            cv.to_owned()
+        }
+        .Err(_) => match try clean.find("+") {
+            .Ok(pp) => {
+                let cv: view str = clean[0..pp]
+                cv.to_owned()
+            }
+            .Err(_) => clean
+        }
+    }
+    let segs = core_part.split(".")
+    if segs.len() < 2 || segs.len() > 4 { return .None }
+    let maj: Option<u64> = try { std.num.parse_u64(segs[0])? }
+    let min: Option<u64> = try { std.num.parse_u64(segs[1])? }
+    let pat: Option<u64> = if segs.len() >= 3 {
+        try { std.num.parse_u64(segs[2])? }
+    } else {
+        .Some(0)
+    }
+    let .Some(a) = maj else { return .None }
+    let .Some(b) = min else { return .None }
+    let .Some(c) = pat else { return .None }
+    .Some((a, b, c))
+}
+
+priv fn cmp_semver_tuple(a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering {
+    let c0 = a.0.cmp(b.0)
+    if !(c0 is .Equal) { return c0 }
+    let c1 = a.1.cmp(b.1)
+    if !(c1 is .Equal) { return c1 }
+    a.2.cmp(b.2)
+}
+
+/// Evaluates whether `dep_version` falls inside `[introduced, fixed)` (`introduced <= v < fixed`).
+/// Returns:
+/// - `.Some(true)`: affected
+/// - `.Some(false)`: unaffected
+/// - `.None`: unparseable version -> dependency status MUST be `"unchecked"`
+pub fn version_matches_advisory_range(
+    dep_version: str,
+    introduced: str,
+    fixed: str,
+) -> Option<bool> {
+    let .Some(v) = parse_comparable_semver(dep_version) else {
+        return .None
+    }
+    if !introduced.is_empty() && introduced != "0" {
+        let .Some(intro_v) = parse_comparable_semver(introduced) else {
+            return .None
+        }
+        if cmp_semver_tuple(v, intro_v) is .Less {
+            return .Some(false)
+        }
+    }
+    if !fixed.is_empty() {
+        let .Some(fix_v) = parse_comparable_semver(fixed) else {
+            return .None
+        }
+        if !(cmp_semver_tuple(v, fix_v) is .Less) {
+            return .Some(false)
+        }
+    }
+    .Some(true)
+}
+
+/// Parses a single OSV JSON record into `Vec<ParsedAdvisory>` (one per affected package).
+pub fn parse_osv_json_entry(json_bytes: [u8]) -> Result<Vec<ParsedAdvisory>, str> {
+    let root = std.json.Cursor.new(json_bytes)
+    if !(((try root.kind()).unwrap_or(.Null)) is .Object) {
+        return .Err("OSV advisory root is not a JSON object")
+    }
+    let id = match try root.opt_str("id") {
+        .Ok(.Some(s)) => s
+        _ => return .Err("OSV advisory missing 'id'")
+    }
+    let summary = match try root.opt_str("summary") {
+        .Ok(.Some(s)) => s
+        _ => match try root.opt_str("details") {
+            .Ok(.Some(d)) => d
+            _ => id.clone()
+        }
+    }
+    let sev_raw: str = if (try root.opt_field("database_specific")) is .Ok(.Some(dbs)) {
+        match try dbs.opt_str("severity") {
+            .Ok(.Some(sv)) => sv
+            _ => "HIGH"
+        }
+    } else {
+        "HIGH"
+    }
+    let severity = normalize_osv_severity(sev_raw)
+    let raw_str = (try std.text.from_utf8_slice(json_bytes)).unwrap_or("{}")
+
+    let out: Vec<ParsedAdvisory> = []
+    if (try root.opt_field("affected")) is .Ok(.Some(aff_arr)) {
+        if ((try aff_arr.kind()).unwrap_or(.Null)) is .Array {
+            let iter = aff_arr
+            while (try iter.next_elem()) is .Ok(.Some(aff)) {
+                if !((try aff.opt_field("package")) is .Ok(.Some(_))) { continue }
+                let .Ok(.Some(pkg_c)) = try aff.opt_field("package") else { continue }
+                let eco_raw = match try pkg_c.opt_str("ecosystem") {
+                    .Ok(.Some(e)) => e
+                    _ => continue
+                }
+                let pkg_name = match try pkg_c.opt_str("name") {
+                    .Ok(.Some(n)) => n
+                    _ => continue
+                }
+                let introduced: str = "0"
+                let fixed: str = ""
+                if (try aff.opt_field("ranges")) is .Ok(.Some(r_arr)) {
+                    if ((try r_arr.kind()).unwrap_or(.Null)) is .Array {
+                        let r_iter = r_arr
+                        if (try r_iter.next_elem()) is .Ok(.Some(r0)) {
+                            if (try r0.opt_field("events")) is .Ok(.Some(ev_arr)) {
+                                if ((try ev_arr.kind()).unwrap_or(.Null)) is .Array {
+                                    let ev_iter = ev_arr
+                                    while (try ev_iter.next_elem()) is .Ok(.Some(ev)) {
+                                        if (try ev.opt_str("introduced")) is .Ok(.Some(iv)) {
+                                            introduced = iv
+                                        }
+                                        if (try ev.opt_str("fixed")) is .Ok(.Some(fv)) {
+                                            fixed = fv
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                out.push(ParsedAdvisory {
+                    id: id.clone()
+                    ecosystem: normalize_osv_ecosystem(eco_raw)
+                    package_name: pkg_name
+                    severity: severity.clone()
+                    summary: summary.clone()
+                    introduced_version: introduced
+                    fixed_version: fixed
+                    raw_json: raw_str.clone()
+                })
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Validates and extracts OSV `.json` advisories from a `.zip` archive, enforcing zip-slip ban,
+/// entry count cap, max archive/inflated byte caps, and compression-ratio bomb protection.
+pub fn parse_advisory_zip_bytes(raw: [u8]) -> Result<Vec<ParsedAdvisory>, str> {
+    if raw.len() > MAX_OSV_ARCHIVE_BYTES {
+        return .Err("OSV archive exceeds 128 MiB cap")
+    }
+    let opts = zip.Options {
+        max_entries: MAX_OSV_ZIP_ENTRIES
+        max_archive_bytes: MAX_OSV_ARCHIVE_BYTES
+        max_entry_bytes: MAX_OSV_ENTRY_BYTES
+        max_inflated_bytes: MAX_OSV_TOTAL_INFLATED_BYTES
+        max_inflate_bytes: MAX_OSV_ENTRY_BYTES
+    }
+    let archive = match try zip.Archive.from_bytes_with(raw, opts) {
+        .Ok(a) => a
+        .Err(e) => return .Err("rejected unsafe or oversized OSV ZIP archive: $e")
+    }
+
+    let parsed_all: Vec<ParsedAdvisory> = []
+    let total_inflated: u64 = 0
+
+    for entry in archive.entries() {
+        if entry.path.is_empty() || entry.path.starts_with("/") || entry.path.contains("\\") {
+            return .Err("rejected zip-slip absolute/backslash path '${entry.path}'")
+        }
+        for seg in entry.path.split("/") {
+            if seg == ".." || seg == "." {
+                return .Err("rejected zip-slip traversal path '${entry.path}'")
+            }
+        }
+        if !entry.path.ends_with(".json") {
+            continue
+        }
+        let body = match try archive.bytes(entry.path, opts) {
+            .Ok(b) => b
+            .Err(e) => return .Err("failed extracting '${entry.path}': $e")
+        }
+        total_inflated += body.len()
+        if total_inflated > MAX_OSV_TOTAL_INFLATED_BYTES {
+            return .Err("OSV ZIP total inflated bytes exceeded budget")
+        }
+        // Compression-ratio bomb defense
+        if total_inflated > 65_536 && raw.len() > 0 && total_inflated > raw.len() * MAX_ZIP_INFLATE_RATIO {
+            return .Err("OSV ZIP exceeded ${MAX_ZIP_INFLATE_RATIO}:1 compression ratio bomb limit")
+        }
+        let items = parse_osv_json_entry(body.view_of())?
+        for item in move items {
+            parsed_all.push(move item)
+        }
+    }
+
+    .Ok(parsed_all)
+}
+
+/// Persists parsed OSV advisories into PostgreSQL `advisories` and updates `advisory_sync`.
+pub fn store_advisories_pg(
+    mut conn: pg.Conn,
+    source_label: str,
+    advisories: [ParsedAdvisory],
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Poll } {
+    let upserted: u64 = 0
+    for adv in advisories {
+        let params: [pg.Param; 8] = [
+            pg.Param.text(adv.id),
+            pg.Param.text(adv.ecosystem),
+            pg.Param.text(adv.package_name),
+            pg.Param.text(adv.severity),
+            pg.Param.text(adv.summary),
+            pg.Param.text(adv.introduced_version),
+            pg.Param.text(adv.fixed_version),
+            pg.Param.text(adv.raw_json),
+        ]
+        let sql = """
+INSERT INTO advisories (id, ecosystem, package_name, severity, summary, introduced_version, fixed_version, raw_json, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, now())
+ON CONFLICT (id) DO UPDATE SET
+  ecosystem = EXCLUDED.ecosystem,
+  package_name = EXCLUDED.package_name,
+  severity = EXCLUDED.severity,
+  summary = EXCLUDED.summary,
+  introduced_version = EXCLUDED.introduced_version,
+  fixed_version = EXCLUDED.fixed_version,
+  raw_json = EXCLUDED.raw_json,
+  updated_at = now()
+"""
+        if (try conn.exec(sql, params, 0, .None)).is_err() {
+            return .Err("failed upserting advisory '${adv.id}'")
+        }
+        upserted += 1
+    }
+
+    let sp: [pg.Param; 3] = [
+        pg.Param.text("multi"),
+        pg.Param.text(source_label),
+        pg.Param.text("$upserted"),
+    ]
+    let _ = (try conn.exec(
+        """
+INSERT INTO advisory_sync (ecosystem, source_url, advisory_count, synced_at, last_error)
+VALUES ($1, $2, $3::bigint, now(), NULL)
+ON CONFLICT (ecosystem) DO UPDATE SET
+  source_url = EXCLUDED.source_url,
+  advisory_count = EXCLUDED.advisory_count,
+  synced_at = now(),
+  last_error = NULL
+""",
+        sp,
+        0,
+        .None,
+    )).is_ok()
+
+    .Ok(upserted)
+}
+
+/// Opt-in SSRF-guarded HTTPS OSV `.zip` download & import (HTTPS-only, allow-listed OSV hosts only,
+/// zero redirects, private/metadata IPs refused by both `validate_outbound_https_url` and `ClientFetch`).
+pub fn sync_advisory_zip_from_https(
+    mut conn: pg.Conn,
+    zip_url: str,
+    allowed_hosts: [str],
+) -> Result<u64, str> needs { http.Client, std.sys.Net, std.sys.Poll } {
+    let safe_url = validate_outbound_https_url(zip_url, allowed_hosts)?
+    let req = http.ClientRequest.get(safe_url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000
+            headers_ms: 10_000
+            total_ms: 60_000
+            idle_ms: 15_000
+        })
+        .with_max_response_bytes(MAX_OSV_ARCHIVE_BYTES)
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r
+        .Err(e) => return .Err("OSV HTTPS download failed: ${e.describe()}")
+    }
+    // Refuse redirects (`3xx`) so an allow-listed host cannot redirect to `http://169.254.169.254`!
+    if resp.status != 200 {
+        return .Err("OSV HTTPS download refused non-200 status (HTTP ${resp.status})")
+    }
+    let parsed = parse_advisory_zip_bytes(resp.body.view_of())?
+    store_advisories_pg(mut conn, safe_url, parsed.view_of())
+}

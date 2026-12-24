@@ -1,0 +1,318 @@
+/// Go semantic scope & symbol binder (`semantic/go`, ADR-0008 S1 & ADR-0031).
+/// - Two-pass package scope: package-level `func`, `type`, `var`, `const`, and `import` bindings
+///   (stripping `/v2`, `/v3` suffixes when unaliased) are visible everywhere in the file regardless
+///   of declaration order.
+/// - Function & block scopes: grouped parameters (`a, b, c int`) bind each identifier into the
+///   function body scope; `:=` re-assigns variables already declared in the *same* scope (`a, err := f()`)
+///   while recording `shadows: .Some(outer_sym)` when declared inside a nested block!
+/// - Receiver types: infers constructor (`NewStore()`) and pointer/value literal (`&Store{}`) types.
+namespace redline_core.domain.semantic.go
+
+@derive(Copy)
+pub struct GoBinder {}
+
+pub fn GoBinder.new() -> GoBinder {
+    GoBinder {}
+}
+
+priv fn strip_quotes_go(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && (t.byte(0) == '"' || t.byte(0) == '`') && t.byte(t.len() - 1) == t.byte(0) {
+        let sv: view str = t[1..t.len() - 1]
+        return sv.to_owned()
+    }
+    t
+}
+
+/// Derives Go's default imported identifier from an import path like `"github.com/go-chi/chi/v5"` -> `"chi"`.
+pub fn default_go_import_ident(import_path: str) -> str {
+    let clean = strip_quotes_go(import_path)
+    let segs = clean.split("/")
+    if segs.is_empty() { return clean }
+    let last = segs[segs.len() - 1].clone()
+    if segs.len() >= 2 && last.len() >= 2 && last.byte(0) == 'v' && last.byte(1) >= '0' && last.byte(1) <= '9' {
+        return segs[segs.len() - 2].clone()
+    }
+    last
+}
+
+priv fn infer_go_rhs_type(
+    src: str,
+    arena: redline_core.domain.IrArena,
+    rhs_id: redline_core.domain.NodeId,
+) -> redline_core.domain.TypeRecord {
+    let .Some(n) = arena.node(rhs_id) else { return .Unknown }
+    match n.kind {
+        .LiteralString | .TemplateString => .Primitive("string")
+        .LiteralNumber => .Primitive("number")
+        .LiteralBool => .Primitive("bool")
+        .CallExpr => {
+            let cname = redline_core.domain.rules.callee_full_name(src, arena, rhs_id)
+            if cname.starts_with("New") && cname.len() > 3 {
+                let tv: view str = cname[3..cname.len()]
+                return .Constructor(tv.to_owned())
+            }
+            if (try cname.find(".New")) is .Ok(pos) && pos + 4 < cname.len() {
+                let tv: view str = cname[pos + 4..cname.len()]
+                return .Constructor(tv.to_owned())
+            }
+            .Unknown
+        }
+        _ => .Unknown
+    }
+}
+
+@derive(Copy)
+priv struct GoBindFrame {
+    pub node: redline_core.domain.NodeId
+    pub scope: redline_core.domain.ScopeId
+}
+
+pub fn bind_go_arena(
+    rel_path: str,
+    src: str,
+    arena: redline_core.domain.IrArena,
+    max_steps: u64,
+) -> Result<redline_core.domain.SemanticModel, redline_core.shared.Warning> {
+    let root_id = arena.root ?? redline_core.domain.NodeId { idx: 0 }
+    let model = redline_core.domain.SemanticModel.new(root_id)
+    let pkg_scope = redline_core.domain.ScopeId { idx: 0 }
+
+    // Pass 1: hoist top-level package declarations (`import`, `func`, `type`, `var`, `const`)
+    for top_ch in arena.children_of(root_id) {
+        let .Some(tn) = arena.node(top_ch) else { continue }
+        match tn.kind {
+            .ImportDecl => {
+                if arena.get_ext(top_ch) is .Some(ext) {
+                    let alias = ext.tag.clone()
+                    let mod_path = strip_quotes_go(ext.text.clone())
+                    let bind_name = if !alias.is_empty() && alias != "." && alias != "_" {
+                        alias
+                    } else {
+                        default_go_import_ident(mod_path)
+                    }
+                    if !bind_name.is_empty() && bind_name != "_" {
+                        let _ = model.declare(pkg_scope, bind_name, .Import, top_ch, .Unknown, false, .Some(mod_path))
+                    }
+                }
+            }
+            .FunctionDecl => {
+                if arena.get_ext(top_ch) is .Some(ext) && !ext.text.is_empty() && ext.text != "<func_lit>" {
+                    let exported = ext.text.byte(0) >= 'A' && ext.text.byte(0) <= 'Z'
+                    let _ = model.declare(pkg_scope, ext.text.clone(), .Function, top_ch, .Unknown, exported, .None)
+                }
+            }
+            .StructDecl | .InterfaceDecl => {
+                if arena.get_ext(top_ch) is .Some(ext) && !ext.text.is_empty() {
+                    let exported = ext.text.byte(0) >= 'A' && ext.text.byte(0) <= 'Z'
+                    let _ = model.declare(pkg_scope, ext.text.clone(), .TypeDecl, top_ch, .Named(ext.text.clone()), exported, .None)
+                }
+            }
+            .VarDecl => {
+                if arena.get_ext(top_ch) is .Some(ext) && !ext.text.is_empty() {
+                    let sk: redline_core.domain.SymbolKind = if ext.tag == "const" { .Const } else { .Var }
+                    let exported = ext.text.byte(0) >= 'A' && ext.text.byte(0) <= 'Z'
+                    for ch_p in arena.children_of(top_ch) {
+                        if arena.node(ch_p) is .Some(pn) && (pn.kind is .Param) {
+                            let _ = model.declare(pkg_scope, ext.text, sk, ch_p, .Unknown, exported, .None)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: iterative lexical scope binding over function bodies, blocks, loops, and `:=` declarations
+    let stack: Vec<GoBindFrame> = []
+    let top_children = arena.children_of(root_id)
+    let rem_top = top_children.len()
+    while rem_top > 0 {
+        rem_top -= 1
+        stack.push(GoBindFrame { node: top_children[rem_top], scope: pkg_scope })
+    }
+
+    let steps: u64 = 0
+    while (try stack.pop()) is .Ok(frame) {
+        steps += 1
+        if max_steps > 0 && steps > max_steps {
+            return .Err(redline_core.shared.Warning {
+                kind: .SemanticIncomplete
+                path: rel_path.clone()
+                message: "Go semantic binder exceeded step budget ($max_steps)"
+            })
+        }
+
+        let .Some(n) = arena.node(frame.node) else { continue }
+        let ch = arena.children_of(frame.node)
+
+        match n.kind {
+            .FunctionDecl | .MethodDecl | .ClosureExpr => {
+                let fn_scope = model.push_scope(.Function, frame.scope, frame.node)
+                // Bind receiver `(s *Store)` if method
+                if arena.get_ext(frame.node) is .Some(fext) && !fext.tag.is_empty() {
+                    let rparts = fext.tag.split(" ")
+                    if rparts.len() >= 2 {
+                        let rname = rparts[0]
+                        let rty = rparts[rparts.len() - 1].replace("*", "")
+                        if !rname.is_empty() && rname != "_" {
+                            let _ = model.declare(fn_scope, rname, .Param, frame.node, .Named(rty.clone()), false, .None)
+                            model.set_receiver_type(frame.node, .Named(rty))
+                        }
+                    }
+                }
+                // Bind parameters in `ParamList` (expanding grouped `a,b,c`)
+                for c_id in ch {
+                    if arena.node(c_id) is .Some(cn) {
+                        if cn.kind is .ParamList {
+                            for p_id in arena.children_of(c_id) {
+                                if arena.get_ext(p_id) is .Some(pext) {
+                                    let pty = if pext.text.is_empty() {
+                                        redline_core.domain.TypeRecord.Unknown
+                                    } else {
+                                        redline_core.domain.TypeRecord.Named(pext.text.clone())
+                                    }
+                                    for single_name in pext.tag.split(",") {
+                                        let nm = single_name.trim()
+                                        if !nm.is_empty() && nm != "_" {
+                                            let _ = model.declare(fn_scope, nm, .Param, p_id, pty, false, .None)
+                                        }
+                                    }
+                                }
+                            }
+                        } else if cn.kind is .Block {
+                            // Function body shares `fn_scope` with parameters in Go!
+                            let bch = arena.children_of(cn_id_or(c_id))
+                            let rem = bch.len()
+                            while rem > 0 {
+                                rem -= 1
+                                stack.push(GoBindFrame { node: bch[rem], scope: fn_scope })
+                            }
+                        }
+                    }
+                }
+            }
+            .Block | .SwitchCase => {
+                let blk_scope = model.push_scope(.Block, frame.scope, frame.node)
+                let rem = ch.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(GoBindFrame { node: ch[rem], scope: blk_scope })
+                }
+            }
+            .ForStmt => {
+                let loop_scope = model.push_scope(.Loop, frame.scope, frame.node)
+                let rem = ch.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(GoBindFrame { node: ch[rem], scope: loop_scope })
+                }
+            }
+            .VarDecl => {
+                if frame.scope == pkg_scope {
+                    // Already hoisted in Pass 1; inspect initializer RHS only
+                    if !ch.is_empty() {
+                        let last_c = ch[ch.len() - 1]
+                        if arena.node(last_c) is .Some(ln) && !(ln.kind is .Param) {
+                            stack.push(GoBindFrame { node: last_c, scope: pkg_scope })
+                        }
+                    }
+                    continue
+                }
+                // IMPORTANT (ADR-0031): In Go, `x := x + 1` evaluates the RHS in the scope BEFORE `x` takes effect!
+                let rhs_ty = redline_core.domain.TypeRecord.Unknown
+                if !ch.is_empty() {
+                    let rhs_id = ch[ch.len() - 1]
+                    if arena.node(rhs_id) is .Some(rn) && !(rn.kind is .Param) {
+                        rhs_ty = infer_go_rhs_type(src, arena, rhs_id)
+                        // Resolve RHS identifiers immediately before declaring LHS!
+                        let rhs_nodes = arena.walk_dfs(rhs_id, { _, _ => true })
+                        for rn_id in rhs_nodes {
+                            if arena.node(rn_id) is .Some(sub_n) && (sub_n.kind is .Ident) {
+                                if arena.get_ext(rn_id) is .Some(id_ext) {
+                                    let _ = model.record_ref(frame.scope, rn_id, id_ext.text, false)
+                                }
+                            }
+                        }
+                    }
+                }
+                let is_short = match arena.get_ext(frame.node) {
+                    .Some(ve) => ve.tag == "short_var"
+                    .None => false
+                }
+                let sk: redline_core.domain.SymbolKind = match arena.get_ext(frame.node) {
+                    .Some(ve) if ve.tag == "const" => .Const
+                    _ => .Var
+                }
+                for lhs_p in ch {
+                    if arena.node(lhs_p) is .Some(pn) && (pn.kind is .Param) {
+                        if arena.get_ext(lhs_p) is .Some(pe) && !pe.text.is_empty() {
+                            let s_idx = frame.scope.idx.to_u64()
+                            // In Go `:=`, if already bound in the *same* lexical scope, it reassigns that binding!
+                            if is_short && s_idx < model.scopes.len() && model.scopes[s_idx].bindings.contains(pe.text) {
+                                let _ = model.record_ref(frame.scope, lhs_p, pe.text, true)
+                            } else {
+                                let _ = model.declare(frame.scope, pe.text, sk, lhs_p, rhs_ty, false, .None)
+                                if !(rhs_ty is .Unknown) {
+                                    model.set_receiver_type(lhs_p, rhs_ty.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .AssignExpr => {
+                if ch.len() == 2 {
+                    stack.push(GoBindFrame { node: ch[1], scope: frame.scope })
+                    if arena.node(ch[0]) is .Some(ln) && (ln.kind is .Ident) {
+                        if arena.get_ext(ch[0]) is .Some(le) {
+                            let _ = model.record_ref(frame.scope, ch[0], le.text, true)
+                        }
+                    } else {
+                        stack.push(GoBindFrame { node: ch[0], scope: frame.scope })
+                    }
+                }
+            }
+            .MemberExpr => {
+                // Only resolve receiver `ch[0]`, not property identifier `ch[1]`
+                if !ch.is_empty() {
+                    stack.push(GoBindFrame { node: ch[0], scope: frame.scope })
+                }
+            }
+            .Ident => {
+                if arena.get_ext(frame.node) is .Some(ext) {
+                    let _ = model.record_ref(frame.scope, frame.node, ext.text, false)
+                }
+            }
+            _ => {
+                let rem = ch.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(GoBindFrame { node: ch[rem], scope: frame.scope })
+                }
+            }
+        }
+    }
+
+    .Ok(model)
+}
+
+priv fn cn_id_or(id: redline_core.domain.NodeId) -> redline_core.domain.NodeId { id }
+
+impl redline_core.domain.SemanticBinder for GoBinder {
+    fn lang(binder: Self) -> redline_core.shared.Lang {
+        let _ = binder
+        .Go
+    }
+
+    fn bind_arena(
+        binder: Self,
+        rel_path: str,
+        src: str,
+        arena: redline_core.domain.IrArena,
+        max_steps: u64,
+    ) -> Result<redline_core.domain.SemanticModel, redline_core.shared.Warning> {
+        let _ = binder
+        bind_go_arena(rel_path, src, arena, max_steps)
+    }
+}

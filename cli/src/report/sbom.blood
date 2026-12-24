@@ -1,0 +1,265 @@
+/// Deterministic offline SBOM exporters (`report/sbom`):
+/// - **CycloneDX 1.6** JSON (`bomFormat: "CycloneDX"`, `specVersion: "1.6"`)
+/// - **SPDX 2.3** JSON (`spdxVersion: "SPDX-2.3"`)
+namespace redline_cli.report
+
+@derive(Eq, Show, std.Json)
+pub struct CdxLicenseChoice {
+    pub id: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CdxLicenseWrap {
+    pub license: CdxLicenseChoice
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CdxToolComponent {
+    pub r#type: str
+    pub name: str
+    pub version: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CdxTools {
+    pub components: Vec<CdxToolComponent>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CdxRootComponent {
+    pub r#type: str
+    pub name: str
+    pub bom_ref: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CdxMetadata {
+    pub tools: CdxTools
+    pub component: CdxRootComponent
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CdxComponent {
+    pub r#type: str
+    pub bom_ref: str
+    pub name: str
+    pub version: str
+    pub purl: str
+    pub scope: str
+    pub licenses: Vec<CdxLicenseWrap>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CdxDependencyEdge {
+    pub r#ref: str
+    pub dependsOn: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CycloneDxBom {
+    pub bomFormat: str
+    pub specVersion: str
+    pub version: u32
+    pub metadata: CdxMetadata
+    pub components: Vec<CdxComponent>
+    pub dependencies: Vec<CdxDependencyEdge>
+}
+
+/// Renders a deterministic CycloneDX 1.6 JSON Software Bill of Materials.
+pub fn render_cyclonedx_sbom(project_name: str, deps: [redline_core.shared.Dependency]) -> str {
+    let sorted: Vec<redline_core.shared.Dependency> = []
+    for d in deps { sorted.push(d.clone()) }
+    sorted.sort_by { a, b => redline_core.shared.Dependency.cmp_canonical(a, b) }
+
+    let root_ref = "pkg:generic/$project_name"
+    let components: Vec<CdxComponent> = Vec.with_capacity(sorted.len())
+    let direct_refs: Vec<str> = []
+    let edges: Vec<CdxDependencyEdge> = []
+
+    for d in sorted {
+        let lics: Vec<CdxLicenseWrap> = if d.license.is_empty() {
+            []
+        } else {
+            [CdxLicenseWrap { license: CdxLicenseChoice { id: d.license.clone() } }]
+        }
+        if d.direct {
+            direct_refs.push(d.purl.clone())
+        }
+        components.push(CdxComponent {
+            r#type: "library"
+            bom_ref: d.purl.clone()
+            name: d.name.clone()
+            version: d.version.clone()
+            purl: d.purl.clone()
+            scope: if d.direct { "required" } else { "optional" }
+            licenses: lics
+        })
+        edges.push(CdxDependencyEdge {
+            r#ref: d.purl.clone()
+            dependsOn: []
+        })
+    }
+
+    let all_edges: Vec<CdxDependencyEdge> = [CdxDependencyEdge {
+        r#ref: root_ref.clone()
+        dependsOn: direct_refs
+    }]
+    for e in move edges { all_edges.push(move e) }
+
+    let bom = CycloneDxBom {
+        bomFormat: "CycloneDX"
+        specVersion: "1.6"
+        version: 1
+        metadata: CdxMetadata {
+            tools: CdxTools {
+                components: [CdxToolComponent {
+                    r#type: "application"
+                    name: "redline"
+                    version: redline_core.REDLINE_VERSION
+                }]
+            }
+            component: CdxRootComponent {
+                r#type: "application"
+                name: project_name.clone()
+                bom_ref: root_ref
+            }
+        }
+        components
+        dependencies: all_edges
+    }
+
+    let raw = std.json.encode(bom).replace("\"bom_ref\":", "\"bom-ref\":")
+    let pretty = (try std.json.format_pretty(raw)).unwrap_or(raw)
+    "$pretty\n"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpdxCreationInfo {
+    pub created: str
+    pub creators: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpdxExternalRef {
+    pub referenceCategory: str
+    pub referenceType: str
+    pub referenceLocator: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpdxPackage {
+    pub SPDXID: str
+    pub name: str
+    pub versionInfo: str
+    pub downloadLocation: str
+    pub filesAnalyzed: bool
+    pub licenseConcluded: str
+    pub licenseDeclared: str
+    pub externalRefs: Vec<SpdxExternalRef>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpdxRelationship {
+    pub spdxElementId: str
+    pub relationshipType: str
+    pub relatedSpdxElement: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpdxDocument {
+    pub spdxVersion: str
+    pub dataLicense: str
+    pub SPDXID: str
+    pub name: str
+    pub documentNamespace: str
+    pub creationInfo: SpdxCreationInfo
+    pub packages: Vec<SpdxPackage>
+    pub relationships: Vec<SpdxRelationship>
+}
+
+priv fn sanitize_spdx_id(idx: u64, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 24)
+    out.push_str("SPDXRef-Package-")
+    out.push_u64(idx + 1)
+    out.push_byte('-')
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-'
+        out.push_byte(if ok { b } else { '-' })
+    }
+    out.to_str() ?? "SPDXRef-Package"
+}
+
+/// Renders a deterministic SPDX 2.3 JSON Software Bill of Materials.
+pub fn render_spdx_sbom(project_name: str, deps: [redline_core.shared.Dependency]) -> str {
+    let sorted: Vec<redline_core.shared.Dependency> = []
+    for d in deps { sorted.push(d.clone()) }
+    sorted.sort_by { a, b => redline_core.shared.Dependency.cmp_canonical(a, b) }
+
+    let root_spdx = "SPDXRef-RootProject"
+    let packages: Vec<SpdxPackage> = [SpdxPackage {
+        SPDXID: root_spdx.clone()
+        name: project_name.clone()
+        versionInfo: "0.0.0"
+        downloadLocation: "NOASSERTION"
+        filesAnalyzed: false
+        licenseConcluded: "NOASSERTION"
+        licenseDeclared: "NOASSERTION"
+        externalRefs: []
+    }]
+    let relationships: Vec<SpdxRelationship> = [SpdxRelationship {
+        spdxElementId: "SPDXRef-DOCUMENT"
+        relationshipType: "DESCRIBES"
+        relatedSpdxElement: root_spdx.clone()
+    }]
+
+    for idx in 0..sorted.len() {
+        let d = sorted[idx].clone()
+        let pkg_id = sanitize_spdx_id(idx, d.name)
+        let lic: str = if d.license.is_empty() { "NOASSERTION" } else { d.license.clone() }
+        packages.push(SpdxPackage {
+            SPDXID: pkg_id.clone()
+            name: d.name
+            versionInfo: d.version
+            downloadLocation: "NOASSERTION"
+            filesAnalyzed: false
+            licenseConcluded: "NOASSERTION"
+            licenseDeclared: lic
+            externalRefs: [SpdxExternalRef {
+                referenceCategory: "PACKAGE-MANAGER"
+                referenceType: "purl"
+                referenceLocator: d.purl
+            }]
+        })
+        if d.direct {
+            relationships.push(SpdxRelationship {
+                spdxElementId: root_spdx.clone()
+                relationshipType: "DEPENDS_ON"
+                relatedSpdxElement: pkg_id
+            })
+        }
+    }
+
+    let digest_input = std.bytes.Bytes.new()
+    digest_input.push_str(project_name)
+    for p in packages { digest_input.push_str(p.SPDXID) }
+    let doc_hash = redline_core.shared.sha256_hex(digest_input.view_of())
+
+    let doc = SpdxDocument {
+        spdxVersion: "SPDX-2.3"
+        dataLicense: "CC0-1.0"
+        SPDXID: "SPDXRef-DOCUMENT"
+        name: project_name.clone()
+        documentNamespace: "https://redline.invalid/spdx/$project_name-$doc_hash"
+        creationInfo: SpdxCreationInfo {
+            created: "1970-01-01T00:00:00Z"
+            creators: ["Tool: redline-${redline_core.REDLINE_VERSION}"]
+        }
+        packages
+        relationships
+    }
+
+    let raw = std.json.encode(doc)
+    let pretty = (try std.json.format_pretty(raw)).unwrap_or(raw)
+    "$pretty\n"
+}

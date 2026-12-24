@@ -1,0 +1,14 @@
+/// Pure domain layer root (`domain` layer): strictly zero I/O, zero host services, deterministic.
+/// Enforced by `core/tests/architecture_test.blood`.
+namespace redline_core.domain
+
+/// CLI & CI process exit codes shared across Redline (`0` = pass/partial default, `1` = gate failed,
+/// `2` = operational or CLI usage error).
+pub const EXIT_OK: u8 = 0
+pub const EXIT_GATE_FAILED: u8 = 1
+pub const EXIT_ERROR: u8 = 2
+
+/// Pure sanity check proving `domain` references `shared` without performing any I/O.
+pub fn is_valid_span(span: redline_core.shared.Span) -> bool {
+    span.end >= span.start && span.line >= 1 && span.col >= 1
+}

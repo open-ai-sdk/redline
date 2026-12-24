@@ -1,0 +1,116 @@
+/// Automated architecture fitness tests enforcing zero I/O and strict downward dependencies inside
+/// `core/src/domain/` (see `docs/adr/0002-layered-architecture.md`).
+namespace redline_core.tests
+
+@derive(Eq, Show)
+pub struct ArchViolation {
+    pub file: str
+    pub line: u64
+    pub token: str
+}
+
+/// Checks one `.blood` source file's text for forbidden I/O, process, env, network, printing, FFI,
+/// or upward-layer references inside `core/src/domain/`.
+pub fn check_domain_source(file_path: str, source: str) -> Vec<ArchViolation> {
+    let forbidden: [str; 22] = [
+        "std.sys.Fs",
+        "std.sys.Net",
+        "std.sys.Dns",
+        "std.sys.Poll",
+        "std.sys.Process",
+        "std.sys.Env",
+        "std.sys.Stdio",
+        "std.sys.Tty",
+        "std.sys.Signals",
+        "std.sys.Host",
+        "std.os.",
+        "extern service",
+        "std.dbg",
+        "dbg(",
+        "http.",
+        "pg.",
+        "tls.io",
+        "redline_core.infra",
+        "redline_core.app",
+        "redline_cli",
+        "redline_server",
+        "needs {",
+    ]
+    let violations: Vec<ArchViolation> = []
+    let lines = source.lines()
+    for idx in 0..lines.len() {
+        let trimmed = lines[idx].trim()
+        if trimmed.starts_with("//") { continue }
+        let code_part: view str = match try trimmed.find("//") {
+            .Ok(pos) => trimmed[0..pos]
+            .Err(_) => trimmed
+        }
+        for tok in forbidden {
+            if code_part.contains(tok) {
+                violations.push(ArchViolation {
+                    file: file_path.clone()
+                    line: idx + 1
+                    token: tok.clone()
+                })
+            }
+        }
+    }
+    violations
+}
+
+/// Recursively collects all `.blood` files under `dir` (using an explicit iterative worklist).
+priv fn collect_blood_files(root_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stack: Vec<str> = [root_dir.clone()]
+    let files: Vec<str> = []
+    while (try stack.pop()).ok() is .Some(dir) {
+        let entries = std.sys.Fs.list(dir)?
+        for entry in entries {
+            let full = std.path.join(dir, entry.name)
+            if entry.kind is .Dir {
+                stack.push(full)
+            } else if entry.name.ends_with(".blood") {
+                files.push(full)
+            }
+        }
+    }
+    files.sort()
+    files
+}
+
+priv fn resolve_domain_dir() -> str needs { std.sys.Fs } fails { std.NotFound } {
+    if std.sys.Fs.exists("core/src/domain") ?? false {
+        "core/src/domain"
+    } else if std.sys.Fs.exists("src/domain") ?? false {
+        "src/domain"
+    } else {
+        fail std.NotFound {}
+    }
+}
+
+test "all files under core/src/domain obey strict zero-I/O architecture rules" {
+    provide { std.sys.Host } {
+        let domain_dir = resolve_domain_dir()?
+        let files = collect_blood_files(domain_dir)?
+        assert !files.is_empty()
+        for path in files {
+            let content = std.sys.Fs.read_text(path)?
+            let violations = check_domain_source(path, content)
+            assert violations.is_empty()
+        }
+    }
+}
+
+test "architecture checker detects forbidden I/O reference inserted in domain source" {
+    let bad_src = """
+namespace redline_core.domain.bad
+// std.sys.Fs in a comment is ignored
+pub fn sneaky() -> str {
+    let txt = std.sys.Fs.read_text("secret.txt") ?? ""
+    txt
+}
+"""
+    let found = check_domain_source("core/src/domain/bad.blood", bad_src)
+    assert found.len() == 1
+    assert found[0].file == "core/src/domain/bad.blood"
+    assert found[0].token == "std.sys.Fs"
+}

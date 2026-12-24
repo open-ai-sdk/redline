@@ -1,0 +1,231 @@
+/// Flat index-based Canonical IR arena (`NodeId(u32)`), O(log N) `LineIndex` byte-to-`(line, col)`
+/// resolver across `\n`, `\r\n`, and multi-byte UTF-8, `LangExt` side-table, and iterative
+/// explicit-stack `walk_dfs` / `walk_bfs` traversals (strictly zero recursion, zero I/O).
+namespace redline_core.domain
+
+/// 0-based index into an `IrArena`'s flat `nodes` vector.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct NodeId {
+    pub idx: u32
+}
+
+/// Precomputed newline byte-offset index for O(log N) `(line, col)` resolution (1-indexed).
+pub struct LineIndex {
+    pub src: str
+    pub starts: Vec<u64>
+    pub is_ascii: bool
+}
+
+pub fn LineIndex.new(src: str) -> LineIndex {
+    let starts: Vec<u64> = [0]
+    let ascii = true
+    for i in 0..src.len() {
+        let b = src.byte(i)
+        if b >= 0x80 { ascii = false }
+        if b == '\n' {
+            starts.push(i + 1)
+        }
+    }
+    LineIndex { src: src.clone(), starts, is_ascii: ascii }
+}
+
+pub fn LineIndex.line_count(idx: LineIndex) -> u32 {
+    if idx.src.is_empty() { return 0 }
+    let n = idx.starts.len()
+    if idx.src.ends_with("\n") && n > 1 {
+        (n - 1).to_u32()
+    } else {
+        n.to_u32()
+    }
+}
+
+/// Returns `(line_1based, utf8_scalar_col_1based)` for `byte_offset` in O(log L) + line UTF-8 scan.
+pub fn LineIndex.line_col(idx: LineIndex, byte_offset: u64) -> (u32, u32) {
+    let clamped = std.num.min<u64>(byte_offset, idx.src.len())
+    // Binary search for largest `row` where `starts[row] <= clamped`.
+    let lo: u64 = 0
+    let hi: u64 = idx.starts.len()
+    while lo + 1 < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if idx.starts[mid] <= clamped {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let line_start = idx.starts[lo]
+    let line_1based = (lo + 1).to_u32()
+    let byte_col = clamped - line_start
+    if idx.is_ascii || byte_col == 0 {
+        return (line_1based, (byte_col + 1).to_u32())
+    }
+    // Count UTF-8 leading scalar bytes in `[line_start..clamped)` (continuation bytes match `0b10xxxxxx`).
+    let scalars: u32 = 0
+    let p = line_start
+    while p < clamped {
+        let b = idx.src.byte(p)
+        if (b & 0xc0) != 0x80 {
+            scalars += 1
+        }
+        p += 1
+    }
+    (line_1based, scalars + 1)
+}
+
+pub fn LineIndex.span_for(idx: LineIndex, start: u64, end: u64) -> redline_core.shared.Span {
+    let s = std.num.min<u64>(start, idx.src.len())
+    let e = std.num.max<u64>(s, std.num.min<u64>(end, idx.src.len()))
+    let (sl, sc) = idx.line_col(s)
+    let (el, ec) = idx.line_col(e)
+    redline_core.shared.Span {
+        start: s
+        end: e
+        line: sl
+        col: sc
+        end_line: el
+        end_col: ec
+    }
+}
+
+/// One immutable node stored inside `IrArena.nodes`. Children live contiguously in
+/// `IrArena.child_pool[child_start .. child_start + child_len]`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct IrNode {
+    pub kind: redline_core.shared.IrKind
+    pub start: u32
+    pub end: u32
+    pub child_start: u32
+    pub child_len: u32
+    pub flags: u32
+}
+
+/// Compact language-specific metadata side-table entry keyed by `NodeId` (e.g. operator text,
+/// Go grouped parameter arity, Kotlin null-safe call flag, Rust mutability/macro name).
+@derive(Eq, Show, std.Json)
+pub struct LangExt {
+    pub tag: str
+    pub text: str
+    pub arity: u32
+}
+
+/// Flat index-based Canonical IR arena for a single source file.
+pub struct IrArena {
+    pub lang: redline_core.shared.Lang
+    pub nodes: Vec<IrNode>
+    pub child_pool: Vec<NodeId>
+    pub ext_table: Map<u32, LangExt>
+    pub root: Option<NodeId>
+}
+
+pub fn IrArena.new(lang: redline_core.shared.Lang) -> IrArena {
+    IrArena {
+        lang
+        nodes: []
+        child_pool: []
+        ext_table: Map.new()
+        root: .None
+    }
+}
+
+pub fn IrArena.len(arena: IrArena) -> u64 {
+    arena.nodes.len()
+}
+
+pub fn IrArena.alloc(
+    mut arena: IrArena,
+    kind: redline_core.shared.IrKind,
+    start: u32,
+    end: u32,
+    children: [NodeId],
+) -> NodeId {
+    let c_start = arena.child_pool.len().to_u32()
+    for ch in children {
+        arena.child_pool.push(ch)
+    }
+    let id = NodeId { idx: arena.nodes.len().to_u32() }
+    arena.nodes.push(IrNode {
+        kind
+        start
+        end: if end < start { start } else { end }
+        child_start: c_start
+        child_len: children.len().to_u32()
+        flags: 0
+    })
+    id
+}
+
+pub fn IrArena.set_root(mut arena: IrArena, root: NodeId) {
+    arena.root = .Some(root)
+}
+
+pub fn IrArena.node(arena: IrArena, id: NodeId) -> Option<IrNode> {
+    let i = id.idx.to_u64()
+    if i >= arena.nodes.len() { return .None }
+    .Some(arena.nodes[i])
+}
+
+pub fn IrArena.children_of(arena: IrArena, id: NodeId) -> Vec<NodeId> {
+    let .Some(n) = arena.node(id) else { return [] }
+    let out: Vec<NodeId> = Vec.with_capacity(n.child_len.to_u64())
+    let base = n.child_start.to_u64()
+    for off in 0..n.child_len.to_u64() {
+        out.push(arena.child_pool[base + off])
+    }
+    out
+}
+
+pub fn IrArena.set_ext(mut arena: IrArena, id: NodeId, tag: str, text: str, arity: u32) {
+    arena.ext_table.insert(id.idx, LangExt {
+        tag: tag.clone()
+        text: text.clone()
+        arity
+    })
+}
+
+pub fn IrArena.get_ext(arena: IrArena, id: NodeId) -> Option<view LangExt> {
+    arena.ext_table.get_view(id.idx)
+}
+
+/// Iterative pre-order DFS traversal using an explicit heap stack (zero recursion).
+/// `visit(id, node)` returns `true` to descend into `id`'s children or `false` to prune subtree.
+pub fn IrArena.walk_dfs(
+    arena: IrArena,
+    start: NodeId,
+    visit: (NodeId, IrNode) -> bool,
+) -> Vec<NodeId> {
+    let visited: Vec<NodeId> = []
+    if start.idx.to_u64() >= arena.nodes.len() { return visited }
+    let stack: Vec<NodeId> = [start]
+    while (try stack.pop()).ok() is .Some(curr) {
+        let .Some(n) = arena.node(curr) else { continue }
+        visited.push(curr)
+        if visit(curr, n) && n.child_len > 0 {
+            let base = n.child_start.to_u64()
+            // Push children in reverse order so leftmost child is popped first.
+            let rem = n.child_len.to_u64()
+            while rem > 0 {
+                rem -= 1
+                stack.push(arena.child_pool[base + rem])
+            }
+        }
+    }
+    visited
+}
+
+/// Iterative breadth-first traversal from `start` using a two-index explicit queue (zero recursion).
+pub fn IrArena.walk_bfs(arena: IrArena, start: NodeId) -> Vec<NodeId> {
+    if start.idx.to_u64() >= arena.nodes.len() { return [] }
+    let queue: Vec<NodeId> = [start]
+    let head: u64 = 0
+    while head < queue.len() {
+        let curr = queue[head]
+        head += 1
+        if arena.node(curr) is .Some(n) {
+            let base = n.child_start.to_u64()
+            for off in 0..n.child_len.to_u64() {
+                queue.push(arena.child_pool[base + off])
+            }
+        }
+    }
+    queue
+}

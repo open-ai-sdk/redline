@@ -1,0 +1,1483 @@
+/// Explicit-stack iterative Pratt expression & delimiter parser toolkit (`parser_kit`).
+/// Uses a bounded heap `Vec` operator/operand frame stack (ZERO call-stack recursion) so 5,000+
+/// nested parentheses, arrays, objects, or unary chains hit `ResourceGuards.max_nesting_depth`
+/// cleanly and return a structured `NestingLimitExceeded` warning instead of overflowing the stack.
+namespace redline_core.domain
+
+@derive(Copy, Eq, Show)
+priv enum ExprFrameKind {
+    GroupParen
+    CallArgs { callee: NodeId }
+    ArrayElems
+    ObjectProps
+    IndexSubscript { target: NodeId }
+    ArrowBody { params: NodeId }
+    UnaryPrefix
+    TernaryThen { cond: NodeId }
+    TernaryElse { cond: NodeId, then_id: NodeId }
+    InfixRhs { lhs: NodeId, min_bp: u8 }
+}
+
+priv struct ExprFrame {
+    pub kind: ExprFrameKind
+    pub op_text: str
+    pub start_byte: u32
+    pub saved_args: Vec<NodeId>
+}
+
+/// Returns `(left_bp, right_bp)` for binary operators (`0` if not an infix binary operator).
+pub fn infix_binding_power(op: str) -> Option<(u8, u8)> {
+    if op == "=" || op == ":=" || op == "+=" || op == "-=" || op == "*=" || op == "**=" || op == "/=" || op == "??=" || op == "<-" {
+        // Right-associative assignment / channel send
+        return .Some((2, 1))
+    }
+    if op == "||" || op == "??" || op == "?:" { return .Some((5, 6)) }
+    if op == "&&" { return .Some((7, 8)) }
+    if op == "|" { return .Some((9, 10)) }
+    if op == "^" { return .Some((11, 12)) }
+    if op == "&" { return .Some((13, 14)) }
+    if op == "==" || op == "!=" || op == "===" || op == "!==" || op == "in" || op == "instanceof" {
+        return .Some((15, 16))
+    }
+    if op == ".." || op == "..=" || op == "..<" || op == "..." {
+        return .Some((16, 17))
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" { return .Some((17, 18)) }
+    if op == "<<" || op == ">>" || op == ">>>" { return .Some((19, 20)) }
+    if op == "+" || op == "-" { return .Some((21, 22)) }
+    if op == "*" || op == "/" || op == "~/" || op == "%" { return .Some((23, 24)) }
+    if op == "**" { return .Some((26, 25)) }
+    .None
+}
+
+priv fn token_slice(src: str, tok: LexToken) -> str {
+    let s = std.num.min<u64>(tok.start.to_u64(), src.len())
+    let e = std.num.max<u64>(s, std.num.min<u64>(tok.end.to_u64(), src.len()))
+    let sub: view str = src[s..e]
+    sub.to_owned()
+}
+
+priv fn skip_trivia(tokens: [LexToken], start_idx: u64) -> u64 {
+    let idx = start_idx
+    while idx < tokens.len() && (tokens[idx].kind is .LineComment | .BlockComment) {
+        idx += 1
+    }
+    idx
+}
+
+/// Scans balanced delimiter pair `(open_txt, close_txt)` without recursion to locate matching close
+/// (used for lookahead on `(params) => ...` arrows, `{ ... }` arrow statement bodies, and `<T>(...)`).
+priv fn scan_balanced_end(
+    src: str,
+    tokens: [LexToken],
+    from_idx: u64,
+    open_txt: str,
+    close_txt: str,
+) -> Option<u64> {
+    if from_idx >= tokens.len() { return .None }
+    let depth: u32 = 0
+    let inner_braces: u32 = 0
+    let i = from_idx
+    while i < tokens.len() {
+        let tk = tokens[i]
+        if tk.kind is .Eof { return .None }
+        if !(tk.kind is .LineComment | .BlockComment) {
+            let t = token_slice(src, tk)
+            if open_txt == "<" && t == "{" {
+                inner_braces += 1
+            } else if open_txt == "<" && t == "}" {
+                if inner_braces == 0 { return .None }
+                inner_braces -= 1
+            } else if t == open_txt {
+                depth += 1
+            } else if t == close_txt {
+                if depth <= 1 {
+                    return .Some(i + 1)
+                }
+                depth -= 1
+            } else if open_txt == "<" && close_txt == ">" && t == ">>" {
+                if depth <= 2 {
+                    return .Some(i + 1)
+                }
+                depth -= 2
+            } else if open_txt == "<" && inner_braces == 0 && t == ";" {
+                return .None
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Checks whether `<...>` at `lt_idx` is a generic type-argument list immediately followed by `(`.
+priv fn try_skip_generic_call_type_args(src: str, tokens: [LexToken], lt_idx: u64) -> Option<u64> {
+    let .Some(after_gt) = scan_balanced_end(src, tokens, lt_idx, "<", ">") else {
+        return .None
+    }
+    let next_i = skip_trivia(tokens, after_gt)
+    if next_i < tokens.len() && (tokens[next_i].kind is .Punct) && token_slice(src, tokens[next_i]) == "(" {
+        return .Some(next_i)
+    }
+    .None
+}
+
+/// Checks whether `(` at `open_idx` is an arrow function parameter list `(...) =>` or `(...): T =>`.
+/// Returns `(after_close_paren, arrow_token_idx)` when matched.
+priv fn try_match_paren_arrow(src: str, tokens: [LexToken], open_idx: u64) -> Option<(u64, u64)> {
+    let .Some(after_close) = scan_balanced_end(src, tokens, open_idx, "(", ")") else {
+        return .None
+    }
+    let cur = skip_trivia(tokens, after_close)
+    if cur < tokens.len() && token_slice(src, tokens[cur]) == ":" {
+        cur += 1
+        let angle_depth: u32 = 0
+        while cur < tokens.len() && !(tokens[cur].kind is .Eof) {
+            let t = token_slice(src, tokens[cur])
+            if t == "<" { angle_depth += 1 }
+            else if t == ">" && angle_depth > 0 { angle_depth -= 1 }
+            else if angle_depth == 0 && t == "=>" { return .Some((after_close, cur)) }
+            else if angle_depth == 0 && (t == ";" || t == "{" || t == "=") { return .None }
+            cur += 1
+        }
+        return .None
+    }
+    if cur < tokens.len() && token_slice(src, tokens[cur]) == "=>" {
+        return .Some((after_close, cur))
+    }
+    .None
+}
+
+priv fn build_arrow_param_list(
+    src: str,
+    tokens: [LexToken],
+    from_idx: u64,
+    to_idx: u64,
+    start_b: u32,
+    end_b: u32,
+    mut arena: IrArena,
+) -> NodeId {
+    let params: Vec<NodeId> = []
+    let in_type = false
+    let depth: u32 = 0
+    let i = from_idx
+    while i < to_idx {
+        let tk = tokens[i]
+        if tk.kind is .LineComment | .BlockComment {
+            i += 1
+            continue
+        }
+        let t = token_slice(src, tk)
+        if t == "<" || t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ">" || t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && t == "," {
+            in_type = false
+            i += 1
+            continue
+        } else if depth == 0 && (t == ":" || t == "=") {
+            in_type = true
+            i += 1
+            continue
+        }
+        if !in_type && (tk.kind is .Ident) {
+            let pid = arena.alloc(.Param, tk.start, tk.end, [])
+            arena.set_ext(pid, "name", t, 1)
+            params.push(pid)
+        }
+        i += 1
+    }
+    arena.alloc(.ParamList, start_b, end_b, params.view_of())
+}
+
+/// Checks whether `<` at `idx` starts a JSX tag (`<Ident ...>`, `<>`, `</`) inside an expression.
+priv fn is_jsx_atom_start(src: str, tokens: [LexToken], idx: u64) -> bool {
+    if idx >= tokens.len() { return false }
+    if !((tokens[idx].kind is .Operator) && token_slice(src, tokens[idx]) == "<") { return false }
+    let n1 = skip_trivia(tokens, idx + 1)
+    if n1 >= tokens.len() { return false }
+    let t1 = token_slice(src, tokens[n1])
+    if t1 == ">" || t1 == "/" { return true }
+    if !(tokens[n1].kind is .Ident) { return false }
+    let n2 = skip_trivia(tokens, n1 + 1)
+    if n2 >= tokens.len() { return false }
+    let t2 = token_slice(src, tokens[n2])
+    if t2 == "," || t2 == "extends" || t2 == "=" { return false }
+    if t2 == ">" {
+        let n3 = skip_trivia(tokens, n2 + 1)
+        if n3 < tokens.len() && token_slice(src, tokens[n3]) == "(" {
+            return false
+        }
+    }
+    true
+}
+
+/// Scans a balanced JSX element (`<Tag ...>...</Tag>`, `<Tag />`, or `<>...</>`) iteratively,
+/// honoring `{ ... }` embedded JS blocks so `>` inside `{ a > b }` never closes a JSX tag early.
+priv fn scan_jsx_atom_end(src: str, tokens: [LexToken], start_idx: u64) -> u64 {
+    let i = skip_trivia(tokens, start_idx)
+    let tag_depth: u32 = 0
+    while i < tokens.len() && !(tokens[i].kind is .Eof) {
+        let tk = tokens[i]
+        if tk.kind is .LineComment | .BlockComment {
+            i += 1
+            continue
+        }
+        let t = token_slice(src, tk)
+        if (tk.kind is .Punct) && t == "{" {
+            i = scan_balanced_end(src, tokens, i, "{", "}") ?? (i + 1)
+            continue
+        }
+        if (tk.kind is .Operator) && t == "<" {
+            let n1 = skip_trivia(tokens, i + 1)
+            if n1 < tokens.len() && token_slice(src, tokens[n1]) == "/" {
+                let close_end = scan_balanced_end(src, tokens, i, "<", ">") ?? (n1 + 1)
+                if tag_depth <= 1 {
+                    return close_end
+                }
+                tag_depth -= 1
+                i = close_end
+                continue
+            }
+            tag_depth += 1
+            let sc = n1
+            let self_close = false
+            while sc < tokens.len() && !(tokens[sc].kind is .Eof) {
+                let stk = tokens[sc]
+                let st = token_slice(src, stk)
+                if (stk.kind is .Punct) && st == "{" {
+                    sc = scan_balanced_end(src, tokens, sc, "{", "}") ?? (sc + 1)
+                    continue
+                }
+                if st == "/" {
+                    let after_sl = skip_trivia(tokens, sc + 1)
+                    if after_sl < tokens.len() && token_slice(src, tokens[after_sl]) == ">" {
+                        self_close = true
+                        sc = after_sl + 1
+                        break
+                    }
+                }
+                if st == ">" {
+                    sc += 1
+                    break
+                }
+                sc += 1
+            }
+            if self_close {
+                if tag_depth <= 1 {
+                    return sc
+                }
+                tag_depth -= 1
+            }
+            i = sc
+            continue
+        }
+        i += 1
+    }
+    i
+}
+
+/// Scans past a TypeScript type expression after `as` or `satisfies` (`as string`, `as const`,
+/// `as Foo<Bar>[]`, `as { a: number }`, `as A | B`, `as unknown as T`).
+priv fn consume_ts_type_after_as(src: str, tokens: [LexToken], type_start_idx: u64) -> u64 {
+    let cur = skip_trivia(tokens, type_start_idx)
+    if cur >= tokens.len() { return cur }
+    let start_line = tokens[cur].line
+    // Consume leading `readonly` / `keyof` / `typeof`
+    while cur < tokens.len() && (tokens[cur].kind is .Ident) {
+        let kw = token_slice(src, tokens[cur])
+        if kw == "readonly" || kw == "keyof" || kw == "typeof" {
+            cur = skip_trivia(tokens, cur + 1)
+        } else {
+            break
+        }
+    }
+    if cur >= tokens.len() { return cur }
+    let tk = tokens[cur]
+    let t = token_slice(src, tk)
+    if (tk.kind is .Punct) && t == "{" {
+        cur = scan_balanced_end(src, tokens, cur, "{", "}") ?? (cur + 1)
+    } else if (tk.kind is .Punct) && t == "(" {
+        cur = scan_balanced_end(src, tokens, cur, "(", ")") ?? (cur + 1)
+        let after_p = skip_trivia(tokens, cur)
+        if after_p < tokens.len() && token_slice(src, tokens[after_p]) == "=>" {
+            return consume_ts_type_after_as(src, tokens, after_p + 1)
+        }
+    } else if (tk.kind is .Punct) && t == "[" {
+        cur = scan_balanced_end(src, tokens, cur, "[", "]") ?? (cur + 1)
+    } else if tk.kind is .Ident | .StringLit | .Number {
+        cur += 1
+        // Qualified type `A.B` + generic args `A<T, U>`
+        loop {
+            let nx = skip_trivia(tokens, cur)
+            if nx >= tokens.len() { break }
+            let nt = token_slice(src, tokens[nx])
+            if nt == "." && nx + 1 < tokens.len() && (tokens[skip_trivia(tokens, nx + 1)].kind is .Ident) {
+                cur = skip_trivia(tokens, nx + 1) + 1
+            } else if nt == "<" {
+                if scan_balanced_end(src, tokens, nx, "<", ">") is .Some(after_g) {
+                    cur = after_g
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    } else {
+        return cur
+    }
+
+    // Postfix array `[]` and same-line union/intersection `| T` / `& T`
+    loop {
+        let nx = skip_trivia(tokens, cur)
+        if nx >= tokens.len() { break }
+        let nt = token_slice(src, tokens[nx])
+        if (tokens[nx].kind is .Punct) && nt == "[" {
+            let close_br = skip_trivia(tokens, nx + 1)
+            if close_br < tokens.len() && token_slice(src, tokens[close_br]) == "]" {
+                cur = close_br + 1
+                continue
+            }
+        }
+        if (nt == "|" || nt == "&") && tokens[nx].line == start_line {
+            cur = consume_ts_type_after_as(src, tokens, nx + 1)
+            continue
+        }
+        break
+    }
+    cur
+}
+
+/// Advances past any object-property key prefix (`key:`, `"key":`, `[k]:`, `...`, or method shorthand `fn() {}`)
+/// at the start of an `ObjectProps` member so the state machine lands directly on the value expression.
+priv fn advance_object_member_prefix(
+    src: str,
+    tokens: [LexToken],
+    from_idx: u64,
+    mut arena: IrArena,
+    mut saved: Vec<NodeId>,
+) -> u64 {
+    let cur = skip_trivia(tokens, from_idx)
+    if cur >= tokens.len() { return cur }
+    let tk = tokens[cur]
+    let t = token_slice(src, tk)
+    if t == "..." || t == ".." {
+        let nx = skip_trivia(tokens, cur + 1)
+        if nx < tokens.len() && token_slice(src, tokens[nx]) == "}" {
+            return nx
+        }
+        return nx
+    }
+    // Computed property `[expr]: val`
+    if (tk.kind is .Punct) && t == "[" {
+        if scan_balanced_end(src, tokens, cur, "[", "]") is .Some(after_br) {
+            let colon_i = skip_trivia(tokens, after_br)
+            if colon_i < tokens.len() && token_slice(src, tokens[colon_i]) == ":" {
+                return skip_trivia(tokens, colon_i + 1)
+            }
+        }
+    }
+    // Optional `async` / `get` / `set` modifier before method shorthand
+    let m_cur = if (tk.kind is .Ident) && (t == "async" || t == "get" || t == "set") {
+        let nx = skip_trivia(tokens, cur + 1)
+        if nx < tokens.len() && token_slice(src, tokens[nx]) != ":" && token_slice(src, tokens[nx]) != "," && token_slice(src, tokens[nx]) != "}" {
+            nx
+        } else {
+            cur
+        }
+    } else {
+        cur
+    }
+    let mtk = tokens[m_cur]
+    let mt = token_slice(src, mtk)
+    if mtk.kind is .Ident | .StringLit | .Number {
+        let next_i = skip_trivia(tokens, m_cur + 1)
+        if next_i < tokens.len() {
+            let next_t = token_slice(src, tokens[next_i])
+            if next_t == ":" {
+                let kid = arena.alloc(.Ident, mtk.start, mtk.end, [])
+                arena.set_ext(kid, "prop_key", mt, 0)
+                saved.push(kid)
+                return skip_trivia(tokens, next_i + 1)
+            }
+            // Object method shorthand `foo(a, b): Ret { ... }`
+            let paren_i = if next_t == "<" {
+                scan_balanced_end(src, tokens, next_i, "<", ">") ?? next_i
+            } else {
+                next_i
+            }
+            let p_i = skip_trivia(tokens, paren_i)
+            if p_i < tokens.len() && token_slice(src, tokens[p_i]) == "(" {
+                if scan_balanced_end(src, tokens, p_i, "(", ")") is .Some(after_p) {
+                    let b_i = skip_trivia(tokens, after_p)
+                    let brace_i = if b_i < tokens.len() && token_slice(src, tokens[b_i]) == ":" {
+                        skip_trivia(tokens, consume_ts_type_after_as(src, tokens, b_i + 1))
+                    } else {
+                        b_i
+                    }
+                    if brace_i < tokens.len() && token_slice(src, tokens[brace_i]) == "{" {
+                        let after_m = scan_balanced_end(src, tokens, brace_i, "{", "}") ?? (brace_i + 1)
+                        let end_b = if after_m > 0 && after_m <= tokens.len() { tokens[after_m - 1].end } else { mtk.end }
+                        let mid = arena.alloc(.MethodDecl, tk.start, end_b, [])
+                        arena.set_ext(mid, "method", mt, 0)
+                        saved.push(mid)
+                        let comma_i = skip_trivia(tokens, after_m)
+                        if comma_i < tokens.len() && token_slice(src, tokens[comma_i]) == "," {
+                            let next_prop = skip_trivia(tokens, comma_i + 1)
+                            if next_prop < tokens.len() && token_slice(src, tokens[next_prop]) != "}" {
+                                return advance_object_member_prefix(src, tokens, next_prop, mut arena, mut saved)
+                            }
+                            return next_prop
+                        }
+                        return comma_i
+                    }
+                }
+            }
+        }
+    }
+    cur
+}
+
+/// Scans a Rust closure parameter list `|a, b: T|` starting at opening `|` (`open_bar_idx`),
+/// returning `(after_close_bar_idx, body_start_idx)` (skipping optional `-> RetType` before `{`).
+priv fn scan_rust_closure_header(src: str, tokens: [LexToken], open_bar_idx: u64) -> Option<(u64, u64)> {
+    let i = skip_trivia(tokens, open_bar_idx + 1)
+    let depth: u32 = 0
+    while i < tokens.len() && !(tokens[i].kind is .Eof) {
+        let tk = tokens[i]
+        if !(tk.kind is .LineComment | .BlockComment) {
+            let t = token_slice(src, tk)
+            if depth == 0 && t == "|" {
+                let after_bar = i + 1
+                let body_i = skip_rust_closure_ret_type(src, tokens, after_bar)
+                return .Some((after_bar, body_i))
+            }
+            if t == "(" || t == "[" || t == "{" || t == "<" { depth += 1 }
+            else if (t == ")" || t == "]" || t == "}" || t == ">") && depth > 0 { depth -= 1 }
+            else if depth == 0 && t == ";" { return .None }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn skip_rust_closure_ret_type(src: str, tokens: [LexToken], after_params_idx: u64) -> u64 {
+    let cur = skip_trivia(tokens, after_params_idx)
+    if cur < tokens.len() && token_slice(src, tokens[cur]) == "->" {
+        let scan = skip_trivia(tokens, cur + 1)
+        let d: u32 = 0
+        while scan < tokens.len() && !(tokens[scan].kind is .Eof) {
+            let t = token_slice(src, tokens[scan])
+            if d == 0 && t == "{" { return scan }
+            if t == "<" || t == "(" || t == "[" { d += 1 }
+            else if (t == ">" || t == ")" || t == "]") && d > 0 { d -= 1 }
+            else if d == 0 && (t == ";" || t == ",") { break }
+            scan += 1
+        }
+    }
+    cur
+}
+
+/// Scans past a Rust block-bearing expression (`if ... { ... } [else ...]`, `match ... { ... }`,
+/// `loop { ... }`, `while ... { ... }`, `for ... { ... }`, `unsafe { ... }`, `const { ... }`).
+priv fn scan_rust_block_expr_end(src: str, tokens: [LexToken], kw_idx: u64) -> Option<u64> {
+    let cur = skip_trivia(tokens, kw_idx)
+    if cur >= tokens.len() { return .None }
+    let kw = token_slice(src, tokens[cur])
+    let scan = skip_trivia(tokens, cur + 1)
+    let p_depth: u32 = 0
+    let prev_ident: str = ""
+    while scan < tokens.len() && !(tokens[scan].kind is .Eof) {
+        let tk = tokens[scan]
+        if !(tk.kind is .LineComment | .BlockComment) {
+            let t = token_slice(src, tk)
+            let is_struct_brace = t == "{" && !prev_ident.is_empty() && ((prev_ident.byte(0) >= 'A' && prev_ident.byte(0) <= 'Z') || prev_ident == "Self")
+            if p_depth == 0 && is_struct_brace {
+                if scan_balanced_end(src, tokens, scan, "{", "}") is .Some(after_sb) {
+                    prev_ident = ""
+                    scan = after_sb
+                    continue
+                }
+            }
+            if p_depth == 0 && t == "{" {
+                let .Some(after_b) = scan_balanced_end(src, tokens, scan, "{", "}") else {
+                    return .None
+                }
+                if kw == "if" {
+                    let nx = skip_trivia(tokens, after_b)
+                    if nx < tokens.len() && token_slice(src, tokens[nx]) == "else" {
+                        let after_else = skip_trivia(tokens, nx + 1)
+                        if after_else < tokens.len() && token_slice(src, tokens[after_else]) == "if" {
+                            return scan_rust_block_expr_end(src, tokens, after_else)
+                        }
+                        if after_else < tokens.len() && token_slice(src, tokens[after_else]) == "{" {
+                            return scan_balanced_end(src, tokens, after_else, "{", "}")
+                        }
+                    }
+                }
+                return .Some(after_b)
+            }
+            if p_depth == 0 && t == ";" { return .None }
+            if t == "(" || t == "[" { p_depth += 1 }
+            else if (t == ")" || t == "]") && p_depth > 0 { p_depth -= 1 }
+            prev_ident = if tk.kind is .Ident { t } else { "" }
+        }
+        scan += 1
+    }
+    .None
+}
+
+/// Returns true if `lhs` in Rust can precede a struct literal `{ ... }` or macro `{ ... }` body
+/// (`Foo { ... }`, `NewCode::Changes { ... }`, `Self { ... }`, or `proptest! { ... }`), never matching
+/// lowercase variable/call expressions in `if cond {` or `match expr {`!
+priv fn is_rust_struct_or_macro_brace_lhs(arena: IrArena, lhs: NodeId) -> bool {
+    let .Some(n) = arena.node(lhs) else { return false }
+    if n.kind is .UnaryExpr {
+        if arena.get_ext(lhs) is .Some(ue) && ue.tag == "postfix" && ue.text == "!" {
+            return true
+        }
+        return false
+    }
+    if n.kind is .Ident {
+        if arena.get_ext(lhs) is .Some(ie) && !ie.text.is_empty() {
+            let b0 = ie.text.byte(0)
+            return (b0 >= 'A' && b0 <= 'Z') || ie.text == "Self"
+        }
+        return false
+    }
+    if n.kind is .MemberExpr {
+        if arena.get_ext(lhs) is .Some(me) && me.text == "::" {
+            let ch = arena.children_of(lhs)
+            if ch.len() == 2 {
+                return is_rust_struct_or_macro_brace_lhs(arena, ch[1])
+            }
+        }
+    }
+    false
+}
+
+/// Parses an expression starting at `start_idx` in `tokens` into `arena` using an iterative
+/// explicit heap state machine (`NeedAtom` <-> `HaveExpr`), returning `(expr_node_id, next_idx)`
+/// or a `Warning` (`NestingLimitExceeded` / `DeadlineExceeded`).
+pub fn parse_pratt_expr(
+    src: str,
+    tokens: [LexToken],
+    start_idx: u64,
+    mut arena: IrArena,
+    mut budget: AnalysisBudget,
+) -> Result<(NodeId, u64), redline_core.shared.Warning> {
+    let frames: Vec<ExprFrame> = []
+    let idx = skip_trivia(tokens, start_idx)
+    let curr_expr: Option<NodeId> = .None
+
+    loop {
+        if budget.tick() is .Some(w) {
+            return .Err(w)
+        }
+        idx = skip_trivia(tokens, idx)
+        let tok: LexToken = if idx < tokens.len() {
+            tokens[idx]
+        } else {
+            LexToken { kind: .Eof, start: src.len().to_u32(), end: src.len().to_u32(), line: 1, col: 1, hash: 0 }
+        }
+        let text = token_slice(src, tok)
+
+        if curr_expr is .None {
+            // Empty / trailing-comma close for `foo()`, `[...]`, `{...}`:
+            if (tok.kind is .Punct) && !frames.is_empty() {
+                let top_idx = frames.len() - 1
+                if text == ")" {
+                    if frames[top_idx].kind is .CallArgs { callee } {
+                        let all_ch: Vec<NodeId> = [callee]
+                        for a in frames[top_idx].saved_args { all_ch.push(a) }
+                        let ac = frames[top_idx].saved_args.len().to_u32()
+                        frames.truncate(top_idx)
+                        budget.leave_nesting()
+                        let cst: u32 = match arena.node(callee) { .Some(cn) => cn.start, .None => tok.start }
+                        let call_id = arena.alloc(.CallExpr, cst, tok.end, all_ch.view_of())
+                        arena.set_ext(call_id, "args", "", ac)
+                        curr_expr = .Some(call_id)
+                        idx += 1
+                        continue
+                    }
+                    if frames[top_idx].kind is .GroupParen {
+                        let items = frames[top_idx].saved_args.clone()
+                        let st = frames[top_idx].start_byte
+                        frames.truncate(top_idx)
+                        budget.leave_nesting()
+                        let tup_id = arena.alloc(.Block, st, tok.end, items.view_of())
+                        arena.set_ext(tup_id, "tuple_literal", "", items.len().to_u32())
+                        curr_expr = .Some(tup_id)
+                        idx += 1
+                        continue
+                    }
+                }
+                if text == "]" && (frames[top_idx].kind is .ArrayElems) {
+                    let items = frames[top_idx].saved_args.clone()
+                    let st = frames[top_idx].start_byte
+                    frames.truncate(top_idx)
+                    budget.leave_nesting()
+                    let arr_id = arena.alloc(.Block, st, tok.end, items.view_of())
+                    arena.set_ext(arr_id, "array_literal", "", items.len().to_u32())
+                    curr_expr = .Some(arr_id)
+                    idx += 1
+                    continue
+                }
+                if text == "]" && (frames[top_idx].kind is .IndexSubscript { .. }) {
+                    let .IndexSubscript { target } = frames[top_idx].kind else { break }
+                    let saved_ch = frames[top_idx].saved_args.clone()
+                    frames.truncate(top_idx)
+                    budget.leave_nesting()
+                    let st: u32 = match arena.node(target) { .Some(n) => n.start, .None => tok.start }
+                    let ch: Vec<NodeId> = [target]
+                    for sc in saved_ch { ch.push(sc) }
+                    let sub_id = arena.alloc(.IndexExpr, st, tok.end, ch.view_of())
+                    curr_expr = .Some(sub_id)
+                    idx += 1
+                    continue
+                }
+                if text == "}" && (frames[top_idx].kind is .ObjectProps) {
+                    let items = frames[top_idx].saved_args.clone()
+                    let st = frames[top_idx].start_byte
+                    frames.truncate(top_idx)
+                    budget.leave_nesting()
+                    let obj_id = arena.alloc(.Block, st, tok.end, items.view_of())
+                    arena.set_ext(obj_id, "object_literal", "", items.len().to_u32())
+                    curr_expr = .Some(obj_id)
+                    idx += 1
+                    continue
+                }
+            }
+
+            // Arrow statement block body `=> { ... }` when top of stack is `ArrowBody`!
+            if (tok.kind is .Punct) && text == "{" && !frames.is_empty() && (frames[frames.len() - 1].kind is .ArrowBody { .. }) {
+                let top_idx = frames.len() - 1
+                let .ArrowBody { params } = frames[top_idx].kind else { break }
+                let st = frames[top_idx].start_byte
+                frames.truncate(top_idx)
+                budget.leave_nesting()
+                let after_brace = scan_balanced_end(src, tokens, idx, "{", "}") ?? (idx + 1)
+                let end_b = if after_brace > 0 && after_brace <= tokens.len() { tokens[after_brace - 1].end } else { tok.end }
+                let blk_id = arena.alloc(.Block, tok.start, end_b, [])
+                let ch: [NodeId; 2] = [params, blk_id]
+                let clos_id = arena.alloc(.ClosureExpr, st, end_b, ch)
+                curr_expr = .Some(clos_id)
+                idx = after_brace
+                continue
+            }
+
+            // Generic arrow function `<T>(x: T) => ...` or `<K,>(keys: K[]) => ...`
+            if (tok.kind is .Operator) && text == "<" {
+                if scan_balanced_end(src, tokens, idx, "<", ">") is .Some(after_gt) {
+                    let paren_i = skip_trivia(tokens, after_gt)
+                    if paren_i < tokens.len() && token_slice(src, tokens[paren_i]) == "(" {
+                        if try_match_paren_arrow(src, tokens, paren_i).is_some() {
+                            idx = paren_i
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // Rust `<Type as Trait>::assoc` qualified path root
+            if (arena.lang is .Rust) && (tok.kind is .Operator) && text == "<" {
+                if scan_balanced_end(src, tokens, idx, "<", ">") is .Some(after_gt) {
+                    let dc = skip_trivia(tokens, after_gt)
+                    if dc < tokens.len() && token_slice(src, tokens[dc]) == "::" {
+                        let end_b = if after_gt > 0 { tokens[after_gt - 1].end } else { tok.end }
+                        let qid = arena.alloc(.TypeAnnotation, tok.start, end_b, [])
+                        curr_expr = .Some(qid)
+                        idx = after_gt
+                        continue
+                    }
+                }
+            }
+
+            // JSX element atom `<Tag ...>...</Tag>`, `<Tag />`, or `<>...</>` inside TS/JS expressions!
+            if (arena.lang is .TS | .JS) && is_jsx_atom_start(src, tokens, idx) {
+                let after_jsx = scan_jsx_atom_end(src, tokens, idx)
+                let end_b = if after_jsx > idx && after_jsx <= tokens.len() {
+                    tokens[after_jsx - 1].end
+                } else {
+                    tok.end
+                }
+                let jid = arena.alloc(.JsxElement, tok.start, end_b, [])
+                curr_expr = .Some(jid)
+                idx = after_jsx
+                continue
+            }
+
+            // Parenthesized arrow `(a, b) => ...` OR grouped expression `(expr)`
+            if tok.kind is .Punct && text == "(" {
+                if try_match_paren_arrow(src, tokens, idx) is .Some((after_close, arrow_idx)) {
+                    if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                    let close_end_b = if after_close > 0 { tokens[after_close - 1].end } else { tok.end }
+                    let plist = build_arrow_param_list(
+                        src,
+                        tokens,
+                        idx + 1,
+                        if after_close > 0 { after_close - 1 } else { idx + 1 },
+                        tok.start,
+                        close_end_b,
+                        mut arena,
+                    )
+                    frames.push(ExprFrame {
+                        kind: .ArrowBody { params: plist }
+                        op_text: "=>"
+                        start_byte: tok.start
+                        saved_args: []
+                    })
+                    idx = arrow_idx + 1
+                    continue
+                }
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                frames.push(ExprFrame {
+                    kind: .GroupParen
+                    op_text: "("
+                    start_byte: tok.start
+                    saved_args: []
+                })
+                idx += 1
+                continue
+            }
+
+            // Array literal `[a, b, ...]`
+            if tok.kind is .Punct && text == "[" {
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                frames.push(ExprFrame {
+                    kind: .ArrayElems
+                    op_text: "["
+                    start_byte: tok.start
+                    saved_args: []
+                })
+                idx += 1
+                continue
+            }
+
+            // Object literal `{ k: v, ... }`
+            if tok.kind is .Punct && text == "{" {
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                let saved: Vec<NodeId> = []
+                let next_member = skip_trivia(tokens, idx + 1)
+                let after_key = if next_member < tokens.len() && token_slice(src, tokens[next_member]) != "}" {
+                    advance_object_member_prefix(src, tokens, next_member, mut arena, mut saved)
+                } else {
+                    next_member
+                }
+                frames.push(ExprFrame {
+                    kind: .ObjectProps
+                    op_text: "{"
+                    start_byte: tok.start
+                    saved_args: saved
+                })
+                idx = after_key
+                continue
+            }
+
+            // Rust closures (`|| body`, `|a, b| body`) and prefix/full ranges (`..`, `..end`, `..=end`)
+            if (arena.lang is .Rust) && (tok.kind is .Operator) && (text == "||" || text == "|") {
+                if text == "||" {
+                    if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                    let plist = arena.alloc(.ParamList, tok.start, tok.end, [])
+                    let body_i = skip_rust_closure_ret_type(src, tokens, idx + 1)
+                    frames.push(ExprFrame {
+                        kind: .ArrowBody { params: plist }
+                        op_text: "||"
+                        start_byte: tok.start
+                        saved_args: []
+                    })
+                    idx = body_i
+                    continue
+                }
+                if scan_rust_closure_header(src, tokens, idx) is .Some((after_bar, body_i)) {
+                    if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                    let close_b = if after_bar > 0 { tokens[after_bar - 1].end } else { tok.end }
+                    let plist = build_arrow_param_list(
+                        src,
+                        tokens,
+                        idx + 1,
+                        if after_bar > 0 { after_bar - 1 } else { idx + 1 },
+                        tok.start,
+                        close_b,
+                        mut arena,
+                    )
+                    frames.push(ExprFrame {
+                        kind: .ArrowBody { params: plist }
+                        op_text: "|"
+                        start_byte: tok.start
+                        saved_args: []
+                    })
+                    idx = body_i
+                    continue
+                }
+            }
+
+            if (tok.kind is .Operator) && (text == ".." || text == "..=" || text == "..<") {
+                let nx = skip_trivia(tokens, idx + 1)
+                let is_bare_range = if nx >= tokens.len() || (tokens[nx].kind is .Eof) {
+                    true
+                } else {
+                    let nt = token_slice(src, tokens[nx])
+                    (tokens[nx].kind is .Punct) && (nt == "]" || nt == ")" || nt == "}" || nt == "," || nt == ";")
+                }
+                if is_bare_range {
+                    let rid = arena.alloc(.Ident, tok.start, tok.end, [])
+                    arena.set_ext(rid, "range", text, 0)
+                    curr_expr = .Some(rid)
+                    idx += 1
+                    continue
+                }
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                frames.push(ExprFrame {
+                    kind: .UnaryPrefix
+                    op_text: text
+                    start_byte: tok.start
+                    saved_args: []
+                })
+                idx += 1
+                continue
+            }
+
+            // Prefix operators (`!`, `-`, `+`, `~`, `...`, `&`, `&&`, `*`, `**`, `<-`, `::`) and language-gated prefix keyword operators
+            let is_js_prefix_kw = (arena.lang is .TS | .JS) && (text == "typeof" || text == "void" || text == "delete" || text == "new")
+            let is_dart_new_kw = (arena.lang is .Dart) && (text == "new" || text == "const")
+            let is_await_prefix_kw = !(arena.lang is .Rust) && text == "await"
+            let is_swift_try_kw = (arena.lang is .Swift) && text == "try"
+            if ((tok.kind is .Operator) && (text == "!" || text == "-" || text == "+" || text == "~" || text == "..." || text == "&" || text == "&&" || text == "*" || text == "**" || text == "<-" || text == "::"))
+                || ((tok.kind is .Ident) && (is_js_prefix_kw || is_dart_new_kw || is_await_prefix_kw || is_swift_try_kw)) {
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                let next_after_op = idx + 1
+                // Rust `&mut expr` / `&&mut expr` or Swift `try? expr` / `try! expr`
+                let step_to: u64 = if (text == "&" || text == "&&") && (arena.lang is .Rust) {
+                    let nm = skip_trivia(tokens, next_after_op)
+                    if nm < tokens.len() && token_slice(src, tokens[nm]) == "mut" { nm + 1 } else { next_after_op }
+                } else if text == "try" && (arena.lang is .Swift) {
+                    let nm = skip_trivia(tokens, next_after_op)
+                    if nm < tokens.len() && (token_slice(src, tokens[nm]) == "?" || token_slice(src, tokens[nm]) == "!") { nm + 1 } else { next_after_op }
+                } else {
+                    next_after_op
+                }
+                frames.push(ExprFrame {
+                    kind: .UnaryPrefix
+                    op_text: text
+                    start_byte: tok.start
+                    saved_args: []
+                })
+                idx = step_to
+                continue
+            }
+
+            if tok.kind is .Ident {
+                // Rust `move |...|` closure prefix, block expressions (`if`, `match`, `loop`, `while`, `for`, `unsafe`, `const`), and jump expressions (`return`, `break`, `continue`)
+                if arena.lang is .Rust {
+                    if text == "move" {
+                        let nm = skip_trivia(tokens, idx + 1)
+                        if nm < tokens.len() {
+                            let nmt = token_slice(src, tokens[nm])
+                            if nmt == "|" || nmt == "||" || nmt == "{" {
+                                idx = nm
+                                continue
+                            }
+                        }
+                    }
+                    if text == "if" || text == "match" || text == "loop" || text == "while" || text == "for" || text == "unsafe" || text == "const" {
+                        if scan_rust_block_expr_end(src, tokens, idx) is .Some(after_blk) {
+                            let end_b = if after_blk > 0 && after_blk <= tokens.len() { tokens[after_blk - 1].end } else { tok.end }
+                            let bid = arena.alloc(.Block, tok.start, end_b, [])
+                            arena.set_ext(bid, "rust_expr", text, 0)
+                            curr_expr = .Some(bid)
+                            idx = after_blk
+                            continue
+                        }
+                    }
+                    if text == "return" || text == "break" || text == "continue" {
+                        let nx = skip_trivia(tokens, idx + 1)
+                        let has_val = if nx >= tokens.len() || (tokens[nx].kind is .Eof) {
+                            false
+                        } else {
+                            let nt = token_slice(src, tokens[nx])
+                            !((tokens[nx].kind is .Punct) && (nt == ";" || nt == "," || nt == ")" || nt == "}" || nt == "]"))
+                        }
+                        if has_val {
+                            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                            frames.push(ExprFrame {
+                                kind: .UnaryPrefix
+                                op_text: text
+                                start_byte: tok.start
+                                saved_args: []
+                            })
+                            idx = nx
+                            continue
+                        }
+                        let jid = arena.alloc(.ReturnStmt, tok.start, tok.end, [])
+                        curr_expr = .Some(jid)
+                        idx += 1
+                        continue
+                    }
+                }
+
+                // `function [name](...) { ... }` expression
+                if text == "function" {
+                    let f_cur = skip_trivia(tokens, idx + 1)
+                    if f_cur < tokens.len() && token_slice(src, tokens[f_cur]) == "*" {
+                        f_cur = skip_trivia(tokens, f_cur + 1)
+                    }
+                    if f_cur < tokens.len() && (tokens[f_cur].kind is .Ident) {
+                        f_cur = skip_trivia(tokens, f_cur + 1)
+                    }
+                    if f_cur < tokens.len() && token_slice(src, tokens[f_cur]) == "<" {
+                        f_cur = scan_balanced_end(src, tokens, f_cur, "<", ">") ?? f_cur
+                        f_cur = skip_trivia(tokens, f_cur)
+                    }
+                    if f_cur < tokens.len() && token_slice(src, tokens[f_cur]) == "(" {
+                        let after_p = scan_balanced_end(src, tokens, f_cur, "(", ")") ?? (f_cur + 1)
+                        let b_cur = skip_trivia(tokens, after_p)
+                        let brace_i = if b_cur < tokens.len() && token_slice(src, tokens[b_cur]) == ":" {
+                            skip_trivia(tokens, consume_ts_type_after_as(src, tokens, b_cur + 1))
+                        } else {
+                            b_cur
+                        }
+                        if brace_i < tokens.len() && token_slice(src, tokens[brace_i]) == "{" {
+                            let after_b = scan_balanced_end(src, tokens, brace_i, "{", "}") ?? (brace_i + 1)
+                            let end_b = if after_b > 0 && after_b <= tokens.len() { tokens[after_b - 1].end } else { tok.end }
+                            let cid = arena.alloc(.ClosureExpr, tok.start, end_b, [])
+                            curr_expr = .Some(cid)
+                            idx = after_b
+                            continue
+                        }
+                    }
+                }
+                // Single-param arrow `x => ...` or `async (a) => ...` / `async function(...)`
+                if text == "async" {
+                    let after_async = skip_trivia(tokens, idx + 1)
+                    if after_async < tokens.len() {
+                        let next_txt = token_slice(src, tokens[after_async])
+                        if next_txt == "(" || (tokens[after_async].kind is .Ident) {
+                            idx = after_async
+                            continue
+                        }
+                    }
+                }
+                let next_i = skip_trivia(tokens, idx + 1)
+                // Skip Swift labeled call-argument prefixes (`db: db, sql: q`) so argument arity & values stay exact!
+                if (arena.lang is .Swift) && !frames.is_empty() && (frames[frames.len() - 1].kind is .CallArgs { .. }) {
+                    if next_i < tokens.len() && (tokens[next_i].kind is .Operator) && token_slice(src, tokens[next_i]) == ":" {
+                        idx = next_i + 1
+                        continue
+                    }
+                }
+                if next_i < tokens.len() && token_slice(src, tokens[next_i]) == "=>" {
+                    if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                    let pid = arena.alloc(.Param, tok.start, tok.end, [])
+                    arena.set_ext(pid, "name", text, 1)
+                    let pch: [NodeId; 1] = [pid]
+                    let plist = arena.alloc(.ParamList, tok.start, tok.end, pch)
+                    frames.push(ExprFrame {
+                        kind: .ArrowBody { params: plist }
+                        op_text: "=>"
+                        start_byte: tok.start
+                        saved_args: []
+                    })
+                    idx = next_i + 1
+                    continue
+                }
+
+                let kind: redline_core.shared.IrKind = if text == "true" || text == "false" {
+                    .LiteralBool
+                } else if text == "null" || text == "nil" || text == "None" {
+                    .LiteralNull
+                } else {
+                    .Ident
+                }
+                let nid = arena.alloc(kind, tok.start, tok.end, [])
+                arena.set_ext(nid, "lexeme", text, 0)
+                curr_expr = .Some(nid)
+                idx += 1
+                continue
+            }
+            if tok.kind is .Number {
+                let nid = arena.alloc(.LiteralNumber, tok.start, tok.end, [])
+                arena.set_ext(nid, "lexeme", text, 0)
+                curr_expr = .Some(nid)
+                idx += 1
+                continue
+            }
+            if tok.kind is .StringLit | .TemplateLit {
+                let k: redline_core.shared.IrKind = if tok.kind is .TemplateLit { .TemplateString } else { .LiteralString }
+                let nid = arena.alloc(k, tok.start, tok.end, [])
+                arena.set_ext(nid, "lexeme", text, 0)
+                curr_expr = .Some(nid)
+                idx += 1
+                continue
+            }
+
+            // Error recovery: emit an `ErrorNode` rather than panicking.
+            let err_id = arena.alloc(.ErrorNode, tok.start, tok.end, [])
+            arena.set_ext(err_id, "unexpected", text, 0)
+            curr_expr = .Some(err_id)
+            if !(tok.kind is .Eof | .Punct) {
+                idx += 1
+            }
+            continue
+        }
+
+        // Phase B (`HaveExpr`): inspect postfix (`.member`, `<T>(...)`, `(...)`, `[...]`, `++`/`--`),
+        // ternary `? :`, infix operators, or reduce stack frames.
+        let .Some(lhs) = curr_expr else { break }
+
+        // Postfix member access `.ident` / `?.ident` / `::ident` AND Rust `.await` / tuple `.0` AND optional index/call `?.[i]` / `?.(...)`
+        if tok.kind is .Operator && (text == "." || text == "?." || text == "::") {
+            let next_i = skip_trivia(tokens, idx + 1)
+            if next_i < tokens.len() {
+                let next_tok = tokens[next_i]
+                let next_txt = token_slice(src, next_tok)
+                if next_tok.kind is .Ident | .Number {
+                    let prop_id = arena.alloc(.Ident, next_tok.start, next_tok.end, [])
+                    arena.set_ext(prop_id, "lexeme", next_txt, 0)
+                    let lhs_start: u32 = match arena.node(lhs) {
+                        .Some(n) => n.start
+                        .None => tok.start
+                    }
+                    let children: [NodeId; 2] = [lhs, prop_id]
+                    let mem_id = arena.alloc(.MemberExpr, lhs_start, next_tok.end, children)
+                    arena.set_ext(mem_id, "op", text, 0)
+                    curr_expr = .Some(mem_id)
+                    idx = next_i + 1
+                    continue
+                }
+                if text == "::" && next_txt == "<" {
+                    // Rust turbofish `foo::<i64>(...)` / `s.parse::<u64>()`
+                    if scan_balanced_end(src, tokens, next_i, "<", ">") is .Some(after_tf) {
+                        idx = after_tf
+                        continue
+                    }
+                }
+                if text == "?." && (next_tok.kind is .Punct) && (next_txt == "[" || next_txt == "(") {
+                    idx = next_i
+                    continue
+                }
+            }
+        }
+
+        // Postfix generic call type arguments `foo<string, number>(...)`
+        if (tok.kind is .Operator) && text == "<" {
+            if try_skip_generic_call_type_args(src, tokens, idx) is .Some(paren_idx) {
+                idx = paren_idx
+                continue
+            }
+        }
+
+        // Postfix Rust macro invocation `macro!(...)`, `macro![...]`, `macro!{...}` (MUST precede
+        // normal `(` / `[` call/index handling so macro DSL tokens like `tracing::debug!(?args, %p)`
+        // never emit false `ErrorNode`s, while still attaching string/ident args for rule & taint checks!)
+        if (arena.lang is .Rust) && (tok.kind is .Punct) && (text == "(" || text == "[" || text == "{") {
+            let is_macro_bang = match arena.node(lhs) {
+                .Some(ln) => (ln.kind is .UnaryExpr) && (match arena.get_ext(lhs) { .Some(ue) => ue.tag == "postfix" && ue.text == "!", .None => false })
+                .None => false
+            }
+            if is_macro_bang {
+                let close_d = if text == "(" { ")" } else if text == "[" { "]" } else { "}" }
+                if scan_balanced_end(src, tokens, idx, text, close_d) is .Some(after_mac) {
+                    let mac_ch: Vec<NodeId> = [lhs]
+                    let mi = idx + 1
+                    let mlimit = if after_mac > 0 { after_mac - 1 } else { idx }
+                    while mi < mlimit {
+                        let mtk = tokens[mi]
+                        if mtk.kind is .StringLit | .TemplateLit {
+                            let mk: redline_core.shared.IrKind = if mtk.kind is .TemplateLit { .TemplateString } else { .LiteralString }
+                            let msid = arena.alloc(mk, mtk.start, mtk.end, [])
+                            arena.set_ext(msid, "lexeme", token_slice(src, mtk), 0)
+                            mac_ch.push(msid)
+                        } else if mtk.kind is .Ident {
+                            let miid = arena.alloc(.Ident, mtk.start, mtk.end, [])
+                            arena.set_ext(miid, "lexeme", token_slice(src, mtk), 0)
+                            mac_ch.push(miid)
+                        }
+                        mi += 1
+                    }
+                    let st: u32 = match arena.node(lhs) { .Some(n) => n.start, .None => tok.start }
+                    let end_b = if after_mac > 0 && after_mac <= tokens.len() { tokens[after_mac - 1].end } else { tok.end }
+                    let ac = (mac_ch.len() - 1).to_u32()
+                    let cid = arena.alloc(.CallExpr, st, end_b, mac_ch.view_of())
+                    arena.set_ext(cid, "args", "macro", ac)
+                    curr_expr = .Some(cid)
+                    idx = after_mac
+                    continue
+                }
+            }
+        }
+
+        // Postfix function call `lhs(...)`
+        if tok.kind is .Punct && text == "(" {
+            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+            frames.push(ExprFrame {
+                kind: .CallArgs { callee: lhs }
+                op_text: "("
+                start_byte: tok.start
+                saved_args: []
+            })
+            curr_expr = .None
+            idx += 1
+            continue
+        }
+
+        // Postfix index subscript `lhs[idx]`
+        if tok.kind is .Punct && text == "[" {
+            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+            frames.push(ExprFrame {
+                kind: .IndexSubscript { target: lhs }
+                op_text: "["
+                start_byte: tok.start
+                saved_args: []
+            })
+            curr_expr = .None
+            idx += 1
+            continue
+        }
+
+        // Postfix Rust struct literal `Type { field: val, .. }`
+        if (arena.lang is .Rust) && (tok.kind is .Punct) && text == "{" && is_rust_struct_or_macro_brace_lhs(arena, lhs) {
+            if scan_balanced_end(src, tokens, idx, "{", "}") is .Some(after_sb) {
+                let st: u32 = match arena.node(lhs) { .Some(n) => n.start, .None => tok.start }
+                let end_b = if after_sb > 0 && after_sb <= tokens.len() { tokens[after_sb - 1].end } else { tok.end }
+                let ch: [NodeId; 1] = [lhs]
+                let sid = arena.alloc(.CallExpr, st, end_b, ch)
+                arena.set_ext(sid, "struct_lit", "", 0)
+                curr_expr = .Some(sid)
+                idx = after_sb
+                continue
+            }
+        }
+
+        // Postfix half-open range `lhs..` (`&s[pos..]`) when followed immediately by closing delimiter
+        if (tok.kind is .Operator) && text == ".." {
+            let nx = skip_trivia(tokens, idx + 1)
+            let is_postfix_range = if nx >= tokens.len() || (tokens[nx].kind is .Eof) {
+                true
+            } else {
+                let nt = token_slice(src, tokens[nx])
+                (tokens[nx].kind is .Punct) && (nt == "]" || nt == ")" || nt == "}" || nt == "," || nt == ";" || nt == "{")
+            }
+            if is_postfix_range {
+                let st: u32 = match arena.node(lhs) { .Some(n) => n.start, .None => tok.start }
+                let ch: [NodeId; 1] = [lhs]
+                let uid = arena.alloc(.UnaryExpr, st, tok.end, ch)
+                arena.set_ext(uid, "postfix", "..", 1)
+                curr_expr = .Some(uid)
+                idx += 1
+                continue
+            }
+        }
+
+        // Postfix `++` / `--` / `!` / Kotlin `!!` / Rust `?` try operator
+        if (tok.kind is .Operator) && (text == "++" || text == "--" || text == "!" || text == "!!" || ((arena.lang is .Rust) && text == "?")) {
+            let st: u32 = match arena.node(lhs) { .Some(n) => n.start, .None => tok.start }
+            let ch: [NodeId; 1] = [lhs]
+            let uid = arena.alloc(.UnaryExpr, st, tok.end, ch)
+            arena.set_ext(uid, "postfix", text, 1)
+            curr_expr = .Some(uid)
+            idx += 1
+            continue
+        }
+
+        // Postfix TypeScript `expr as Type` / `expr satisfies Type`
+        if (tok.kind is .Ident) && (text == "as" || text == "satisfies") {
+            let after_ty = consume_ts_type_after_as(src, tokens, idx + 1)
+            if after_ty > idx + 1 {
+                let ty_tok = tokens[skip_trivia(tokens, idx + 1)]
+                let ty_txt = token_slice(src, ty_tok)
+                let ty_id = arena.alloc(.TypeAnnotation, ty_tok.start, tokens[after_ty - 1].end, [])
+                arena.set_ext(ty_id, "type", ty_txt, 0)
+                let st: u32 = match arena.node(lhs) { .Some(n) => n.start, .None => tok.start }
+                let ch: [NodeId; 2] = [lhs, ty_id]
+                let cast_id = arena.alloc(.BinaryExpr, st, tokens[after_ty - 1].end, ch)
+                arena.set_ext(cast_id, "op", text, 2)
+                curr_expr = .Some(cast_id)
+                idx = after_ty
+                continue
+            }
+        }
+
+        // Fold tight `UnaryPrefix` frames before binary infix operators (`!a + b` == `(!a) + b`, `new Foo()`).
+        if !frames.is_empty() && frames[frames.len() - 1].kind is .UnaryPrefix {
+            let top_i = frames.len() - 1
+            let op_s = frames[top_i].op_text.clone()
+            let st = frames[top_i].start_byte
+            frames.truncate(top_i)
+            budget.leave_nesting()
+            let end_b: u32 = match arena.node(lhs) {
+                .Some(n) => n.end
+                .None => st
+            }
+            let ch: [NodeId; 1] = [lhs]
+            let uk: redline_core.shared.IrKind = if op_s == "new" { .CallExpr } else { .UnaryExpr }
+            let un_id = arena.alloc(uk, st, end_b, ch)
+            arena.set_ext(un_id, "op", op_s, 1)
+            curr_expr = .Some(un_id)
+            continue
+        }
+
+        // Check binary infix binding power vs current enclosing `InfixRhs.min_bp`.
+        let active_min_bp: u8 = if !frames.is_empty() {
+            match frames[frames.len() - 1].kind {
+                .InfixRhs { min_bp, .. } => min_bp
+                .TernaryThen { .. } | .TernaryElse { .. } => 4
+                _ => 0
+            }
+        } else {
+            0
+        }
+
+        if (tok.kind is .Operator) || ((tok.kind is .Ident) && (text == "in" || text == "instanceof")) {
+            if infix_binding_power(text) is .Some((l_bp, r_bp)) && l_bp >= active_min_bp {
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                frames.push(ExprFrame {
+                    kind: .InfixRhs { lhs, min_bp: r_bp }
+                    op_text: text
+                    start_byte: tok.start
+                    saved_args: []
+                })
+                curr_expr = .None
+                idx += 1
+                continue
+            }
+        }
+
+        // Ternary conditional `cond ? then_expr : else_expr` (binding power 3, right-associative)
+        if (tok.kind is .Operator) && text == "?" && 3 >= active_min_bp {
+            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+            frames.push(ExprFrame {
+                kind: .TernaryThen { cond: lhs }
+                op_text: "?"
+                start_byte: tok.start
+                saved_args: []
+            })
+            curr_expr = .None
+            idx += 1
+            continue
+        }
+
+        // Reduce top frame if one is waiting.
+        if frames.is_empty() {
+            return .Ok((lhs, idx))
+        }
+
+        let top_i = frames.len() - 1
+        match frames[top_i].kind {
+            .InfixRhs { lhs: left_id, .. } => {
+                let op_s = frames[top_i].op_text.clone()
+                frames.truncate(top_i)
+                budget.leave_nesting()
+                let st: u32 = match arena.node(left_id) {
+                    .Some(n) => n.start
+                    .None => tok.start
+                }
+                let en: u32 = match arena.node(lhs) {
+                    .Some(n) => n.end
+                    .None => tok.end
+                }
+                let kind: redline_core.shared.IrKind = if op_s == "=" || (op_s.ends_with("=") && op_s != "==" && op_s != "!=" && op_s != "===" && op_s != "!==" && op_s != "<=" && op_s != ">=") {
+                    .AssignExpr
+                } else {
+                    .BinaryExpr
+                }
+                let ch: [NodeId; 2] = [left_id, lhs]
+                let bin_id = arena.alloc(kind, st, en, ch)
+                arena.set_ext(bin_id, "op", op_s, 2)
+                curr_expr = .Some(bin_id)
+                continue
+            }
+            .TernaryThen { cond } => {
+                if (tok.kind is .Operator) && text == ":" {
+                    frames[top_i].kind = .TernaryElse { cond, then_id: lhs }
+                    curr_expr = .None
+                    idx += 1
+                    continue
+                }
+                frames.truncate(top_i)
+                budget.leave_nesting()
+                curr_expr = .Some(lhs)
+                continue
+            }
+            .TernaryElse { cond, then_id } => {
+                frames.truncate(top_i)
+                budget.leave_nesting()
+                let st: u32 = match arena.node(cond) { .Some(n) => n.start, .None => tok.start }
+                let en: u32 = match arena.node(lhs) { .Some(n) => n.end, .None => tok.end }
+                let ch: [NodeId; 3] = [cond, then_id, lhs]
+                let tid = arena.alloc(.TernaryExpr, st, en, ch)
+                curr_expr = .Some(tid)
+                continue
+            }
+            .ArrowBody { params } => {
+                let st = frames[top_i].start_byte
+                frames.truncate(top_i)
+                budget.leave_nesting()
+                let en: u32 = match arena.node(lhs) { .Some(n) => n.end, .None => st }
+                let ch: [NodeId; 2] = [params, lhs]
+                let cid = arena.alloc(.ClosureExpr, st, en, ch)
+                curr_expr = .Some(cid)
+                continue
+            }
+            .GroupParen => {
+                if (tok.kind is .Punct) && text == "," {
+                    frames[top_i].saved_args.push(lhs)
+                    curr_expr = .None
+                    idx += 1
+                    continue
+                }
+                let had_tuple = !frames[top_i].saved_args.is_empty()
+                if had_tuple {
+                    frames[top_i].saved_args.push(lhs)
+                    let items = frames[top_i].saved_args.clone()
+                    let st = frames[top_i].start_byte
+                    frames.truncate(top_i)
+                    budget.leave_nesting()
+                    let end_b: u32 = if (tok.kind is .Punct) && text == ")" {
+                        idx += 1
+                        tok.end
+                    } else {
+                        tok.start
+                    }
+                    let tup_id = arena.alloc(.Block, st, end_b, items.view_of())
+                    arena.set_ext(tup_id, "tuple_literal", "", items.len().to_u32())
+                    curr_expr = .Some(tup_id)
+                    continue
+                }
+                frames.truncate(top_i)
+                budget.leave_nesting()
+                if tok.kind is .Punct && text == ")" {
+                    idx += 1
+                }
+                curr_expr = .Some(lhs)
+                continue
+            }
+            .IndexSubscript { target } => {
+                frames[top_i].saved_args.push(lhs)
+                if (tok.kind is .Punct) && (text == "," || text == ";") {
+                    curr_expr = .None
+                    idx += 1
+                    continue
+                }
+                let saved_ch = frames[top_i].saved_args.clone()
+                frames.truncate(top_i)
+                budget.leave_nesting()
+                let end_b: u32 = if (tok.kind is .Punct) && text == "]" {
+                    idx += 1
+                    tok.end
+                } else {
+                    tok.start
+                }
+                let st: u32 = match arena.node(target) { .Some(n) => n.start, .None => tok.start }
+                let ch: Vec<NodeId> = [target]
+                for sc in saved_ch { ch.push(sc) }
+                let sub_id = arena.alloc(.IndexExpr, st, end_b, ch.view_of())
+                curr_expr = .Some(sub_id)
+                continue
+            }
+            .ArrayElems => {
+                frames[top_i].saved_args.push(lhs)
+                if (tok.kind is .Punct) && (text == "," || text == ";") {
+                    curr_expr = .None
+                    idx += 1
+                    continue
+                }
+                let items = frames[top_i].saved_args.clone()
+                let st = frames[top_i].start_byte
+                frames.truncate(top_i)
+                budget.leave_nesting()
+                let end_b: u32 = if (tok.kind is .Punct) && text == "]" {
+                    idx += 1
+                    tok.end
+                } else {
+                    tok.start
+                }
+                let arr_id = arena.alloc(.Block, st, end_b, items.view_of())
+                arena.set_ext(arr_id, "array_literal", "", items.len().to_u32())
+                curr_expr = .Some(arr_id)
+                continue
+            }
+            .ObjectProps => {
+                frames[top_i].saved_args.push(lhs)
+                if (tok.kind is .Punct) && text == "," {
+                    let next_m = skip_trivia(tokens, idx + 1)
+                    if next_m < tokens.len() && token_slice(src, tokens[next_m]) != "}" {
+                        let saved_copy = frames[top_i].saved_args.clone()
+                        let after_k = advance_object_member_prefix(src, tokens, next_m, mut arena, mut saved_copy)
+                        frames[top_i].saved_args = saved_copy
+                        curr_expr = .None
+                        idx = after_k
+                        continue
+                    }
+                    curr_expr = .None
+                    idx = next_m
+                    continue
+                }
+                let items = frames[top_i].saved_args.clone()
+                let st = frames[top_i].start_byte
+                frames.truncate(top_i)
+                budget.leave_nesting()
+                let end_b: u32 = if (tok.kind is .Punct) && text == "}" {
+                    idx += 1
+                    tok.end
+                } else {
+                    tok.start
+                }
+                let obj_id = arena.alloc(.Block, st, end_b, items.view_of())
+                arena.set_ext(obj_id, "object_literal", "", items.len().to_u32())
+                curr_expr = .Some(obj_id)
+                continue
+            }
+            .CallArgs { callee } => {
+                frames[top_i].saved_args.push(lhs)
+                if tok.kind is .Punct && text == "," {
+                    curr_expr = .None
+                    idx += 1
+                    continue
+                }
+                let all_children: Vec<NodeId> = [callee]
+                for a_id in frames[top_i].saved_args {
+                    all_children.push(a_id)
+                }
+                let arg_count = frames[top_i].saved_args.len().to_u32()
+                frames.truncate(top_i)
+                budget.leave_nesting()
+                let end_byte: u32 = if tok.kind is .Punct && text == ")" {
+                    idx += 1
+                    tok.end
+                } else {
+                    tok.start
+                }
+                let st: u32 = match arena.node(callee) {
+                    .Some(n) => n.start
+                    .None => tok.start
+                }
+                let call_id = arena.alloc(.CallExpr, st, end_byte, all_children.view_of())
+                arena.set_ext(call_id, "args", "", arg_count)
+                curr_expr = .Some(call_id)
+                continue
+            }
+            .UnaryPrefix => {
+                let op_s = frames[top_i].op_text.clone()
+                let st = frames[top_i].start_byte
+                frames.truncate(top_i)
+                budget.leave_nesting()
+                let en: u32 = match arena.node(lhs) {
+                    .Some(n) => n.end
+                    .None => st
+                }
+                let ch: [NodeId; 1] = [lhs]
+                let uk: redline_core.shared.IrKind = if op_s == "new" { .CallExpr } else { .UnaryExpr }
+                let un_id = arena.alloc(uk, st, end_b_or(en, st), ch)
+                arena.set_ext(un_id, "op", op_s, 1)
+                curr_expr = .Some(un_id)
+                continue
+            }
+        }
+    }
+    let fallback = arena.alloc(.ErrorNode, 0, 0, [])
+    .Ok((fallback, idx))
+}
+
+priv fn end_b_or(en: u32, st: u32) -> u32 {
+    if en < st { st } else { en }
+}

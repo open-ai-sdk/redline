@@ -1,0 +1,809 @@
+/// Project portfolio, overview, PR list, filtered issue queries, unified 5-state issue triage
+/// (with `issue_events` audit trail + stale-tab PR decoration fence), and SBOM dependency review
+/// (`server/src/issues`).
+namespace redline_server
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectSummaryDto {
+    pub id: i64
+    pub key: str
+    pub name: str
+    pub main_branch: str
+    pub gate_state: str
+    pub bugs: i64
+    pub vulnerabilities: i64
+    pub code_smells: i64
+    pub coverage_scaled_100: Option<i64>
+    pub duplicated_density_scaled_100: i64
+    pub incomplete_files: i64
+    pub last_commit: Option<str>
+    pub repository_binding: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnalysisBriefDto {
+    pub id: i64
+    pub branch: str
+    pub commit_sha: str
+    pub gate_state: str
+    pub incomplete_files: i64
+    pub files_scanned: i64
+    pub pull_request: Option<i64>
+    pub head_sha: Option<str>
+    pub decoration_state: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectOverviewDto {
+    pub project: ProjectSummaryDto
+    pub metrics: Vec<redline_core.shared.MetricValue>
+    pub recent_analyses: Vec<AnalysisBriefDto>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PullRequestSummaryDto {
+    pub analysis_id: i64
+    pub pull_request: i64
+    pub base_branch: str
+    pub head_sha: str
+    pub gate_state: str
+    pub incomplete_files: i64
+    pub new_issues: i64
+    pub decoration_state: str
+    pub last_error: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IssueDetailDto {
+    pub id: i64
+    pub fingerprint: str
+    pub rule_id: str
+    pub severity: str
+    pub category: str
+    pub status: str
+    pub reason: Option<str>
+    pub assignee: Option<str>
+    pub message: str
+    pub path: str
+    pub line: u32
+    pub col: u32
+    pub end_line: u32
+    pub end_col: u32
+    pub effort_minutes: u32
+    pub is_new: bool
+    pub snippet: redline_core.shared.SourceSnippet
+    pub taint_steps: Vec<redline_core.shared.TaintStep>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DependencyItemDto {
+    pub id: i64
+    pub ecosystem: str
+    pub name: str
+    pub version: str
+    pub purl: str
+    pub direct: bool
+    pub license: str
+    pub lockfile_path: str
+    pub advisory_status: str
+    pub advisory_ids: Vec<str>
+    pub review_status: str
+    pub review_reason: Option<str>
+}
+
+pub struct IssueFilterParams {
+    pub pr: Option<u64>
+    pub branch: Option<str>
+    pub new_only: bool
+    pub category: Option<str>
+    pub severity: Option<str>
+    pub status: Option<str>
+    pub lang: Option<str>
+    pub rule: Option<str>
+    pub search: Option<str>
+}
+
+priv fn load_analysis_metric_map(
+    mut conn: pg.Conn,
+    analysis_id: i64,
+) -> Map<str, i64> needs { std.sys.Net, std.sys.Poll } {
+    let out: Map<str, i64> = Map.new()
+    let p: [pg.Param; 1] = [pg.Param.text("$analysis_id")]
+    if (try conn.query("SELECT metric_key, value_scaled_100 FROM metrics WHERE analysis_id = $1::bigint", p, 0, .None)) is .Ok(qr) {
+        for r in 0..qr.rows.len() {
+            let k = cell_str(qr, r, 0) ?? ""
+            let v = cell_i64(qr, r, 1) ?? 0
+            if !k.is_empty() {
+                out.insert(k, v)
+            }
+        }
+    }
+    out
+}
+
+pub fn list_projects_pg(mut conn: pg.Conn) -> Result<Vec<ProjectSummaryDto>, str> needs { std.sys.Net, std.sys.Poll } {
+    let empty_p: [pg.Param; 0] = []
+    let qr = match try conn.query(
+        """
+SELECT p.id, p.key, p.name, p.main_branch, gb.repository
+FROM projects p
+LEFT JOIN github_repo_bindings gb ON gb.project_id = p.id
+ORDER BY p.key ASC
+""",
+        empty_p,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("failed listing projects: $e")
+    }
+
+    let out: Vec<ProjectSummaryDto> = []
+    for r in 0..qr.rows.len() {
+        let pid = cell_i64(qr, r, 0) ?? 0
+        let pkey = cell_str(qr, r, 1) ?? ""
+        let pname = cell_str(qr, r, 2) ?? pkey.clone()
+        let main_br = cell_str(qr, r, 3) ?? "main"
+        let repo_bind = cell_str(qr, r, 4)
+
+        // Latest non-PR branch analysis on `main_branch` (or latest branch analysis)
+        let ap: [pg.Param; 2] = [pg.Param.text("$pid"), pg.Param.text(main_br)]
+        let aqr_opt: Option<pg.QueryResult> = match try conn.query(
+            """
+SELECT id, gate_state, incomplete_files, commit_sha
+FROM analyses
+WHERE project_id = $1::bigint AND pull_request IS NULL
+ORDER BY (branch = $2) DESC, id DESC
+LIMIT 1
+""",
+            ap,
+            0,
+            .None,
+        ) {
+            .Ok(q) => .Some(q)
+            .Err(_) => .None
+        }
+
+        let gate_st: str = "passed"
+        let inc_files: i64 = 0
+        let last_sha: Option<str> = .None
+        let bugs: i64 = 0
+        let vulns: i64 = 0
+        let smells: i64 = 0
+        let cov_opt: Option<i64> = .None
+        let dup_dens: i64 = 0
+
+        if aqr_opt is .Some(aqr) && !aqr.rows.is_empty() {
+            let aid = cell_i64(aqr, 0, 0) ?? 0
+            gate_st = cell_str(aqr, 0, 1) ?? "passed"
+            inc_files = cell_i64(aqr, 0, 2) ?? 0
+            last_sha = cell_str(aqr, 0, 3)
+            let mmap = load_analysis_metric_map(mut conn, aid)
+            bugs = (mmap.lookup("bugs") ?? 0) / 100
+            vulns = (mmap.lookup("vulnerabilities") ?? 0) / 100
+            smells = (mmap.lookup("code_smells") ?? 0) / 100
+            cov_opt = mmap.lookup("coverage")
+            dup_dens = mmap.lookup("duplicated_lines_density") ?? 0
+        }
+
+        out.push(ProjectSummaryDto {
+            id: pid
+            key: pkey
+            name: pname
+            main_branch: main_br
+            gate_state: gate_st
+            bugs
+            vulnerabilities: vulns
+            code_smells: smells
+            coverage_scaled_100: cov_opt
+            duplicated_density_scaled_100: dup_dens
+            incomplete_files: inc_files
+            last_commit: last_sha
+            repository_binding: repo_bind
+        })
+    }
+    .Ok(out)
+}
+
+pub fn get_project_overview_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+) -> Result<Option<ProjectOverviewDto>, str> needs { std.sys.Net, std.sys.Poll } {
+    let all = list_projects_pg(mut conn)?
+    let found_opt: Option<ProjectSummaryDto> = for p in all {
+        if p.key == project_key { break .Some(p.clone()) }
+    } else {
+        .None
+    }
+    let .Some(proj) = found_opt else { return .Ok(.None) }
+
+    let ap: [pg.Param; 1] = [pg.Param.text("${proj.id}")]
+    let aqr = match try conn.query(
+        """
+SELECT a.id, a.branch, a.commit_sha, a.gate_state, a.incomplete_files, a.files_scanned,
+       a.pull_request, a.head_sha, gd.state
+FROM analyses a
+LEFT JOIN github_decorations gd ON gd.analysis_id = a.id
+WHERE a.project_id = $1::bigint
+ORDER BY a.id DESC
+LIMIT 20
+""",
+        ap,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("failed loading recent analyses: $e")
+    }
+
+    let recent: Vec<AnalysisBriefDto> = []
+    let latest_branch_aid: Option<i64> = .None
+    for r in 0..aqr.rows.len() {
+        let aid = cell_i64(aqr, r, 0) ?? 0
+        let pr_n = cell_i64(aqr, r, 6)
+        if pr_n.is_none() && latest_branch_aid.is_none() {
+            latest_branch_aid = .Some(aid)
+        }
+        recent.push(AnalysisBriefDto {
+            id: aid
+            branch: cell_str(aqr, r, 1) ?? "main"
+            commit_sha: cell_str(aqr, r, 2) ?? ""
+            gate_state: cell_str(aqr, r, 3) ?? "passed"
+            incomplete_files: cell_i64(aqr, r, 4) ?? 0
+            files_scanned: cell_i64(aqr, r, 5) ?? 0
+            pull_request: pr_n
+            head_sha: cell_str(aqr, r, 7)
+            decoration_state: cell_str(aqr, r, 8)
+        })
+    }
+
+    let metrics: Vec<redline_core.shared.MetricValue> = []
+    if latest_branch_aid is .Some(aid) {
+        let mmap = load_analysis_metric_map(mut conn, aid)
+        for k in mmap.keys_view() {
+            if redline_core.shared.Metric.from_key(k) is .Some(m) {
+                if mmap.lookup(k) is .Some(v) {
+                    metrics.push(redline_core.shared.MetricValue { metric: m, value_scaled_100: v })
+                }
+            }
+        }
+        metrics.sort_by { a, b => a.metric.cmp(b.metric) }
+    }
+
+    .Ok(.Some(ProjectOverviewDto {
+        project: proj
+        metrics
+        recent_analyses: recent
+    }))
+}
+
+pub fn list_project_pulls_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+) -> Result<Vec<PullRequestSummaryDto>, str> needs { std.sys.Net, std.sys.Poll } {
+    let pp: [pg.Param; 1] = [pg.Param.text(project_key)]
+    let pqr = match try conn.query("SELECT id FROM projects WHERE key = $1", pp, 0, .None) {
+        .Ok(q) => q
+        .Err(e) => return .Err("project lookup failed: $e")
+    }
+    if pqr.rows.is_empty() { return .Ok([]) }
+    let pid = cell_i64(pqr, 0, 0) ?? 0
+
+    let ap: [pg.Param; 1] = [pg.Param.text("$pid")]
+    let qr = match try conn.query(
+        """
+SELECT a.id, a.pull_request, COALESCE(a.pull_request_base, 'main'), COALESCE(a.head_sha, a.commit_sha),
+       a.gate_state, a.incomplete_files, COALESCE(gd.state, 'not_posted'), gd.last_error
+FROM analyses a
+LEFT JOIN github_decorations gd ON gd.analysis_id = a.id
+WHERE a.project_id = $1::bigint AND a.pull_request IS NOT NULL
+ORDER BY a.id DESC
+LIMIT 50
+""",
+        ap,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("failed listing PR analyses: $e")
+    }
+
+    let out: Vec<PullRequestSummaryDto> = []
+    for r in 0..qr.rows.len() {
+        let aid = cell_i64(qr, r, 0) ?? 0
+        let pr_n = cell_i64(qr, r, 1) ?? 0
+        let mmap = load_analysis_metric_map(mut conn, aid)
+        let new_iss = (mmap.lookup("new_issues") ?? 0) / 100
+        out.push(PullRequestSummaryDto {
+            analysis_id: aid
+            pull_request: pr_n
+            base_branch: cell_str(qr, r, 2) ?? "main"
+            head_sha: cell_str(qr, r, 3) ?? ""
+            gate_state: cell_str(qr, r, 4) ?? "passed"
+            incomplete_files: cell_i64(qr, r, 5) ?? 0
+            new_issues: new_iss
+            decoration_state: cell_str(qr, r, 6) ?? "not_posted"
+            last_error: cell_str(qr, r, 7)
+        })
+    }
+    .Ok(out)
+}
+
+pub fn list_project_issues_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+    filters: IssueFilterParams,
+) -> Result<Vec<IssueDetailDto>, str> needs { std.sys.Net, std.sys.Poll } {
+    let pp: [pg.Param; 1] = [pg.Param.text(project_key)]
+    let pqr = match try conn.query("SELECT id, main_branch FROM projects WHERE key = $1", pp, 0, .None) {
+        .Ok(q) => q
+        .Err(e) => return .Err("project lookup failed: $e")
+    }
+    if pqr.rows.is_empty() { return .Ok([]) }
+    let pid = cell_i64(pqr, 0, 0) ?? 0
+    let main_br = cell_str(pqr, 0, 1) ?? "main"
+
+    let target_branch: str = match filters.pr {
+        .Some(pr_num) => redline_core.shared.pull_request_branch_key(pr_num)
+        .None => filters.branch ?? main_br
+    }
+
+    let qp: [pg.Param; 2] = [pg.Param.text("$pid"), pg.Param.text(target_branch)]
+    let qr = match try conn.query(
+        """
+SELECT id, fingerprint, rule_id, severity, category, status, reason, assignee,
+       message, path, line, col, end_line, end_col, effort_minutes, is_new, snippet::text
+FROM issues
+WHERE project_id = $1::bigint AND branch = $2
+ORDER BY path ASC, line ASC, col ASC, rule_id ASC
+LIMIT 500
+""",
+        qp,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("failed querying issues: $e")
+    }
+
+    let out: Vec<IssueDetailDto> = []
+    for r in 0..qr.rows.len() {
+        let iid = cell_i64(qr, r, 0) ?? 0
+        let rule_id = cell_str(qr, r, 2) ?? ""
+        let sev = cell_str(qr, r, 3) ?? "major"
+        let cat = cell_str(qr, r, 4) ?? "code_smell"
+        let st = cell_str(qr, r, 5) ?? "open"
+        let msg = cell_str(qr, r, 8) ?? ""
+        let path = cell_str(qr, r, 9) ?? ""
+        let is_new = cell_bool(qr, r, 15)
+
+        // Apply URL query filters (`newOnly`, `type`/`category`, `severity`, `status`, `lang`, `rule`, `search`)
+        if filters.new_only && !is_new { continue }
+        if filters.category is .Some(fc) && !fc.is_empty() && fc != cat { continue }
+        if filters.severity is .Some(fs) && !fs.is_empty() && fs != sev { continue }
+        if filters.status is .Some(fst) && !fst.is_empty() && fst != st { continue }
+        if filters.rule is .Some(fr) && !fr.is_empty() && fr != rule_id { continue }
+        if filters.lang is .Some(fl) && !fl.is_empty() {
+            let file_lang_slug = match redline_core.shared.Lang.from_path(path) {
+                .Some(l) => l.slug()
+                .None => ""
+            }
+            if file_lang_slug != fl { continue }
+        }
+        if filters.search is .Some(q_sub) && !q_sub.is_empty() {
+            let ql = redline_core.shared.to_ascii_lowercase_str(q_sub)
+            let hay = redline_core.shared.to_ascii_lowercase_str("$path $rule_id $msg")
+            if !hay.contains(ql) { continue }
+        }
+
+        let snip_json = cell_str(qr, r, 16) ?? "{}"
+        let snippet = (try std.json.decode<redline_core.shared.SourceSnippet>(snip_json)).unwrap_or(
+            redline_core.shared.SourceSnippet.empty(),
+        )
+
+        // Load `taint_steps` for `iid`
+        let tsp: [pg.Param; 1] = [pg.Param.text("$iid")]
+        let steps: Vec<redline_core.shared.TaintStep> = []
+        if (try conn.query(
+            """
+SELECT file_path, line, col, end_line, end_col, kind, message, snippet::text
+FROM taint_steps
+WHERE issue_id = $1::bigint
+ORDER BY step_order ASC
+""",
+            tsp,
+            0,
+            .None,
+        )) is .Ok(tqr) {
+            for ti in 0..tqr.rows.len() {
+                let ts_snip_s = cell_str(tqr, ti, 7) ?? "{}"
+                let ts_snip = (try std.json.decode<redline_core.shared.SourceSnippet>(ts_snip_s)).unwrap_or(
+                    redline_core.shared.SourceSnippet.empty(),
+                )
+                steps.push(redline_core.shared.TaintStep {
+                    file_path: cell_str(tqr, ti, 0) ?? path.clone()
+                    line: (cell_i64(tqr, ti, 1) ?? 1).to_u32()
+                    col: (cell_i64(tqr, ti, 2) ?? 1).to_u32()
+                    end_line: (cell_i64(tqr, ti, 3) ?? 1).to_u32()
+                    end_col: (cell_i64(tqr, ti, 4) ?? 2).to_u32()
+                    kind: cell_str(tqr, ti, 5) ?? "propagation"
+                    message: cell_str(tqr, ti, 6) ?? ""
+                    snippet: ts_snip
+                })
+            }
+        }
+
+        out.push(IssueDetailDto {
+            id: iid
+            fingerprint: cell_str(qr, r, 1) ?? ""
+            rule_id
+            severity: sev
+            category: cat
+            status: st
+            reason: cell_str(qr, r, 6)
+            assignee: cell_str(qr, r, 7)
+            message: msg
+            path
+            line: (cell_i64(qr, r, 10) ?? 1).to_u32()
+            col: (cell_i64(qr, r, 11) ?? 1).to_u32()
+            end_line: (cell_i64(qr, r, 12) ?? 1).to_u32()
+            end_col: (cell_i64(qr, r, 13) ?? 2).to_u32()
+            effort_minutes: (cell_i64(qr, r, 14) ?? 0).to_u32()
+            is_new
+            snippet
+            taint_steps: steps
+        })
+    }
+
+    .Ok(out)
+}
+
+/// Applies manual 5-state issue triage (`open`, `confirmed`, `accepted`, `false_positive` — NEVER `fixed`!),
+/// appends an `issue_events` audit record, recomputes the branch/PR's latest analysis Quality Gate,
+/// and re-queues GitHub PR decoration ONLY if `expected_analysis_id` (or `issue.last_analysis_id`)
+/// matches the PR's latest analysis (`superseded` stale-tab fence!).
+pub fn triage_issue_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+    issue_id: i64,
+    new_status_str: str,
+    reason_opt: Option<str>,
+    assignee_opt: Option<str>,
+    expected_analysis_id: Option<i64>,
+    actor: str,
+    now_epoch: i64,
+) -> Result<(str, str), (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let .Some(target_status) = redline_core.shared.IssueStatus.from_str(new_status_str) else {
+        return .Err((400, "invalid status '$new_status_str'"))
+    }
+    if !target_status.is_manual_triage_target() {
+        return .Err((400, "status 'fixed' is server-managed by scans and cannot be set manually"))
+    }
+
+    let lp: [pg.Param; 2] = [pg.Param.text("$issue_id"), pg.Param.text(project_key)]
+    let iqr = match try conn.query(
+        """
+SELECT i.project_id, i.branch, i.status, i.last_analysis_id
+FROM issues i
+JOIN projects p ON p.id = i.project_id
+WHERE i.id = $1::bigint AND p.key = $2
+""",
+        lp,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err((500, "issue query failed: $e"))
+    }
+    if iqr.rows.is_empty() {
+        return .Err((404, "issue not found"))
+    }
+
+    let project_id = cell_i64(iqr, 0, 0) ?? 0
+    let branch_name = cell_str(iqr, 0, 1) ?? "main"
+    let old_status = cell_str(iqr, 0, 2) ?? "open"
+    let issue_last_aid = cell_i64(iqr, 0, 3) ?? 0
+
+    let reason_p: pg.Param = match reason_opt {
+        .Some(r) if !r.trim().is_empty() => pg.Param.text(r.trim())
+        _ => pg.Param.null()
+    }
+    let assign_p: pg.Param = match assignee_opt {
+        .Some(a) if !a.trim().is_empty() => pg.Param.text(a.trim())
+        _ => pg.Param.null()
+    }
+    let up_p: [pg.Param; 4] = [
+        pg.Param.text(target_status.as_str()),
+        reason_p,
+        assign_p,
+        pg.Param.text("$issue_id"),
+    ]
+    if (try conn.exec(
+        "UPDATE issues SET status = $1, reason = COALESCE($2, reason), assignee = COALESCE($3, assignee) WHERE id = $4::bigint",
+        up_p,
+        0,
+        .None,
+    )).is_err() {
+        return .Err((500, "failed updating issue status"))
+    }
+
+    // Record `issue_events` audit entry
+    let ev_reason_p: pg.Param = match reason_opt {
+        .Some(r) => pg.Param.text(r)
+        .None => pg.Param.null()
+    }
+    let ev_p: [pg.Param; 5] = [
+        pg.Param.text("$issue_id"),
+        pg.Param.text(actor),
+        pg.Param.text(old_status),
+        pg.Param.text(target_status.as_str()),
+        ev_reason_p,
+    ]
+    let _ = (try conn.exec(
+        "INSERT INTO issue_events (issue_id, actor, field, old_value, new_value, reason) VALUES ($1::bigint, $2, 'status', $3, $4, $5)",
+        ev_p,
+        0,
+        .None,
+    )).is_ok()
+
+    // Re-evaluate Quality Gate on the branch/PR's latest analysis!
+    let br_p: [pg.Param; 2] = [pg.Param.text("$project_id"), pg.Param.text(branch_name)]
+    let latest_aid_opt: Option<i64> = match try conn.query(
+        "SELECT id FROM analyses WHERE project_id = $1::bigint AND branch = $2 ORDER BY id DESC LIMIT 1",
+        br_p,
+        0,
+        .None,
+    ) {
+        .Ok(aqr) if !aqr.rows.is_empty() => cell_i64(aqr, 0, 0)
+        _ => .None
+    }
+
+    let updated_gate_str: str = "passed"
+    if latest_aid_opt is .Some(latest_aid) {
+        // Count active (`open`, `confirmed`) bugs & vulnerabilities on `(project_id, branch_name)`
+        let cnt_qr = match try conn.query(
+            """
+SELECT category, is_new, COUNT(*)
+FROM issues
+WHERE project_id = $1::bigint AND branch = $2 AND status IN ('open', 'confirmed')
+GROUP BY category, is_new
+""",
+            br_p,
+            0,
+            .None,
+        ) {
+            .Ok(q) => q
+            .Err(_) => return .Ok((target_status.as_str(), "passed"))
+        }
+
+        let bugs: i64 = 0
+        let vulns: i64 = 0
+        let smells: i64 = 0
+        let new_bugs: i64 = 0
+        let new_vulns: i64 = 0
+        let new_smells: i64 = 0
+        for ri in 0..cnt_qr.rows.len() {
+            let c = cell_str(cnt_qr, ri, 0) ?? ""
+            let n = cell_bool(cnt_qr, ri, 1)
+            let k = cell_i64(cnt_qr, ri, 2) ?? 0
+            if c == "bug" {
+                bugs += k
+                if n { new_bugs += k }
+            } else if c == "vulnerability" {
+                vulns += k
+                if n { new_vulns += k }
+            } else {
+                smells += k
+                if n { new_smells += k }
+            }
+        }
+
+        let update_metric_pairs: [(str, i64); 8] = [
+            ("issues", (bugs + vulns + smells) * 100),
+            ("bugs", bugs * 100),
+            ("vulnerabilities", vulns * 100),
+            ("code_smells", smells * 100),
+            ("new_issues", (new_bugs + new_vulns + new_smells) * 100),
+            ("new_bugs", new_bugs * 100),
+            ("new_vulnerabilities", new_vulns * 100),
+            ("new_code_smells", new_smells * 100),
+        ]
+        for (mkey, mval) in update_metric_pairs {
+            let mp: [pg.Param; 3] = [pg.Param.text("$mval"), pg.Param.text("$latest_aid"), pg.Param.text(mkey)]
+            let _ = (try conn.exec(
+                "UPDATE metrics SET value_scaled_100 = $1::bigint WHERE analysis_id = $2::bigint AND metric_key = $3",
+                mp,
+                0,
+                .None,
+            )).is_ok()
+        }
+
+        let mmap = load_analysis_metric_map(mut conn, latest_aid)
+        let mvec: Vec<redline_core.shared.MetricValue> = []
+        for k in mmap.keys_view() {
+            if redline_core.shared.Metric.from_key(k) is .Some(me) {
+                if mmap.lookup(k) is .Some(v) {
+                    mvec.push(redline_core.shared.MetricValue { metric: me, value_scaled_100: v })
+                }
+            }
+        }
+        let ap_one: [pg.Param; 1] = [pg.Param.text("$latest_aid")]
+        let (inc_f, cr_f): (u64, u64) = match try conn.query(
+            "SELECT incomplete_files, worker_crashes FROM analyses WHERE id = $1::bigint",
+            ap_one,
+            0,
+            .None,
+        ) {
+            .Ok(aq) if !aq.rows.is_empty() => ((cell_i64(aq, 0, 0) ?? 0).to_u64(), (cell_i64(aq, 0, 1) ?? 0).to_u64())
+            _ => (0, 0)
+        }
+        let pp_one: [pg.Param; 1] = [pg.Param.text("$project_id")]
+        let conds: Vec<redline_core.shared.Condition> = match try conn.query(
+            "SELECT conditions_json FROM quality_gates WHERE project_id = $1::bigint",
+            pp_one,
+            0,
+            .None,
+        ) {
+            .Ok(gq) if !gq.rows.is_empty() => {
+                match try std.json.decode<Vec<redline_core.shared.Condition>>(cell_str(gq, 0, 0) ?? "[]") {
+                    .Ok(cs) => cs
+                    .Err(_) => redline_core.domain.ScanConfig.default_config().gate_conditions
+                }
+            }
+            _ => redline_core.domain.ScanConfig.default_config().gate_conditions
+        }
+        let verdict = redline_core.domain.evaluate_quality_gate(mvec.view_of(), conds.view_of(), inc_f, cr_f)
+        updated_gate_str = verdict.state.as_str()
+
+        let gp: [pg.Param; 3] = [
+            pg.Param.text(updated_gate_str),
+            pg.Param.text(std.json.encode(verdict)),
+            pg.Param.text("$latest_aid"),
+        ]
+        let _ = (try conn.exec(
+            "UPDATE analyses SET gate_state = $1, gate_json = $2::jsonb WHERE id = $3::bigint",
+            gp,
+            0,
+            .None,
+        )).is_ok()
+
+        // Stale-tab PR fence: re-queue PR decoration ONLY if caller's `expected_analysis_id` (when provided)
+        // AND `issue_last_aid` equal `latest_aid`!
+        let caller_aid_matches = match expected_analysis_id {
+            .Some(exp_aid) => exp_aid == latest_aid
+            .None => issue_last_aid == latest_aid
+        }
+        if redline_core.shared.is_reserved_pr_branch_key(branch_name) && caller_aid_matches {
+            let dp: [pg.Param; 2] = [pg.Param.text("$now_epoch"), pg.Param.text("$latest_aid")]
+            let _ = (try conn.exec(
+                """
+UPDATE github_decorations
+SET state = 'pending', next_at_epoch = $1::bigint, attempts = 0
+WHERE analysis_id = $2::bigint AND state IN ('posted', 'pending', 'failed')
+""",
+                dp,
+                0,
+                .None,
+            )).is_ok()
+        }
+    }
+
+    .Ok((target_status.as_str(), updated_gate_str))
+}
+
+pub fn list_project_dependencies_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+) -> Result<Vec<DependencyItemDto>, str> needs { std.sys.Net, std.sys.Poll } {
+    let pp: [pg.Param; 1] = [pg.Param.text(project_key)]
+    let pqr = match try conn.query("SELECT id, main_branch FROM projects WHERE key = $1", pp, 0, .None) {
+        .Ok(q) => q
+        .Err(e) => return .Err("project lookup failed: $e")
+    }
+    if pqr.rows.is_empty() { return .Ok([]) }
+    let pid = cell_i64(pqr, 0, 0) ?? 0
+    let main_br = cell_str(pqr, 0, 1) ?? "main"
+
+    let ap: [pg.Param; 2] = [pg.Param.text("$pid"), pg.Param.text(main_br)]
+    let aqr = match try conn.query(
+        """
+SELECT id FROM analyses
+WHERE project_id = $1::bigint AND pull_request IS NULL
+ORDER BY (branch = $2) DESC, id DESC LIMIT 1
+""",
+        ap,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("analysis lookup failed: $e")
+    }
+    if aqr.rows.is_empty() { return .Ok([]) }
+    let aid = cell_i64(aqr, 0, 0) ?? 0
+
+    let dp: [pg.Param; 2] = [pg.Param.text("$aid"), pg.Param.text("$pid")]
+    let qr = match try conn.query(
+        """
+SELECT d.id, d.ecosystem, d.name, d.version, d.purl, d.direct, d.license, d.lockfile_path,
+       d.advisory_status, d.advisory_ids_json::text, COALESCE(dr.status, 'open'), dr.reason
+FROM dependencies d
+LEFT JOIN dependency_reviews dr ON dr.project_id = $2::bigint AND dr.purl = d.purl AND dr.advisory_id = '*'
+WHERE d.analysis_id = $1::bigint
+ORDER BY d.purl ASC, d.lockfile_path ASC
+""",
+        dp,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("failed listing dependencies: $e")
+    }
+
+    let out: Vec<DependencyItemDto> = []
+    for r in 0..qr.rows.len() {
+        let adv_json = cell_str(qr, r, 9) ?? "[]"
+        let adv_ids = (try std.json.decode<Vec<str>>(adv_json)).unwrap_or([])
+        out.push(DependencyItemDto {
+            id: cell_i64(qr, r, 0) ?? 0
+            ecosystem: cell_str(qr, r, 1) ?? ""
+            name: cell_str(qr, r, 2) ?? ""
+            version: cell_str(qr, r, 3) ?? ""
+            purl: cell_str(qr, r, 4) ?? ""
+            direct: cell_bool(qr, r, 5)
+            license: cell_str(qr, r, 6) ?? ""
+            lockfile_path: cell_str(qr, r, 7) ?? ""
+            advisory_status: cell_str(qr, r, 8) ?? "clean"
+            advisory_ids: adv_ids
+            review_status: cell_str(qr, r, 10) ?? "open"
+            review_reason: cell_str(qr, r, 11)
+        })
+    }
+    .Ok(out)
+}
+
+pub fn review_dependency_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+    purl: str,
+    status: str,
+    reason_opt: Option<str>,
+    actor: str,
+) -> Result<(), (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    if status != "open" && status != "accepted" && status != "false_positive" {
+        return .Err((400, "invalid dependency review status '$status'"))
+    }
+    let pp: [pg.Param; 1] = [pg.Param.text(project_key)]
+    let pqr = match try conn.query("SELECT id FROM projects WHERE key = $1", pp, 0, .None) {
+        .Ok(q) if !q.rows.is_empty() => q
+        _ => return .Err((404, "project not found"))
+    }
+    let pid = cell_i64(pqr, 0, 0) ?? 0
+    let rp: pg.Param = match reason_opt {
+        .Some(r) if !r.trim().is_empty() => pg.Param.text(r.trim())
+        _ => pg.Param.null()
+    }
+    let params: [pg.Param; 5] = [
+        pg.Param.text("$pid"),
+        pg.Param.text(purl),
+        pg.Param.text(status),
+        rp,
+        pg.Param.text(actor),
+    ]
+    if (try conn.exec(
+        """
+INSERT INTO dependency_reviews (project_id, purl, advisory_id, status, reason, actor, updated_at)
+VALUES ($1::bigint, $2, '*', $3, $4, $5, now())
+ON CONFLICT (project_id, purl, advisory_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  reason = EXCLUDED.reason,
+  actor = EXCLUDED.actor,
+  updated_at = now()
+""",
+        params,
+        0,
+        .None,
+    )).is_err() {
+        return .Err((500, "failed saving dependency review"))
+    }
+    .Ok(())
+}

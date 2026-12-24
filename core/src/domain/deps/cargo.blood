@@ -1,0 +1,143 @@
+/// Pure-Blood Rust `Cargo.lock` (v1..v4) `LockfileParser` (`deps/cargo`) backed by `pkg/toml`.
+/// - Workspace members (packages without a registry/git `source`) are treated as root crates;
+///   any crate listed in a workspace member's `dependencies` array is marked `direct: true`, while
+///   all remaining third-party crates are marked `direct: false`.
+/// - Emits RFC Package URLs (`pkg:cargo/<name>@<version>`) with ecosystem `"cargo"`.
+namespace redline_core.domain.deps
+
+@derive(Copy)
+pub struct CargoLockfileParser {}
+
+pub fn CargoLockfileParser.new() -> CargoLockfileParser {
+    CargoLockfileParser {}
+}
+
+priv fn extract_dep_crate_name(raw_spec: str) -> str {
+    let trimmed = raw_spec.trim()
+    match try trimmed.find(" ") {
+        .Ok(sp) => {
+            let nv: view str = trimmed[0..sp]
+            nv.to_owned()
+        }
+        .Err(_) => trimmed
+    }
+}
+
+pub fn parse_cargo_lock(
+    rel_path: str,
+    raw: [u8],
+    max_bytes: u64,
+) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+    if raw.len() > max_bytes {
+        return .Err(redline_core.shared.Warning {
+            kind: .MalformedLockfile
+            path: rel_path.clone()
+            message: "Cargo.lock (${raw.len()} bytes) exceeds max_bytes ($max_bytes)"
+        })
+    }
+    let text = match try std.text.from_utf8_slice(raw) {
+        .Ok(t) => t
+        .Err(_) => {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "Cargo.lock contains invalid UTF-8"
+            })
+        }
+    }
+
+    let doc_opt: Result<toml.Value, str> = try {
+        .Ok(toml.parse_with(text, .V1_0)?)
+    } catch {
+        toml.Error { line, col, msg, .. } => .Err("line $line:$col: $msg")
+    }
+    let doc = match doc_opt {
+        .Ok(d) => d
+        .Err(m) => {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "invalid TOML in Cargo.lock: $m"
+            })
+        }
+    }
+
+    let .Some(packages) = doc.get_array("package") else {
+        return .Ok([])
+    }
+
+    // Pass 1: collect direct dependency crate names from root workspace packages (those with no `source`)
+    let direct_names: Set<str> = Set.new()
+    let has_workspace_root = false
+    for item in packages {
+        if item.get_str("source").is_none() {
+            has_workspace_root = true
+            if item.get_array("dependencies") is .Some(dep_arr) {
+                for dep_val in dep_arr {
+                    if dep_val is .Str(ds) {
+                        let _ = direct_names.insert(extract_dep_crate_name(ds))
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: emit all third-party crates (`source` is present)
+    let deps_by_purl: Map<str, redline_core.shared.Dependency> = Map.new()
+    for item in packages {
+        let .Some(name) = item.get_str("name") else { continue }
+        let .Some(version) = item.get_str("version") else { continue }
+        if item.get_str("source").is_none() {
+            // Skip workspace root member itself
+            continue
+        }
+        let is_direct = if has_workspace_root {
+            direct_names.contains(name)
+        } else {
+            true
+        }
+        let purl = redline_core.shared.format_purl("cargo", .None, name, version)
+        let prev_direct = match deps_by_purl.lookup(purl) {
+            .Some(old) => old.direct
+            .None => false
+        }
+        deps_by_purl.insert(purl.clone(), redline_core.shared.Dependency {
+            ecosystem: "cargo"
+            name
+            version
+            purl
+            direct: prev_direct || is_direct
+            license: ""
+            lockfile_path: rel_path.clone()
+        })
+    }
+
+    let list: Vec<redline_core.shared.Dependency> = []
+    for k in deps_by_purl.keys_view() {
+        if deps_by_purl.lookup(k) is .Some(d) { list.push(d) }
+    }
+    list.sort_by { a, b => redline_core.shared.Dependency.cmp_canonical(a, b) }
+    .Ok(list)
+}
+
+impl redline_core.shared.LockfileParser for CargoLockfileParser {
+    fn ecosystem(parser: Self) -> str {
+        let _ = parser
+        "cargo"
+    }
+
+    fn matches_path(parser: Self, rel_path: str) -> bool {
+        let _ = parser
+        rel_path == "Cargo.lock" || rel_path.ends_with("/Cargo.lock")
+    }
+
+    fn parse_lockfile(
+        parser: Self,
+        rel_path: str,
+        raw: [u8],
+        max_bytes: u64,
+    ) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+        let _ = parser
+        parse_cargo_lock(rel_path, raw, max_bytes)
+    }
+}

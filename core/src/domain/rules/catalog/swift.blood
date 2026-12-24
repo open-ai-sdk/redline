@@ -1,0 +1,357 @@
+/// Built-in Swift rule catalog (`rules/catalog/swift`): 22 AST/semantic rules + 5 taint rules
+/// = 27 built-in Swift rules under the reserved `swift/` prefix.
+namespace redline_core.domain.rules.catalog.swift
+
+priv fn meta(
+    id: str,
+    severity: redline_core.shared.Severity,
+    category: redline_core.shared.Category,
+    title: str,
+    effort: u32,
+) -> redline_core.shared.RuleMeta {
+    redline_core.shared.RuleMeta {
+        id: id.clone()
+        lang: .Swift
+        severity
+        category
+        title: title.clone()
+        effort_minutes: effort
+        is_custom: false
+    }
+}
+
+pub fn swift_builtin_catalog() -> Vec<redline_core.shared.RuleMeta> {
+    [
+        meta("swift/self-assignment", .Major, .Bug, "Disallow assigning a variable to itself", 10),
+        meta("swift/identical-operands", .Major, .Bug, "Disallow identical operands in binary expressions", 10),
+        meta("swift/duplicate-switch-case", .Critical, .Bug, "Disallow duplicate switch case patterns", 10),
+        meta("swift/same-if-condition", .Critical, .Bug, "Disallow duplicate conditions in if / else if chains", 10),
+        meta("swift/unreachable-code", .Major, .Bug, "Disallow unreachable statements after return, throw, break, or continue", 10),
+        meta("swift/empty-catch-block", .Major, .CodeSmell, "Disallow empty catch blocks that swallow errors", 10),
+        meta("swift/force-unwrap", .Minor, .CodeSmell, "Avoid force-unwrapping optionals with '!'; use guard let or ??", 10),
+        meta("swift/force-try", .Major, .CodeSmell, "Avoid 'try!' which traps at runtime on thrown errors", 15),
+        meta("swift/force-cast", .Major, .CodeSmell, "Avoid 'as!' force casts; prefer conditional 'as?'", 10),
+        meta("swift/redundant-bool-literal", .Minor, .CodeSmell, "Simplify == true / == false comparisons", 5),
+        meta("swift/empty-function", .Minor, .CodeSmell, "Avoid empty function bodies without an explanatory comment", 5),
+        meta("swift/collapsible-if", .Minor, .CodeSmell, "Merge nested if statements without else", 5),
+        meta("swift/print-in-production", .Minor, .CodeSmell, "Prefer os.Logger over print() in production Swift code", 5),
+        meta("swift/hardcoded-secret", .Blocker, .Vulnerability, "Disallow hardcoded passwords, API keys, or tokens", 30),
+        meta("swift/weak-crypto-hash", .Critical, .Vulnerability, "Disallow Insecure.MD5, Insecure.SHA1, CC_MD5, and CC_SHA1", 20),
+        meta("swift/weak-cipher", .Critical, .Vulnerability, "Disallow DES, 3DES, RC4, and ECB-mode CommonCrypto ciphers", 20),
+        meta("swift/insecure-http-url", .Major, .Vulnerability, "Avoid cleartext http:// URLs for non-localhost endpoints", 15),
+        meta("swift/file-protection-none", .Critical, .Vulnerability, "Avoid FileProtectionType.none / .noFileProtection on sensitive files", 20),
+        meta("swift/userdefaults-sensitive", .Critical, .Vulnerability, "Store secrets in Keychain instead of UserDefaults", 20),
+        meta("swift/pasteboard-sensitive", .Major, .Vulnerability, "Avoid writing sensitive tokens or passwords to UIPasteboard.general", 15),
+        meta("swift/sql-interpolation", .Critical, .Vulnerability, "Disallow building SQL queries via string concatenation or \\(...) interpolation", 25),
+        meta("swift/webkit-javascript-open-windows", .Major, .Vulnerability, "Audit javaScriptCanOpenWindowsAutomatically = true in WKPreferences", 15),
+        // 5 built-in Swift taint rules
+        meta("swift/sql-injection", .Blocker, .Vulnerability, "SQL query built from untrusted Swift Vapor request input", 30),
+        meta("swift/command-injection", .Blocker, .Vulnerability, "OS command built from untrusted Swift Vapor request input", 30),
+        meta("swift/path-injection", .Critical, .Vulnerability, "Filesystem path built from untrusted Swift Vapor request input", 25),
+        meta("swift/open-redirect", .Major, .Vulnerability, "HTTP redirect target built from untrusted Swift Vapor request input", 20),
+        meta("swift/ssrf", .Critical, .Vulnerability, "Outbound HTTP request URL built from untrusted Swift Vapor request input", 25),
+    ]
+}
+
+priv fn ascii_lower_swift(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+pub fn run_builtin_swift_rules(
+    ctx: redline_core.domain.rules.FileRuleContext,
+    arena: redline_core.domain.IrArena,
+    sem: redline_core.domain.SemanticModel,
+) -> Vec<redline_core.shared.Issue> {
+    let _ = sem
+    let issues: Vec<redline_core.shared.Issue> = []
+    let is_test = ctx.rel_path.contains("Tests/") || ctx.rel_path.ends_with("Tests.swift")
+
+    for raw_i in 0..arena.nodes.len() {
+        let nid = redline_core.domain.NodeId { idx: raw_i.to_u32() }
+        let node = arena.nodes[raw_i]
+        let ch = arena.children_of(nid)
+
+        if (node.kind is .AssignExpr) && ch.len() == 2 {
+            let op_s = match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "=" }
+            let ltxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+            let rtxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])
+            if op_s == "=" && !ltxt.is_empty() && ltxt == rtxt && ctx.is_rule_enabled("swift/self-assignment") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/self-assignment", .Major, .Bug, 10,
+                    "Remove self-assignment of '$ltxt'.",
+                ))
+            }
+            if ltxt.ends_with("javaScriptCanOpenWindowsAutomatically") && rtxt == "true"
+                && ctx.is_rule_enabled("swift/webkit-javascript-open-windows") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/webkit-javascript-open-windows", .Major, .Vulnerability, 15,
+                    "Enabling javaScriptCanOpenWindowsAutomatically allows unprompted popup windows.",
+                ))
+            }
+            if ltxt.starts_with("UIPasteboard.general.") && ctx.is_rule_enabled("swift/pasteboard-sensitive") {
+                let r_lo = ascii_lower_swift(rtxt)
+                if r_lo.contains("password") || r_lo.contains("token") || r_lo.contains("secret") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "swift/pasteboard-sensitive", .Major, .Vulnerability, 15,
+                        "Avoid copying sensitive credentials to UIPasteboard.general.",
+                    ))
+                }
+            }
+        }
+
+        if node.kind is .UnaryExpr {
+            let raw_u = redline_core.domain.rules.node_source_text(ctx.src, arena, nid)
+            if raw_u.starts_with("try!") && ctx.is_rule_enabled("swift/force-try") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/force-try", .Major, .CodeSmell, 15,
+                    "Avoid 'try!'; handle thrown errors with do/catch or 'try?'.",
+                ))
+            } else if arena.get_ext(nid) is .Some(ue) && ue.tag == "postfix" && ue.text == "!"
+                && !raw_u.starts_with("try!") && !raw_u.contains("as!")
+                && ctx.is_rule_enabled("swift/force-unwrap") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/force-unwrap", .Minor, .CodeSmell, 10,
+                    "Avoid force-unwrapping with '!'; unwrap safely with guard let, if let, or '??'.",
+                ))
+            }
+        }
+
+        if node.kind is .LiteralString | .TemplateString {
+            let lit = redline_core.domain.rules.node_source_text(ctx.src, arena, nid)
+            if lit.starts_with("\"http://") && !lit.contains("localhost") && !lit.contains("127.0.0.1")
+                && ctx.is_rule_enabled("swift/insecure-http-url") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/insecure-http-url", .Major, .Vulnerability, 15,
+                    "Cleartext 'http://' URL transmits data without TLS encryption.",
+                ))
+            }
+            if (node.kind is .TemplateString) && lit.contains("\\(") && ctx.is_rule_enabled("swift/sql-interpolation") {
+                let l_lo = ascii_lower_swift(lit)
+                if (l_lo.contains("select ") && l_lo.contains(" from ")) || l_lo.contains("insert into ") || l_lo.contains("delete from ") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "swift/sql-interpolation", .Critical, .Vulnerability, 25,
+                        "Interpolating values directly into SQL strings risks SQL injection.",
+                    ))
+                }
+            }
+        }
+
+        if (node.kind is .BinaryExpr) && ch.len() == 2 {
+            let op_s = match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "" }
+            let ltxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+            let rtxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])
+
+            if (op_s == "==" || op_s == "!=" || op_s == "===" || op_s == "!==" || op_s == "<" || op_s == ">" || op_s == "&&" || op_s == "||")
+                && !ltxt.is_empty() && ltxt == rtxt && !ltxt.contains("(")
+                && ctx.is_rule_enabled("swift/identical-operands") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/identical-operands", .Major, .Bug, 10,
+                    "Identical operand '$ltxt' on both sides of '$op_s'.",
+                ))
+            }
+            if (op_s == "==" || op_s == "!=") && (rtxt == "true" || rtxt == "false" || ltxt == "true" || ltxt == "false")
+                && ctx.is_rule_enabled("swift/redundant-bool-literal") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/redundant-bool-literal", .Minor, .CodeSmell, 5,
+                    "Simplify redundant boolean literal comparison.",
+                ))
+            }
+            let l_lo = ascii_lower_swift(ltxt)
+            if op_s == "+" && ((l_lo.contains("select ") && l_lo.contains(" from ")) || l_lo.contains("insert into "))
+                && ctx.is_rule_enabled("swift/sql-interpolation") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/sql-interpolation", .Critical, .Vulnerability, 25,
+                    "Use bound SQL parameters instead of string concatenation.",
+                ))
+            }
+        }
+
+        if (node.kind is .SwitchStmt) && ctx.is_rule_enabled("swift/duplicate-switch-case") {
+            let seen: Set<str> = Set.new()
+            for sc_id in ch {
+                if arena.node(sc_id) is .Some(sn) && (sn.kind is .SwitchCase) {
+                    if arena.get_ext(sc_id) is .Some(se) && se.tag != "default" && !se.text.is_empty() {
+                        if !seen.insert(se.text.clone()) {
+                            issues.push(redline_core.domain.rules.make_node_issue(
+                                ctx, arena, sc_id, "swift/duplicate-switch-case", .Critical, .Bug, 10,
+                                "Duplicate switch case '${se.text}'.",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (node.kind is .CatchClause) && ch.is_empty() && ctx.is_rule_enabled("swift/empty-catch-block") {
+            let ctxt = redline_core.domain.rules.node_source_text(ctx.src, arena, nid)
+            if !ctxt.contains("//") && !ctxt.contains("/*") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/empty-catch-block", .Major, .CodeSmell, 10,
+                    "Empty catch block silently swallows thrown errors.",
+                ))
+            }
+        }
+
+        if (node.kind is .IfStmt) && ch.len() >= 2 {
+            let is_guard = match arena.get_ext(nid) { .Some(e) => e.tag == "guard", .None => false }
+            if !is_guard {
+                let c1 = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+                let then_ch = arena.children_of(ch[1])
+                if ch.len() == 2 && then_ch.len() == 1 && ctx.is_rule_enabled("swift/collapsible-if") {
+                    if arena.node(then_ch[0]) is .Some(in_if) && (in_if.kind is .IfStmt) && arena.children_of(then_ch[0]).len() == 2 {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, nid, "swift/collapsible-if", .Minor, .CodeSmell, 5,
+                            "Merge nested 'if' statements.",
+                        ))
+                    }
+                }
+                if ch.len() == 3 && ctx.is_rule_enabled("swift/same-if-condition") {
+                    for el_c in arena.children_of(ch[2]) {
+                        if arena.node(el_c) is .Some(eln) && (eln.kind is .IfStmt) {
+                            let el_ch = arena.children_of(el_c)
+                            if !el_ch.is_empty() && c1 == redline_core.domain.rules.node_source_text(ctx.src, arena, el_ch[0]) {
+                                issues.push(redline_core.domain.rules.make_node_issue(
+                                    ctx, arena, el_c, "swift/same-if-condition", .Critical, .Bug, 10,
+                                    "Duplicate condition '$c1' in if / else if chain.",
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if node.kind is .Block | .SwitchCase {
+            let saw_term = false
+            for st_id in ch {
+                if saw_term && ctx.is_rule_enabled("swift/unreachable-code") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, st_id, "swift/unreachable-code", .Major, .Bug, 10,
+                        "Unreachable statement after return, throw, break, or continue.",
+                    ))
+                    break
+                }
+                if arena.node(st_id) is .Some(sn) && (sn.kind is .ReturnStmt | .ThrowStmt | .BreakStmt | .ContinueStmt) {
+                    saw_term = true
+                }
+            }
+        }
+
+        if node.kind is .FunctionDecl | .MethodDecl {
+            let fname = match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "" }
+            for fc in ch {
+                if arena.node(fc) is .Some(fcn) && (fcn.kind is .Block) && arena.children_of(fc).is_empty()
+                    && fname != "init" && fname != "deinit" && ctx.is_rule_enabled("swift/empty-function") {
+                    let btxt = redline_core.domain.rules.node_source_text(ctx.src, arena, fc)
+                    if !btxt.contains("//") && !btxt.contains("/*") {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, nid, "swift/empty-function", .Minor, .CodeSmell, 5,
+                            "Function '$fname' has an empty body.",
+                        ))
+                    }
+                }
+            }
+        }
+
+        if (node.kind is .VarDecl) && !ch.is_empty() && ctx.is_rule_enabled("swift/hardcoded-secret") {
+            let vname_lo = ascii_lower_swift(match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "" })
+            if (vname_lo.contains("password") || vname_lo.contains("secret") || vname_lo.contains("apikey") || vname_lo.contains("api_key") || vname_lo.contains("token"))
+                && !vname_lo.contains("env") && !vname_lo.contains("keychain") {
+                let rhs = ch[ch.len() - 1]
+                let rtxt = redline_core.domain.rules.node_source_text(ctx.src, arena, rhs)
+                if arena.node(rhs) is .Some(rn) && (rn.kind is .LiteralString) && rtxt.len() >= 6 && !rtxt.contains(" ") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "swift/hardcoded-secret", .Blocker, .Vulnerability, 30,
+                        "Hardcoded secret assigned to '$vname_lo'.",
+                    ))
+                }
+            }
+        }
+
+        if node.kind is .MemberExpr {
+            let mtxt = redline_core.domain.rules.node_source_text(ctx.src, arena, nid)
+            if (mtxt.starts_with("Insecure.MD5") || mtxt.starts_with("Insecure.SHA1"))
+                && ctx.is_rule_enabled("swift/weak-crypto-hash") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/weak-crypto-hash", .Critical, .Vulnerability, 20,
+                    "Weak digest '$mtxt'; prefer SHA256 or SHA512 from CryptoKit.",
+                ))
+            }
+            if (mtxt.ends_with(".noFileProtection") || mtxt == "FileProtectionType.none")
+                && ctx.is_rule_enabled("swift/file-protection-none") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/file-protection-none", .Critical, .Vulnerability, 20,
+                    "Disabling iOS/macOS data protection leaves files unencrypted at rest.",
+                ))
+            }
+        }
+
+        if (node.kind is .Ident) && ctx.is_rule_enabled("swift/weak-cipher") {
+            let itxt = redline_core.domain.rules.node_source_text(ctx.src, arena, nid)
+            if itxt == "kCCAlgorithmDES" || itxt == "kCCAlgorithm3DES" || itxt == "kCCAlgorithmRC4" || itxt == "kCCOptionECBMode" {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/weak-cipher", .Critical, .Vulnerability, 20,
+                    "Broken cipher/mode '$itxt'; prefer CryptoKit AES.GCM or ChaChaPoly.",
+                ))
+            }
+        }
+
+        if node.kind is .CallExpr {
+            let cname = redline_core.domain.rules.callee_full_name(ctx.src, arena, nid)
+            if !is_test && cname == "print" && ctx.is_rule_enabled("swift/print-in-production") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/print-in-production", .Minor, .CodeSmell, 5,
+                    "Prefer os.Logger over print() in production Swift code.",
+                ))
+            }
+            if (cname == "CC_MD5" || cname == "CC_SHA1") && ctx.is_rule_enabled("swift/weak-crypto-hash") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "swift/weak-crypto-hash", .Critical, .Vulnerability, 20,
+                    "Deprecated weak CommonCrypto hash '$cname'; prefer CryptoKit SHA256.",
+                ))
+            }
+            if cname == "UserDefaults.standard.set" && ch.len() >= 3 && ctx.is_rule_enabled("swift/userdefaults-sensitive") {
+                let full_c = ascii_lower_swift(redline_core.domain.rules.node_source_text(ctx.src, arena, nid))
+                if full_c.contains("password") || full_c.contains("token") || full_c.contains("secret") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "swift/userdefaults-sensitive", .Critical, .Vulnerability, 20,
+                        "Store sensitive secrets in Keychain instead of UserDefaults.",
+                    ))
+                }
+            }
+        }
+    }
+
+    let lines = ctx.src.lines()
+    for li in 0..lines.len() {
+        let ltxt = lines[li].trim()
+        if !ltxt.starts_with("//") && ltxt.contains(" as! ") && ctx.is_rule_enabled("swift/force-cast") {
+            let ln = (li + 1).to_u32()
+            let snip = redline_core.shared.SourceSnippet.from_source(ctx.src, ln, 1, ln, (lines[li].len() + 1).to_u32())
+            issues.push(redline_core.shared.Issue {
+                rule_id: "swift/force-cast"
+                severity: .Major
+                category: .CodeSmell
+                status: .Open
+                message: "Avoid force-casting with 'as!'; prefer conditional 'as?'."
+                path: ctx.rel_path.clone()
+                line: ln
+                col: 1
+                end_line: ln
+                end_col: (lines[li].len() + 1).to_u32()
+                effort_minutes: 10
+                is_new: false
+                fingerprint: ""
+                snippet: snip
+                taint_steps: []
+            })
+        }
+    }
+
+    issues
+}

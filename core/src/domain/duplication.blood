@@ -1,0 +1,203 @@
+/// Deterministic FNV-1a rolling-window token clone detector (`duplication`).
+/// `duplication.rs`). Ignores `Comment` and `ImportDecl` spans via `SyntaxTable`, hashes fixed-size
+/// token windows across canonically sorted files, and uses a `copied_until` cursor for linear-time
+/// clone extension without quadratic re-scanning.
+namespace redline_core.domain
+
+pub const DEFAULT_CLONE_WINDOW_TOKENS: u64 = 50
+pub const MAX_BUCKET_OCCURRENCES: u64 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DupToken {
+    pub line: u32
+    pub end_line: u32
+    pub hash: u64
+}
+
+pub struct FileDupInput {
+    pub path: str
+    pub tokens: Vec<DupToken>
+}
+
+pub struct DuplicationSummary {
+    pub duplicated_lines_by_file: Map<str, Vec<u32>>
+    pub total_duplicated_lines: u64
+}
+
+/// Extracts normalized `DupToken` stream for one file, excluding comments, EOF, and `ImportDecl`
+/// byte ranges (per `SyntaxTable.is_dup_ignored`) and normalizing string/numeric literal hashes by
+/// kind so structural clones with renamed literals still match when appropriate, while identifiers
+/// keep their exact FNV-1a lexeme hash.
+pub fn extract_dup_tokens(
+    lang: redline_core.shared.Lang,
+    line_idx: LineIndex,
+    arena: IrArena,
+    tokens: [LexToken],
+) -> Vec<DupToken> {
+    let table = redline_core.shared.syntax_table_for(lang)
+    let ignored_spans: Vec<(u32, u32)> = []
+    for n in arena.nodes {
+        if table.is_dup_ignored(n.kind) && n.end > n.start {
+            ignored_spans.push((n.start, n.end))
+        }
+    }
+
+    let out: Vec<DupToken> = []
+    for tok in tokens {
+        if tok.kind is .Eof | .LineComment | .BlockComment | .Invalid {
+            continue
+        }
+        let in_ignored: bool = for (ig_s, ig_e) in ignored_spans {
+            if tok.start >= ig_s && tok.end <= ig_e {
+                break true
+            }
+        } else {
+            false
+        }
+        if in_ignored { continue }
+        let sp = line_idx.span_for(tok.start.to_u64(), tok.end.to_u64())
+        out.push(DupToken {
+            line: sp.line
+            end_line: sp.end_line
+            hash: tok.hash
+        })
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn hash_token_window(tokens: [DupToken], start: u64, win: u64) -> u64 {
+    let h: u64 = redline_core.shared.FNV1A_64_OFFSET
+    for off in 0..win {
+        h = (h ^ tokens[start + off].hash) * redline_core.shared.FNV1A_64_PRIME
+    }
+    h
+}
+
+priv fn windows_equal(a: [DupToken], a_start: u64, b: [DupToken], b_start: u64, win: u64) -> bool {
+    for off in 0..win {
+        if a[a_start + off].hash != b[b_start + off].hash {
+            return false
+        }
+    }
+    true
+}
+
+/// Runs deterministic cross-file & intra-file token duplication detection across `files`.
+pub fn detect_duplication(files: [FileDupInput], window_tokens: u64) -> DuplicationSummary {
+    let win = if window_tokens < 4 { 4 } else { window_tokens }
+    // Sort file indices by canonical path so bucket ordering is 100% deterministic.
+    let order: Vec<u64> = Vec.with_capacity(files.len())
+    for i in 0..files.len() { order.push(i) }
+    order.sort_by { ia, ib => files[ia].path.cmp(files[ib].path) }
+
+    // Map `window_hash -> Vec<(file_slot, tok_offset)>` capped per bucket to prevent HashDoS / boilerplate blowup.
+    let buckets: Map<u64, Vec<(u64, u64)>> = Map.new()
+    for slot in 0..order.len() {
+        let f_idx = order[slot]
+        let toks = files[f_idx].tokens.view_of()
+        if toks.len() < win { continue }
+        let max_start = toks.len() - win
+        let pos: u64 = 0
+        while pos <= max_start {
+            let wh = hash_token_window(toks, pos, win)
+            let list: Vec<(u64, u64)> = buckets.lookup(wh) ?? []
+            if list.len() < MAX_BUCKET_OCCURRENCES {
+                list.push((slot, pos))
+                buckets.insert(wh, move list)
+            }
+            pos += 1
+        }
+    }
+
+    let dup_line_sets: Vec<Set<u32>> = Vec.with_capacity(order.len())
+    for _ in 0..order.len() {
+        dup_line_sets.push(Set.new())
+    }
+
+    for slot in 0..order.len() {
+        let f_idx = order[slot]
+        let toks = files[f_idx].tokens.view_of()
+        if toks.len() < win { continue }
+        let max_start = toks.len() - win
+        let copied_until: u64 = 0
+        let pos: u64 = 0
+
+        while pos <= max_start {
+            if pos < copied_until {
+                pos += 1
+                continue
+            }
+            let wh = hash_token_window(toks, pos, win)
+            let best_len: u64 = 0
+            if buckets.get_view(wh) is .Some(candidates) {
+                for (other_slot, other_pos) in candidates.view_of() {
+                    // Disjointness check when matching within the same file
+                    if other_slot == slot {
+                        let diff = if pos > other_pos { pos - other_pos } else { other_pos - pos }
+                        if diff < win { continue }
+                    }
+                    let other_toks = files[order[other_slot]].tokens.view_of()
+                    if !windows_equal(toks, pos, other_toks, other_pos, win) {
+                        continue
+                    }
+                    // Extend matching run linearly while keeping same-file runs disjoint.
+                    let run = win
+                    while pos + run < toks.len() && other_pos + run < other_toks.len() {
+                        if other_slot == slot {
+                            if pos < other_pos && pos + run >= other_pos { break }
+                            if other_pos < pos && other_pos + run >= pos { break }
+                        }
+                        if toks[pos + run].hash != other_toks[other_pos + run].hash {
+                            break
+                        }
+                        run += 1
+                    }
+                    // Mark lines on the peer occurrence too
+                    let peer_start_line = other_toks[other_pos].line
+                    let peer_end_line = other_toks[other_pos + run - 1].end_line
+                    let pl = peer_start_line
+                    while pl <= peer_end_line {
+                        let _ = dup_line_sets[other_slot].insert(pl)
+                        pl += 1
+                    }
+                    if run > best_len {
+                        best_len = run
+                    }
+                }
+            }
+
+            if best_len >= win {
+                let start_ln = toks[pos].line
+                let end_ln = toks[pos + best_len - 1].end_line
+                let ln = start_ln
+                while ln <= end_ln {
+                    let _ = dup_line_sets[slot].insert(ln)
+                    ln += 1
+                }
+                copied_until = pos + best_len - win + 1
+            }
+            pos += 1
+        }
+    }
+
+    let by_file: Map<str, Vec<u32>> = Map.new()
+    let total_dup: u64 = 0
+    for slot in 0..order.len() {
+        let path = files[order[slot]].path.clone()
+        let lines_vec: Vec<u32> = []
+        for ln in dup_line_sets[slot].items_view() {
+            lines_vec.push(ln)
+        }
+        lines_vec.sort()
+        total_dup += lines_vec.len()
+        if !lines_vec.is_empty() {
+            by_file.insert(path, move lines_vec)
+        }
+    }
+
+    DuplicationSummary {
+        duplicated_lines_by_file: by_file
+        total_duplicated_lines: total_dup
+    }
+}

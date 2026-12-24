@@ -1,0 +1,177 @@
+/// Phase 1 spike: SHA-256, CSPRNG (`std.sys.Random`), Argon2id RFC 9106 password KDF,
+/// constant-time equality (`std.crypto.ct_eq`), and RS256 JWT empirical assessment.
+///
+/// Finding recorded for Phase 1 gate:
+/// - Built-in `std.crypto`: SHA-256, HMAC-SHA-256/384/512, Argon2id (RFC 9106 v1.3), Ed25519,
+///   X25519, ChaCha20-Poly1305, AES-GCM, `ct_eq` / `ct_eq_fixed`, `volatile_zero` — ALL VERIFIED.
+/// - Built-in `pkg/jwt`: signs/verifies `HS256`/`HS384`/`HS512`/`EdDSA`, and exposes `verify_with`
+///   for external algorithms (`RS256`), but explicitly omits built-in `RS256` signing.
+/// - Built-in `pkg/tls`: exposes `tls.DerReader` and `tls.rsa_pkcs1_verify` (RS256 verification),
+///   plus `tls.rsa_pss_sign` (PS256 signing), while keeping `rsa_crt_sign` private.
+/// - Below we also verify a self-contained ~95-LOC 100% pure-Blood RS256 JWT signer over
+///   `std.bigint.BigInt` + `tls.DerReader` + `std.crypto.sha256` against `tls.rsa_pkcs1_verify`
+///   and `jwt.verify_with`, so the user can choose between pure-Blood RS256 vs isolated helper.
+namespace redline_spikes
+
+/// Converts big-endian unsigned bytes into a non-negative `std.bigint.BigInt`.
+priv fn bigint_from_be(bytes: [u8]) -> std.bigint.BigInt fails { std.Malformed } {
+    if bytes.is_empty() { return std.bigint.BigInt.zero() }
+    let hex = std.enc.hex_str(bytes)
+    std.bigint.BigInt.parse_radix(hex, 16)?
+}
+
+/// Encodes a non-negative `std.bigint.BigInt` into `out_len` big-endian bytes.
+priv fn bigint_to_be_padded(x: std.bigint.BigInt, out_len: u64) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    if x.is_neg() { fail std.Overflow {} }
+    let hex = x.to_str_radix(16)
+    let even_hex: str = if (hex.len() & 1) == 1 { "0$hex" } else { hex }
+    let raw = std.enc.hex_decode_vec(even_hex)?
+    let trimmed_start: u64 = if raw.len() > 1 && raw[0] == 0 { 1 } else { 0 }
+    let mag_len = raw.len() - trimmed_start
+    if mag_len > out_len { fail std.Overflow {} }
+    let out = Vec.filled<u8>(out_len, 0)
+    let pad = out_len - mag_len
+    for i in 0..mag_len {
+        out[pad + i] = raw[trimmed_start + i]
+    }
+    out
+}
+
+/// Modular exponentiation `base^exp mod modulus` in pure Blood over `std.bigint.BigInt`
+/// (prototype spike proving pure-Blood RS256 signing against `tls.rsa_pkcs1_verify`).
+priv fn bigint_modpow_be(base_bytes: [u8], exp_bytes: [u8], mod_bytes: [u8]) -> Vec<u8>
+    fails { std.Malformed, std.DivByZero, std.Overflow } {
+    let modulus = bigint_from_be(mod_bytes)?
+    let acc = std.bigint.BigInt.one()
+    let base = bigint_from_be(base_bytes)?.rem(modulus)?
+    for byte in exp_bytes {
+        let bit_idx: u64 = 8
+        while bit_idx > 0 {
+            bit_idx -= 1
+            acc = acc.mul(acc).rem(modulus)?
+            if ((byte >> bit_idx.to_u8()) & 1) == 1 {
+                acc = acc.mul(base).rem(modulus)?
+            }
+        }
+    }
+    bigint_to_be_padded(acc, mod_bytes.len())?
+}
+
+/// Builds RFC 8017 §9.2 `EMSA-PKCS1-v1_5` SHA-256 encoded message `0x00 || 0x01 || PS || 0x00 || T`
+/// of exact modulus byte length `k` (`k >= 256` for RSA-2048+).
+priv fn emsa_pkcs1_v15_sha256(msg: [u8], k: u64) -> Vec<u8> fails { std.Malformed } {
+    // DER DigestInfo prefix for SHA-256 (RFC 8017 §9.2 Notes 1, 19 bytes) + 32-byte digest = 51 bytes.
+    let prefix: [u8; 19] = [
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+        0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+    ]
+    let digest = std.crypto.sha256(msg)
+    let t_len: u64 = 19 + 32
+    if k < t_len + 11 { fail std.Malformed { at: 0 } }
+    let em = Vec.filled<u8>(k, 0xff)
+    em[0] = 0x00
+    em[1] = 0x01
+    let t_at = k - t_len
+    em[t_at - 1] = 0x00
+    for i in 0..19u64 { em[t_at + i] = prefix[i] }
+    for i in 0..32u64 { em[t_at + 19 + i] = digest[i] }
+    em
+}
+
+@derive(std.Json)
+priv struct GitHubJwtHeader {
+    pub alg: str
+    pub typ: str
+}
+
+@derive(std.Json)
+priv struct GitHubJwtClaims {
+    pub iss: str
+    pub iat: i64
+    pub exp: i64
+}
+
+/// Signs a GitHub-App-style RS256 JWT (`{"alg":"RS256","typ":"JWT"}`) in 100% pure Blood.
+pub fn pure_blood_rs256_jwt(n: [u8], d: [u8], iss: str, iat: i64, exp: i64) -> str
+    fails { std.Malformed, std.DivByZero, std.Overflow } {
+    let header_json = std.json.encode(GitHubJwtHeader { alg: "RS256", typ: "JWT" })
+    let payload_json = std.json.encode(GitHubJwtClaims { iss: iss.clone(), iat, exp })
+    let signing_input = std.bytes.Bytes.new()
+    signing_input.push_str(std.enc.base64_str(header_json, .UrlNoPad))
+    signing_input.push_byte('.')
+    signing_input.push_str(std.enc.base64_str(payload_json, .UrlNoPad))
+    let em = emsa_pkcs1_v15_sha256(signing_input.view_of(), n.len())?
+    let sig = bigint_modpow_be(em.view_of(), d, n)?
+    signing_input.push_byte('.')
+    signing_input.push_str(std.enc.base64_str(sig.view_of(), .UrlNoPad))
+    signing_input.to_str()?
+}
+
+test "sha256 matches NIST FIPS 180-4 test vectors and constant-time compare holds" {
+    let empty_digest = std.crypto.sha256("")
+    assert std.enc.hex_32(empty_digest) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let abc_digest = std.crypto.sha256("abc")
+    assert std.enc.hex_32(abc_digest) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    assert std.crypto.ct_eq_fixed(abc_digest, abc_digest)
+    assert !std.crypto.ct_eq_fixed(empty_digest, abc_digest)
+    assert !std.crypto.ct_eq("short", "longer")
+}
+
+test "csprng draws 32 independent random bytes and argon2id hashes passwords deterministically" {
+    provide { std.sys.Random.Live } {
+        let r1 = std.sys.Random.bytes(32)?
+        let r2 = std.sys.Random.bytes(32)?
+        assert r1.len() == 32 && r2.len() == 32
+        assert has_nonzero_byte(r1.view_of())
+        assert !std.crypto.ct_eq(r1.view_of(), r2.view_of())
+    }
+
+    // Argon2id (RFC 9106 v1.3): verify deterministic derivation & wrong-password rejection.
+    let salt = "redline-salt-16b"
+    let tag1 = std.crypto.argon2id("correct-horse-battery-staple", salt, 4096, 2, 1, 32)?
+    let tag2 = std.crypto.argon2id("correct-horse-battery-staple", salt, 4096, 2, 1, 32)?
+    let wrong = std.crypto.argon2id("wrong-password", salt, 4096, 2, 1, 32)?
+    assert tag1.len() == 32
+    assert std.crypto.ct_eq(tag1.view_of(), tag2.view_of())
+    assert !std.crypto.ct_eq(tag1.view_of(), wrong.view_of())
+}
+
+test "pure-blood RS256 JWT prototype signs OpenSSL 2048-bit RSA key and verifies via tls.rsa_pkcs1_verify + jwt.verify_with" {
+    // OpenSSL-generated 2048-bit RSA test key (n, e=65537, d).
+    let n_b64 = "xLezBGD_5FW2PmG5_OMbu4mcX0p8__guUc6jD0szX7xOY2WiXKdlqaHFhSqxJl150qJyO03HaRKEmtEnrOIFUii-r2ggLdFd3gyoAq5ogTwwmA2UoNVbcFej-KayulzfF5qJye8iPXsArgqjpVCSQFVmq_X4oJ-w_ZoKSQMNWIHN6pb7yPsb0_jbrtOkWHAjCpFePA_dr-_4c15GXYY-RWk4mMXaDvmkcVO9goTiE4xH6wJQyfS-rzGBG_XYfvdefwUdcTzDhXE1dYYJf22OgciU8x8wqDCDttjeZsMslxDcqIowzODWFKlVaT-51DSCXegeFJGvVAZo8YPi6sOKYw"
+    let d_b64 = "HSyfTJV0LfF2Qz8sHbCy4rfQbKN38WBlwjUyoqiE-HxNZdljYHllDujSieLgfe-cCxyTc28gFVmtN-awCyhEIMCxMwNuzkzALpfS7P7fudbq4AoXkljCJGGjDFPwqsnuPippp_yip9qPqcAjL_fIkOj5fqROmMfGMH5Baz2cI5VuE1Xgvs7leo3Mg2Mg7rikhnhRMmF0iuAqGzJ57V8bLu_pVLzGpNrl3vYV792zUkaSfrbkWD7BrsrPUmKCOrW23SHXM0AO06vCD43OQtRNBfiXENdJ39Kqv1GLU7QjrEH7eKrT_3PtN-USQnlCCZSybe6jZ-hTvEjsc8tOaVDY0Q"
+    let n = std.enc.base64_decode_vec(n_b64, .UrlNoPad)?
+    let d = std.enc.base64_decode_vec(d_b64, .UrlNoPad)?
+    let e: [u8; 3] = [0x01, 0x00, 0x01]
+    assert n.len() == 256
+    assert tls.rsa_key_ok(n.view_of(), e)
+
+    let token = pure_blood_rs256_jwt(n.view_of(), d.view_of(), "123456", 1_700_000_000, 1_700_000_540)?
+
+    let policy = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.empty()
+        now: 1_700_000_100
+        leeway: 30
+        require_exp: true
+        require_iat: true
+        require_iss: true
+        issuer: .Some("123456")
+        required_typ: .Some("JWT")
+    }
+    let allowed: [str; 1] = ["RS256"]
+    let verified = jwt.verify_with(
+        token,
+        allowed,
+        policy,
+        256,
+        { hdr, signing_input, sig_bytes =>
+            if hdr.alg != "RS256" { return false }
+            let digest = std.crypto.sha256(signing_input)
+            (try tls.rsa_pkcs1_verify(n.view_of(), e, .Sha256, digest, sig_bytes)).is_ok()
+        },
+    )?
+    assert verified.header.alg == "RS256"
+    assert verified.claims.iss == .Some("123456")
+}

@@ -1,0 +1,86 @@
+/// Phase 1 spike: child process pipe concurrent draining (>256 KiB without deadlock),
+/// watchdog timeout kill with zero zombie processes, `RLIMIT_CORE=0` / `RLIMIT_NOFILE` via
+/// `extern service`, and OS sandbox FFI feasibility probe.
+namespace redline_spikes
+
+@derive(Copy)
+@repr(C)
+pub struct RLimit {
+    pub cur: u64
+    pub max: u64
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service RlimitSys {
+    fn getrlimit(resource: i32, mut rlim: RLimit) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(resource: i32, rlim: RLimit) -> i32 fails { std.os.Errno } = "setrlimit"
+}
+
+priv fn rlimit_core_id() -> i32 {
+    // RLIMIT_CORE is 4 on both macOS (Darwin `<sys/resource.h>`) and Linux (`<bits/resource.h>`).
+    4
+}
+
+priv fn rlimit_nofile_id() -> i32 {
+    // RLIMIT_NOFILE is 8 on macOS and 7 on Linux.
+    if std.os.target() is .MacOs { 8 } else { 7 }
+}
+
+test "concurrent stdout and stderr pipe capture drains >256 KiB without deadlock" {
+    provide { std.sys.Host } {
+        // Emit ~160 KiB to stdout and ~160 KiB to stderr simultaneously (>64 KiB OS pipe buffer).
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "head -c 163840 /dev/zero | tr '\\0' 'A' & head -c 163840 /dev/zero | tr '\\0' 'B' >&2; wait")
+        std.sys.timeout(mut cmd, 5_000_000_000)
+        let out = std.sys.Process.run_status(cmd)?
+        assert out.status == std.sys.Exit.Code(0)
+        assert !out.timed_out
+        assert out.stdout.len() == 163_840
+        assert out.stderr.len() == 163_840
+    }
+}
+
+test "watchdog timeout kills hanging child process and reaps it with zero zombies" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "exec sleep 30")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Null
+            stderr: .Null
+            own_group: true
+            reset_sigpipe: true
+        })?
+        let pid = child.pid()
+        assert pid > 0
+        let wait_res = try child.wait_within(200_000_000)
+        // Watchdog abort sends SIGKILL to the process group and reaps the child synchronously.
+        child.abort()
+        let exited = wait_res?
+        assert exited.is_none()
+        let probe = try std.sys.Process.kill(pid.to_u64(), 0)
+        assert probe.is_err()
+    }
+}
+
+test "setrlimit sets RLIMIT_CORE=0 and reads RLIMIT_NOFILE cleanly via Blood extern service" {
+    if std.os.target() is .Linux | .MacOs {
+        provide { RlimitSys } {
+            let core_lim = RLimit { cur: 0, max: 0 }
+            let _ = RlimitSys.getrlimit(rlimit_core_id(), mut core_lim)?
+            let zero_core = RLimit { cur: 0, max: core_lim.max }
+            let _ = RlimitSys.setrlimit(rlimit_core_id(), zero_core)?
+            let verify_core = RLimit { cur: 1, max: 1 }
+            let _ = RlimitSys.getrlimit(rlimit_core_id(), mut verify_core)?
+            assert verify_core.cur == 0
+
+            let nofile_lim = RLimit { cur: 0, max: 0 }
+            let _ = RlimitSys.getrlimit(rlimit_nofile_id(), mut nofile_lim)?
+            assert nofile_lim.cur >= 64
+        }
+    } else {
+        assert true
+    }
+}

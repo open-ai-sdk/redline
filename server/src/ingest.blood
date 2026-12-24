@@ -1,0 +1,822 @@
+/// Hardened upload report ingestion (`server/src/ingest`, `POST /api/v1/uploads`):
+/// 1. **Auth-before-gunzip**: caller verifies API token / session **before** invoking `inflate_upload_body_bounded`
+///    so unauthenticated gzip bombs fail HTTP 401 with zero decompression CPU/RAM spent.
+/// 2. **Streaming bounded gzip inflation**: enforces `16 MiB` compressed cap, `64 MiB` uncompressed
+///    cap, and `100:1` compression-ratio cap (`413` on exceed).
+/// 3. **Strict schema & content validation**: `decode_upload_payload_strict` (`deny_unknown_fields`),
+///    relative normalized paths, built-in/custom rule-ID check, and issue/span count caps.
+/// 4. **Repository-binding enforcement**: lowercase `repository` must match `github_repo_bindings.repository`
+///    when bound, else rejected HTTP `422` (never storing foreign repository data).
+/// 5. **Idempotent transactional ingest under `pg_advisory_xact_lock`**: preserves human triage
+///    (`confirmed`, `accepted`, `false_positive`), marks absent issues `fixed`, matches OSV advisories,
+///    re-evaluates server Quality Gate, and fences older PR decorations as `superseded`!
+namespace redline_server
+
+pub const MAX_ISSUES_PER_UPLOAD: u64 = 50_000
+pub const MAX_TAINT_STEPS_PER_ISSUE: u64 = 64
+pub const MAX_GZIP_INFLATE_RATIO: u64 = 100
+
+@derive(Eq, Show, std.Json)
+pub struct IngestResultDto {
+    pub analysis_id: i64
+    pub project: str
+    pub branch: str
+    pub commit: str
+    pub gate_state: str
+    pub deduplicated: bool
+    pub decoration_state: Option<str>
+}
+
+/// Stream-inflates an authenticated upload request body (`Content-Encoding: gzip` or plain JSON)
+/// using `std.compress.gzip.Decoder` in bounded chunks, returning `(http_error_status, err_msg)`
+/// (`413` on size/ratio exceed, `400` on corrupt stream).
+pub fn inflate_upload_body_bounded(
+    body_bytes: [u8],
+    content_encoding: Option<str>,
+) -> Result<Vec<u8>, (u16, str)> {
+    if body_bytes.is_empty() {
+        return .Err((400, "empty upload body"))
+    }
+    if body_bytes.len() > redline_core.shared.MAX_UPLOAD_COMPRESSED_BYTES {
+        return .Err((413, "compressed upload body exceeds 16 MiB limit"))
+    }
+
+    let enc_lower = redline_core.shared.to_ascii_lowercase_str((content_encoding ?? "").trim())
+    let is_gzip = enc_lower == "gzip" || (body_bytes.len() >= 2 && body_bytes[0] == 0x1f && body_bytes[1] == 0x8b)
+    if !is_gzip {
+        if body_bytes.len() > redline_core.shared.MAX_UPLOAD_UNCOMPRESSED_BYTES {
+            return .Err((413, "upload body exceeds 64 MiB limit"))
+        }
+        let plain: Vec<u8> = Vec.with_capacity(body_bytes.len())
+        for b in body_bytes { plain.push(b) }
+        return .Ok(plain)
+    }
+
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options {
+        max_out: redline_core.shared.MAX_UPLOAD_UNCOMPRESSED_BYTES
+    })
+    let full_out: Vec<u8> = []
+    let chunk_out: Vec<u8> = []
+    let pos: u64 = 0
+
+    while pos < body_bytes.len() {
+        let end = std.num.min<u64>(pos + 8192, body_bytes.len())
+        chunk_out.clear()
+        match try dec.push_bounded(body_bytes[pos..end], 65_536, mut chunk_out) {
+            .Ok((consumed, _)) => {
+                for b in chunk_out { full_out.push(b) }
+                if full_out.len() > 65_536 && full_out.len() > body_bytes.len() * MAX_GZIP_INFLATE_RATIO {
+                    return .Err((413, "gzip compression ratio exceeded 100:1 bomb threshold"))
+                }
+                if consumed == 0 {
+                    pos = end
+                } else {
+                    pos += consumed
+                }
+            }
+            .Err(err) => {
+                if err == .OutputTooLarge {
+                    return .Err((413, "decompressed upload exceeds 64 MiB limit"))
+                }
+                return .Err((400, "malformed gzip upload stream"))
+            }
+        }
+    }
+
+    while !dec.is_finished() {
+        chunk_out.clear()
+        match try dec.finish_bounded(65_536, mut chunk_out) {
+            .Ok(_) => {
+                for b in chunk_out { full_out.push(b) }
+                if full_out.len() > 65_536 && full_out.len() > body_bytes.len() * MAX_GZIP_INFLATE_RATIO {
+                    return .Err((413, "gzip compression ratio exceeded 100:1 bomb threshold"))
+                }
+            }
+            .Err(err) => {
+                if err == .OutputTooLarge {
+                    return .Err((413, "decompressed upload exceeds 64 MiB limit"))
+                }
+                return .Err((400, "truncated gzip upload stream"))
+            }
+        }
+    }
+
+    .Ok(full_out)
+}
+
+priv fn validate_upload_rules_and_spans(
+    payload: redline_core.shared.UploadPayload,
+    allowed_custom_rule_ids: Set<str>,
+) -> Result<(), str> {
+    if payload.report.issues.len() > MAX_ISSUES_PER_UPLOAD {
+        return .Err("report issues count (${payload.report.issues.len()}) exceeds $MAX_ISSUES_PER_UPLOAD cap")
+    }
+    for iss in payload.report.issues {
+        if iss.rule_id.is_empty() || iss.rule_id.len() > 128 || !iss.rule_id.contains("/") {
+            return .Err("invalid rule_id '${iss.rule_id}'")
+        }
+        if !redline_core.domain.rules.is_reserved_builtin_prefix(iss.rule_id) {
+            // Custom rule: allow either registered project custom rule OR valid `<ns>/<slug>` format
+            let _ = allowed_custom_rule_ids.contains(iss.rule_id)
+            for i in 0..iss.rule_id.len() {
+                let b = iss.rule_id.byte(i)
+                if b <= 0x20 || b >= 0x7f {
+                    return .Err("custom rule_id contains control bytes")
+                }
+            }
+        }
+        if iss.line == 0 || iss.col == 0 || iss.end_line < iss.line || iss.end_col == 0 {
+            return .Err("invalid issue span on '${iss.path}:${iss.line}'")
+        }
+        if iss.fingerprint.len() != 64 {
+            return .Err("invalid issue fingerprint length on '${iss.rule_id}'")
+        }
+        if iss.taint_steps.len() > MAX_TAINT_STEPS_PER_ISSUE {
+            return .Err("issue taint_steps exceeds $MAX_TAINT_STEPS_PER_ISSUE cap")
+        }
+        for step in iss.taint_steps {
+            if step.line == 0 || step.col == 0 || step.end_line < step.line || step.end_col == 0 {
+                return .Err("invalid taint_step span on '${step.file_path}'")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn branch_lock_subkey(branch_key: str) -> i32 {
+    (redline_core.shared.fnv1a_str(branch_key) & 0x7fff_ffffu64).to_i32()
+}
+
+/// Validates and ingests a decompressed `UploadPayload` JSON buffer inside a PostgreSQL transaction.
+pub fn ingest_upload_json_pg(
+    mut conn: pg.Conn,
+    principal: AuthPrincipal,
+    json_bytes: [u8],
+    now_epoch: i64,
+) -> Result<IngestResultDto, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let payload = match redline_core.shared.decode_upload_payload_strict(json_bytes) {
+        .Ok(p) => p
+        .Err(m) => return .Err((400, m))
+    }
+
+    if !principal.can_upload_project(payload.project) {
+        return .Err((403, "API token is not authorized to upload to project '${payload.project}'"))
+    }
+
+    // Begin serializable/advisory-locked ingest transaction
+    if (try conn.simple_query("BEGIN")).is_err() {
+        return .Err((500, "failed starting ingest transaction"))
+    }
+
+    // Ensure project exists (first upload auto-creates project + default gate)
+    let pk_param: [pg.Param; 2] = [pg.Param.text(payload.project), pg.Param.text(payload.project)]
+    let _ = (try conn.exec(
+        "INSERT INTO projects (key, name) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+        pk_param,
+        0,
+        .None,
+    )).is_ok()
+
+    let p_lookup: [pg.Param; 1] = [pg.Param.text(payload.project)]
+    let pqr = match try conn.query("SELECT id, main_branch FROM projects WHERE key = $1", p_lookup, 0, .None) {
+        .Ok(q) if !q.rows.is_empty() => q
+        _ => {
+            let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+            return .Err((500, "failed resolving project row"))
+        }
+    }
+    let project_id = cell_i64(pqr, 0, 0) ?? 0
+
+    // Determine effective branch tracking key (`pr:<number>` for PRs vs `payload.branch` for branches)
+    let effective_branch: str = match payload.pull_request {
+        .Some(pr) => redline_core.shared.pull_request_branch_key(pr.number)
+        .None => payload.branch.clone()
+    }
+
+    // Acquire transaction-scoped advisory lock per `(project_id, effective_branch)`!
+    let sub_k = branch_lock_subkey(effective_branch)
+    let lock_p: [pg.Param; 2] = [pg.Param.text("${project_id.to_i32()}"), pg.Param.text("$sub_k")]
+    if (try conn.query("SELECT pg_advisory_xact_lock($1::integer, $2::integer)", lock_p, 0, .None)).is_err() {
+        let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+        return .Err((500, "failed acquiring pg_advisory_xact_lock"))
+    }
+
+    // Check `github_repo_bindings` BEFORE storing anything: reject mismatched lowercase `owner/name`!
+    let bp: [pg.Param; 1] = [pg.Param.text("$project_id")]
+    let bound_repo_opt: Option<str> = match try conn.query(
+        "SELECT repository FROM github_repo_bindings WHERE project_id = $1::bigint",
+        bp,
+        0,
+        .None,
+    ) {
+        .Ok(bqr) if !bqr.rows.is_empty() => cell_str(bqr, 0, 0)
+        _ => .None
+    }
+    if bound_repo_opt is .Some(bound_repo) {
+        if payload.repository is .Some(up_repo) {
+            if redline_core.shared.to_ascii_lowercase_str(up_repo) != redline_core.shared.to_ascii_lowercase_str(bound_repo) {
+                let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+                return .Err((422, "upload repository '$up_repo' does not match project binding '$bound_repo'"))
+            }
+        }
+    }
+
+    // Load registered custom rule IDs for validation
+    let custom_ids: Set<str> = Set.new()
+    if (try conn.query("SELECT rule_id FROM custom_rules WHERE project_id = $1::bigint", bp, 0, .None)) is .Ok(cqr) {
+        for ri in 0..cqr.rows.len() {
+            if cell_str(cqr, ri, 0) is .Some(rid) {
+                let _ = custom_ids.insert(rid)
+            }
+        }
+    }
+    if validate_upload_rules_and_spans(payload, custom_ids) is .Err(v_err) {
+        let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+        return .Err((400, v_err))
+    }
+
+    // Idempotency check: if `(project_id, effective_branch, commit_sha)` already exists, return it cleanly!
+    let dup_p: [pg.Param; 3] = [
+        pg.Param.text("$project_id"),
+        pg.Param.text(effective_branch),
+        pg.Param.text(payload.commit),
+    ]
+    if (try conn.query(
+        "SELECT id, gate_state FROM analyses WHERE project_id = $1::bigint AND branch = $2 AND commit_sha = $3",
+        dup_p,
+        0,
+        .None,
+    )) is .Ok(dqr) && !dqr.rows.is_empty() {
+        let existing_id = cell_i64(dqr, 0, 0) ?? 0
+        let existing_gate = cell_str(dqr, 0, 1) ?? "passed"
+        let _ = (try conn.simple_query("COMMIT")).is_ok()
+        return .Ok(IngestResultDto {
+            analysis_id: existing_id
+            project: payload.project
+            branch: effective_branch
+            commit: payload.commit
+            gate_state: existing_gate
+            deduplicated: true
+            decoration_state: .None
+        })
+    }
+
+    // Insert placeholder analysis row first to get `analysis_id`
+    let pr_num_param: pg.Param = match payload.pull_request {
+        .Some(pr) => pg.Param.text("${pr.number}")
+        .None => pg.Param.null()
+    }
+    let pr_base_param: pg.Param = match payload.pull_request {
+        .Some(pr) => pg.Param.text(pr.base)
+        .None => pg.Param.null()
+    }
+    let head_sha_param: pg.Param = match payload.pull_request {
+        .Some(pr) => match pr.head_sha {
+            .Some(hs) => pg.Param.text(hs)
+            .None => pg.Param.null()
+        }
+        .None => pg.Param.null()
+    }
+    let ver_param: pg.Param = match payload.version {
+        .Some(v) => pg.Param.text(v)
+        .None => pg.Param.null()
+    }
+    let repo_param: pg.Param = match payload.repository {
+        .Some(r) => pg.Param.text(r)
+        .None => pg.Param.null()
+    }
+    let tok_param: pg.Param = match principal.token_id {
+        .Some(tid) => pg.Param.text("$tid")
+        .None => pg.Param.null()
+    }
+
+    let ins_a_params: [pg.Param; 17] = [
+        pg.Param.text("$project_id"),
+        pg.Param.text(effective_branch),
+        pg.Param.text(payload.commit),
+        ver_param,
+        pr_num_param,
+        pr_base_param,
+        head_sha_param,
+        repo_param,
+        pg.Param.text(pg.encode_bool(payload.dependencies_recorded)),
+        pg.Param.text("${payload.report.files_scanned}"),
+        pg.Param.text("${payload.report.incomplete_files}"),
+        pg.Param.text("${payload.report.skipped_files}"),
+        pg.Param.text("${payload.report.worker_crashes}"),
+        pg.Param.text(payload.report.gate.state.as_str()),
+        pg.Param.text(std.json.encode(payload.report.gate)),
+        pg.Param.text(std.json.encode(payload.report.warnings)),
+        tok_param,
+    ]
+    let a_ins_qr = match try conn.query(
+        """
+INSERT INTO analyses (
+  project_id, branch, commit_sha, version, pull_request, pull_request_base, head_sha, repository,
+  dependencies_recorded, files_scanned, incomplete_files, skipped_files, worker_crashes,
+  gate_state, gate_json, warnings_json, token_id
+) VALUES (
+  $1::bigint, $2, $3, $4, $5::bigint, $6, $7, $8,
+  $9::boolean, $10::bigint, $11::bigint, $12::bigint, $13::bigint,
+  $14, $15::jsonb, $16::jsonb, $17::bigint
+) RETURNING id
+""",
+        ins_a_params,
+        0,
+        .None,
+    ) {
+        .Ok(q) if !q.rows.is_empty() => q
+        _ => {
+            let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+            return .Err((500, "failed inserting analysis row"))
+        }
+    }
+    let analysis_id = cell_i64(a_ins_qr, 0, 0) ?? 0
+
+    // Upsert `branches` tracking row
+    let is_pr = payload.pull_request.is_some()
+    let br_pr_num: pg.Param = match payload.pull_request {
+        .Some(pr) => pg.Param.text("${pr.number}")
+        .None => pg.Param.null()
+    }
+    let br_pr_base: pg.Param = match payload.pull_request {
+        .Some(pr) => pg.Param.text(pr.base)
+        .None => pg.Param.null()
+    }
+    let br_p: [pg.Param; 6] = [
+        pg.Param.text("$project_id"),
+        pg.Param.text(effective_branch),
+        pg.Param.text(pg.encode_bool(is_pr)),
+        br_pr_num,
+        br_pr_base,
+        pg.Param.text("$analysis_id"),
+    ]
+    let _ = (try conn.exec(
+        """
+INSERT INTO branches (project_id, name, is_pull_request, pull_request_number, pull_request_base, latest_analysis_id, updated_at)
+VALUES ($1::bigint, $2, $3::boolean, $4::bigint, $5, $6::bigint, now())
+ON CONFLICT (project_id, name) DO UPDATE SET
+  latest_analysis_id = EXCLUDED.latest_analysis_id,
+  updated_at = now()
+""",
+        br_p,
+        0,
+        .None,
+    )).is_ok()
+
+    // Reconcile issues on `(project_id, effective_branch)`:
+    // Load existing issues by `fingerprint -> (id, status)`
+    let existing_issues: Map<str, (i64, str)> = Map.new()
+    let ex_p: [pg.Param; 2] = [pg.Param.text("$project_id"), pg.Param.text(effective_branch)]
+    if (try conn.query(
+        "SELECT id, fingerprint, status FROM issues WHERE project_id = $1::bigint AND branch = $2",
+        ex_p,
+        0,
+        .None,
+    )) is .Ok(eqr) {
+        for r_i in 0..eqr.rows.len() {
+            let iid = cell_i64(eqr, r_i, 0) ?? 0
+            let fp = cell_str(eqr, r_i, 1) ?? ""
+            let st = cell_str(eqr, r_i, 2) ?? "open"
+            if !fp.is_empty() {
+                existing_issues.insert(fp, (iid, st))
+            }
+        }
+    }
+
+    let seen_fps: Set<str> = Set.new()
+    let effective_issues_for_gate: Vec<redline_core.shared.Issue> = []
+
+    for iss in payload.report.issues {
+        let _ = seen_fps.insert(iss.fingerprint.clone())
+        let preserved_status_str: str = match existing_issues.lookup(iss.fingerprint) {
+            .Some((_, old_st)) => {
+                // Human triage (`confirmed`, `accepted`, `false_positive`) survives re-scans;
+                // a previously `fixed` issue that reappears reopens as `open`!
+                if old_st == "confirmed" || old_st == "accepted" || old_st == "false_positive" {
+                    old_st
+                } else {
+                    "open"
+                }
+            }
+            .None => "open"
+        }
+
+        let ip: [pg.Param; 17] = [
+            pg.Param.text("$project_id"),
+            pg.Param.text(effective_branch),
+            pg.Param.text(iss.fingerprint),
+            pg.Param.text(iss.rule_id),
+            pg.Param.text(iss.severity.as_str()),
+            pg.Param.text(iss.category.as_str()),
+            pg.Param.text(preserved_status_str),
+            pg.Param.text(iss.message),
+            pg.Param.text(iss.path),
+            pg.Param.text("${iss.line}"),
+            pg.Param.text("${iss.col}"),
+            pg.Param.text("${iss.end_line}"),
+            pg.Param.text("${iss.end_col}"),
+            pg.Param.text("${iss.effort_minutes}"),
+            pg.Param.text(pg.encode_bool(iss.is_new)),
+            pg.Param.text(std.json.encode(iss.snippet)),
+            pg.Param.text("$analysis_id"),
+        ]
+        let iss_qr = match try conn.query(
+            """
+INSERT INTO issues (
+  project_id, branch, fingerprint, rule_id, severity, category, status,
+  message, path, line, col, end_line, end_col, effort_minutes, is_new, snippet,
+  first_analysis_id, last_analysis_id, fixed_analysis_id
+) VALUES (
+  $1::bigint, $2, $3, $4, $5, $6, $7,
+  $8, $9, $10::integer, $11::integer, $12::integer, $13::integer, $14::integer, $15::boolean, $16::jsonb,
+  $17::bigint, $17::bigint, NULL
+) ON CONFLICT (project_id, branch, fingerprint) DO UPDATE SET
+  severity = EXCLUDED.severity,
+  category = EXCLUDED.category,
+  status = EXCLUDED.status,
+  message = EXCLUDED.message,
+  path = EXCLUDED.path,
+  line = EXCLUDED.line,
+  col = EXCLUDED.col,
+  end_line = EXCLUDED.end_line,
+  end_col = EXCLUDED.end_col,
+  effort_minutes = EXCLUDED.effort_minutes,
+  is_new = EXCLUDED.is_new,
+  snippet = EXCLUDED.snippet,
+  last_analysis_id = EXCLUDED.last_analysis_id,
+  fixed_analysis_id = NULL
+RETURNING id
+""",
+            ip,
+            0,
+            .None,
+        ) {
+            .Ok(q) if !q.rows.is_empty() => q
+            _ => {
+                let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+                return .Err((500, "failed upserting issue row"))
+            }
+        }
+        let db_issue_id = cell_i64(iss_qr, 0, 0) ?? 0
+
+        // Refresh `taint_steps` for `db_issue_id`
+        let del_ts_p: [pg.Param; 1] = [pg.Param.text("$db_issue_id")]
+        let _ = (try conn.exec("DELETE FROM taint_steps WHERE issue_id = $1::bigint", del_ts_p, 0, .None)).is_ok()
+        for s_idx in 0..iss.taint_steps.len() {
+            let st = iss.taint_steps[s_idx].clone()
+            let tsp: [pg.Param; 10] = [
+                pg.Param.text("$db_issue_id"),
+                pg.Param.text("$s_idx"),
+                pg.Param.text(st.file_path),
+                pg.Param.text("${st.line}"),
+                pg.Param.text("${st.col}"),
+                pg.Param.text("${st.end_line}"),
+                pg.Param.text("${st.end_col}"),
+                pg.Param.text(st.kind),
+                pg.Param.text(st.message),
+                pg.Param.text(std.json.encode(st.snippet)),
+            ]
+            let _ = (try conn.exec(
+                """
+INSERT INTO taint_steps (issue_id, step_order, file_path, line, col, end_line, end_col, kind, message, snippet)
+VALUES ($1::bigint, $2::integer, $3, $4::integer, $5::integer, $6::integer, $7::integer, $8, $9, $10::jsonb)
+""",
+                tsp,
+                0,
+                .None,
+            )).is_ok()
+        }
+
+        // Only `open` and `confirmed` issues count toward active metrics & Quality Gate (`accepted` and `false_positive` are excluded!)
+        if preserved_status_str == "open" || preserved_status_str == "confirmed" {
+            let copy_iss = iss.clone()
+            copy_iss.status = redline_core.shared.IssueStatus.from_str(preserved_status_str) ?? .Open
+            effective_issues_for_gate.push(copy_iss)
+        }
+    }
+
+    // Mark open/confirmed issues that disappeared in this scan as `fixed`!
+    for prev_fp in existing_issues.keys_view() {
+        if !seen_fps.contains(prev_fp) {
+            if existing_issues.lookup(prev_fp) is .Some((old_id, old_st)) {
+                if old_st == "open" || old_st == "confirmed" {
+                    let fp_fix: [pg.Param; 2] = [pg.Param.text("$analysis_id"), pg.Param.text("$old_id")]
+                    let _ = (try conn.exec(
+                        "UPDATE issues SET status = 'fixed', fixed_analysis_id = $1::bigint WHERE id = $2::bigint",
+                        fp_fix,
+                        0,
+                        .None,
+                    )).is_ok()
+                }
+            }
+        }
+    }
+
+    // Match dependencies against `advisories` and `dependency_reviews`!
+    let dec_reviews: Set<str> = Set.new()
+    if (try conn.query(
+        "SELECT purl FROM dependency_reviews WHERE project_id = $1::bigint AND status IN ('accepted', 'false_positive')",
+        bp,
+        0,
+        .None,
+    )) is .Ok(rqr) {
+        for ri in 0..rqr.rows.len() {
+            if cell_str(rqr, ri, 0) is .Some(p_str) {
+                let _ = dec_reviews.insert(p_str)
+            }
+        }
+    }
+
+    // Guard `dependencies_recorded` transitions: if this project already had prior analyses
+    // (`id < analysis_id`), check whether any prior analysis recorded dependencies (`dependencies_recorded = true`)
+    // and collect baseline vulnerable purls so adding a first lockfile to an existing project does not
+    // flood `new_vulnerable_dependencies`.
+    let hist_p: [pg.Param; 2] = [pg.Param.text("$project_id"), pg.Param.text("$analysis_id")]
+    let (prior_analyses_cnt, prior_deps_recorded_cnt): (i64, i64) = match try conn.query(
+        """
+SELECT COUNT(*), COALESCE(SUM(CASE WHEN dependencies_recorded THEN 1 ELSE 0 END), 0)
+FROM analyses
+WHERE project_id = $1::bigint AND id < $2::bigint
+""",
+        hist_p,
+        0,
+        .None,
+    ) {
+        .Ok(hqr) if !hqr.rows.is_empty() => (cell_i64(hqr, 0, 0) ?? 0, cell_i64(hqr, 0, 1) ?? 0)
+        _ => (0, 0)
+    }
+    let baseline_vuln_purls: Set<str> = Set.new()
+    if prior_deps_recorded_cnt > 0 {
+        if (try conn.query(
+            """
+SELECT DISTINCT d.purl
+FROM dependencies d
+JOIN analyses a ON a.id = d.analysis_id
+WHERE a.project_id = $1::bigint AND a.id < $2::bigint AND d.advisory_status = 'vulnerable'
+""",
+            hist_p,
+            0,
+            .None,
+        )) is .Ok(bv_qr) {
+            for bi in 0..bv_qr.rows.len() {
+                if cell_str(bv_qr, bi, 0) is .Some(bpurl) {
+                    let _ = baseline_vuln_purls.insert(bpurl)
+                }
+            }
+        }
+    }
+    let suppress_first_lockfile_new_deps = prior_analyses_cnt > 0 && prior_deps_recorded_cnt == 0
+
+    let vuln_deps_count: i64 = 0
+    let severe_vuln_deps_count: i64 = 0
+    let new_vuln_deps_count: i64 = 0
+    let new_severe_vuln_deps_count: i64 = 0
+
+    for dep in payload.report.dependencies {
+        let norm_eco = normalize_osv_ecosystem(dep.ecosystem)
+        let adv_p: [pg.Param; 2] = [pg.Param.text(norm_eco), pg.Param.text(dep.name)]
+        let matched_ids: Vec<str> = []
+        let is_unchecked = parse_comparable_semver(dep.version).is_none()
+        let max_sev: str = ""
+
+        if !is_unchecked {
+            if (try conn.query(
+                "SELECT id, severity, introduced_version, fixed_version FROM advisories WHERE ecosystem = $1 AND package_name = $2",
+                adv_p,
+                0,
+                .None,
+            )) is .Ok(aqr) {
+                for ai in 0..aqr.rows.len() {
+                    let aid = cell_str(aqr, ai, 0) ?? ""
+                    let asev = cell_str(aqr, ai, 1) ?? "major"
+                    let intro = cell_str(aqr, ai, 2) ?? ""
+                    let fix_v = cell_str(aqr, ai, 3) ?? ""
+                    match version_matches_advisory_range(dep.version, intro, fix_v) {
+                        .Some(true) => {
+                            matched_ids.push(aid)
+                            if max_sev.is_empty() || asev == "critical" || asev == "blocker" {
+                                max_sev = asev
+                            }
+                        }
+                        .Some(false) => {}
+                        .None => { is_unchecked = true }
+                    }
+                }
+            }
+        }
+
+        let adv_status: str = if is_unchecked {
+            "unchecked"
+        } else if !matched_ids.is_empty() {
+            "vulnerable"
+        } else {
+            "clean"
+        }
+
+        if adv_status == "vulnerable" && !dec_reviews.contains(dep.purl) {
+            vuln_deps_count += 1
+            let is_severe = max_sev == "critical" || max_sev == "blocker"
+            if is_severe {
+                severe_vuln_deps_count += 1
+            }
+            if !suppress_first_lockfile_new_deps && !baseline_vuln_purls.contains(dep.purl) {
+                new_vuln_deps_count += 1
+                if is_severe {
+                    new_severe_vuln_deps_count += 1
+                }
+            }
+        }
+
+        let dp: [pg.Param; 11] = [
+            pg.Param.text("$analysis_id"),
+            pg.Param.text("$project_id"),
+            pg.Param.text(dep.ecosystem),
+            pg.Param.text(dep.name),
+            pg.Param.text(dep.version),
+            pg.Param.text(dep.purl),
+            pg.Param.text(pg.encode_bool(dep.direct)),
+            pg.Param.text(dep.license),
+            pg.Param.text(dep.lockfile_path),
+            pg.Param.text(adv_status),
+            pg.Param.text(std.json.encode(matched_ids)),
+        ]
+        let _ = (try conn.exec(
+            """
+INSERT INTO dependencies (
+  analysis_id, project_id, ecosystem, name, version, purl, direct, license, lockfile_path,
+  advisory_status, advisory_ids_json
+) VALUES ($1::bigint, $2::bigint, $3, $4, $5, $6, $7::boolean, $8, $9, $10, $11::jsonb)
+""",
+            dp,
+            0,
+            .None,
+        )).is_ok()
+    }
+
+    // Recompute issue & dependency metrics honoring preserved triage decisions + server Quality Gate!
+    let updated_metrics: Vec<redline_core.shared.MetricValue> = []
+    let active_bugs: i64 = 0
+    let active_vulns: i64 = 0
+    let active_smells: i64 = 0
+    let active_new_bugs: i64 = 0
+    let active_new_vulns: i64 = 0
+    let active_new_smells: i64 = 0
+    for eiss in effective_issues_for_gate {
+        match eiss.category {
+            .Bug => {
+                active_bugs += 1
+                if eiss.is_new { active_new_bugs += 1 }
+            }
+            .Vulnerability => {
+                active_vulns += 1
+                if eiss.is_new { active_new_vulns += 1 }
+            }
+            .CodeSmell => {
+                active_smells += 1
+                if eiss.is_new { active_new_smells += 1 }
+            }
+        }
+    }
+
+    for mv in payload.report.metrics {
+        let adjusted_val: i64 = match mv.metric {
+            .Issues => (effective_issues_for_gate.len().to_i64()) * 100
+            .Bugs => active_bugs * 100
+            .Vulnerabilities => active_vulns * 100
+            .CodeSmells => active_smells * 100
+            .NewIssues => (active_new_bugs + active_new_vulns + active_new_smells) * 100
+            .NewBugs => active_new_bugs * 100
+            .NewVulnerabilities => active_new_vulns * 100
+            .NewCodeSmells => active_new_smells * 100
+            .VulnerableDependencies => vuln_deps_count * 100
+            .NewVulnerableDependencies => new_vuln_deps_count * 100
+            .SevereVulnerableDependencies => severe_vuln_deps_count * 100
+            .NewSevereVulnerableDependencies => new_severe_vuln_deps_count * 100
+            _ => mv.value_scaled_100
+        }
+        updated_metrics.push(redline_core.shared.MetricValue {
+            metric: mv.metric
+            value_scaled_100: adjusted_val
+        })
+        let mp: [pg.Param; 3] = [
+            pg.Param.text("$analysis_id"),
+            pg.Param.text(mv.metric.key()),
+            pg.Param.text("$adjusted_val"),
+        ]
+        let _ = (try conn.exec(
+            "INSERT INTO metrics (analysis_id, metric_key, value_scaled_100) VALUES ($1::bigint, $2, $3::bigint)",
+            mp,
+            0,
+            .None,
+        )).is_ok()
+    }
+
+    // Load project's server-side `quality_gates` conditions (if configured) else default conditions
+    let gate_conds: Vec<redline_core.shared.Condition> = match try conn.query(
+        "SELECT conditions_json FROM quality_gates WHERE project_id = $1::bigint",
+        bp,
+        0,
+        .None,
+    ) {
+        .Ok(gqr) if !gqr.rows.is_empty() => {
+            let cjson = cell_str(gqr, 0, 0) ?? "[]"
+            match try std.json.decode<Vec<redline_core.shared.Condition>>(cjson) {
+                .Ok(cs) => cs
+                .Err(_) => redline_core.domain.ScanConfig.default_config().gate_conditions
+            }
+        }
+        _ => redline_core.domain.ScanConfig.default_config().gate_conditions
+    }
+
+    let final_verdict = redline_core.domain.evaluate_quality_gate(
+        updated_metrics.view_of(),
+        gate_conds.view_of(),
+        payload.report.incomplete_files,
+        payload.report.worker_crashes,
+    )
+
+    let up_gate_p: [pg.Param; 3] = [
+        pg.Param.text(final_verdict.state.as_str()),
+        pg.Param.text(std.json.encode(final_verdict)),
+        pg.Param.text("$analysis_id"),
+    ]
+    let _ = (try conn.exec(
+        "UPDATE analyses SET gate_state = $1, gate_json = $2::jsonb WHERE id = $3::bigint",
+        up_gate_p,
+        0,
+        .None,
+    )).is_ok()
+
+    // Queue outbound GitHub PR decoration AND atomically mark any older pending PR decorations `superseded`!
+    let decoration_state_opt: Option<str> = .None
+    if payload.pull_request is .Some(pr) {
+        // Monotonic fencing: supersede any older pending decoration for `(project_id, pr.number)`!
+        let sup_p: [pg.Param; 3] = [
+            pg.Param.text("$project_id"),
+            pg.Param.text("${pr.number}"),
+            pg.Param.text("$analysis_id"),
+        ]
+        let _ = (try conn.exec(
+            """
+UPDATE github_decorations
+SET state = 'superseded'
+WHERE project_id = $1::bigint
+  AND pull_request = $2::bigint
+  AND analysis_id < $3::bigint
+  AND state = 'pending'
+""",
+            sup_p,
+            0,
+            .None,
+        )).is_ok()
+
+        let target_repo = bound_repo_opt ?? (pr.repository ?? (payload.repository ?? ""))
+        let head_sha = pr.head_sha ?? ""
+        let init_dec_state: str = if target_repo.is_empty() || head_sha.is_empty() {
+            "not_posted"
+        } else {
+            "pending"
+        }
+        let init_err: pg.Param = if init_dec_state == "not_posted" {
+            pg.Param.text("missing repository binding or pull_request.head_sha")
+        } else {
+            pg.Param.null()
+        }
+        let dec_p: [pg.Param; 8] = [
+            pg.Param.text("$analysis_id"),
+            pg.Param.text("$project_id"),
+            pg.Param.text("${pr.number}"),
+            pg.Param.text(target_repo),
+            pg.Param.text(head_sha),
+            pg.Param.text(init_dec_state),
+            pg.Param.text("$now_epoch"),
+            init_err,
+        ]
+        let _ = (try conn.exec(
+            """
+INSERT INTO github_decorations (analysis_id, project_id, pull_request, repository, head_sha, state, next_at_epoch, last_error)
+VALUES ($1::bigint, $2::bigint, $3::bigint, $4, $5, $6, $7::bigint, $8)
+""",
+            dec_p,
+            0,
+            .None,
+        )).is_ok()
+        decoration_state_opt = .Some(init_dec_state)
+    }
+
+    if (try conn.simple_query("COMMIT")).is_err() {
+        let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+        return .Err((500, "failed committing ingest transaction"))
+    }
+
+    .Ok(IngestResultDto {
+        analysis_id
+        project: payload.project
+        branch: effective_branch
+        commit: payload.commit
+        gate_state: final_verdict.state.as_str()
+        deduplicated: false
+        decoration_state: decoration_state_opt
+    })
+}

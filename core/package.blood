@@ -1,0 +1,17 @@
+/// `redline_core`: pure-Blood analysis engine (`shared <- domain <- infra <- app`).
+/// `core/src/domain/` is strictly pure (zero I/O), enforced by `core/tests/architecture_test.blood`.
+Package {
+    name: "redline_core"
+    version: "0.1.0"
+    caps: [.Fs, .Process, .Env, .Clock]
+    test_caps: [.Fs, .Process, .Env, .Clock]
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["core/tests/*.blood"] }
+        Batch { name: "core", include: ["core/src/*.blood"] }
+    ]
+}

@@ -1,0 +1,169 @@
+/// Local baseline snapshot (`baseline`): `redline-baseline.json`
+/// (`version: 1`, 16 MiB cap, strict `deny_unknown_fields`, sorted entries).
+///
+/// NOTE: `--baseline` and `--write-baseline` are strictly local/standalone features and are a hard
+/// CLI error (`EXIT_ERROR = 2`) when combined with `--upload` or `--save-upload` (server issue
+/// tracking owns accepted/false-positive triage on uploaded scans).
+namespace redline_core.domain
+
+pub const BASELINE_SCHEMA_VERSION: u32 = 1
+pub const MAX_BASELINE_BYTES: u64 = 16_777_216
+
+@derive(Eq, Show, std.Json)
+pub struct BaselineEntry {
+    pub fingerprint: str
+    pub rule_id: str
+    pub path: str
+}
+
+pub fn BaselineEntry.cmp_canonical(a: BaselineEntry, b: BaselineEntry) -> Ordering {
+    let c_path = a.path.cmp(b.path)
+    if !(c_path is .Equal) { return c_path }
+    let c_rule = a.rule_id.cmp(b.rule_id)
+    if !(c_rule is .Equal) { return c_rule }
+    a.fingerprint.cmp(b.fingerprint)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BaselineFile {
+    pub version: u32
+    pub entries: Vec<BaselineEntry>
+}
+
+pub fn build_baseline(issues: [redline_core.shared.Issue]) -> BaselineFile {
+    let seen: Set<str> = Set.new()
+    let entries: Vec<BaselineEntry> = []
+    for iss in issues {
+        if !iss.fingerprint.is_empty() && !seen.contains(iss.fingerprint) {
+            let _ = seen.insert(iss.fingerprint.clone())
+            entries.push(BaselineEntry {
+                fingerprint: iss.fingerprint.clone()
+                rule_id: iss.rule_id.clone()
+                path: iss.path.clone()
+            })
+        }
+    }
+    entries.sort_by { a, b => BaselineEntry.cmp_canonical(a, b) }
+    BaselineFile {
+        version: BASELINE_SCHEMA_VERSION
+        entries
+    }
+}
+
+pub fn encode_baseline_json(baseline: BaselineFile) -> str {
+    let raw = std.json.encode(baseline)
+    (try std.json.format_pretty(raw)).unwrap_or(raw)
+}
+
+/// Parses a `redline-baseline.json` payload with a 16 MiB cap and strict `deny_unknown_fields`
+/// on both top-level and entry objects.
+pub fn parse_baseline_json(raw: [u8]) -> Result<Set<str>, str> {
+    if raw.len() > MAX_BASELINE_BYTES {
+        return .Err("baseline file (${raw.len()} bytes) exceeds 16 MiB limit")
+    }
+    let cur = std.json.Cursor.new(raw)
+    let root_kind = match try cur.kind() {
+        .Ok(k) => k
+        .Err(b) => return .Err("invalid baseline JSON: ${b.format_in(raw)}")
+    }
+    if !(root_kind is .Object) {
+        return .Err("baseline root must be a JSON object")
+    }
+
+    let saw_version = false
+    let saw_entries = false
+    let fingerprints: Set<str> = Set.new()
+
+    let obj_iter = cur
+    loop {
+        let next_f = match try obj_iter.next_field() {
+            .Ok(opt) => opt
+            .Err(b) => return .Err("invalid baseline JSON object: ${b.format_in(raw)}")
+        }
+        let .Some(field) = next_f else { break }
+        if field.key_eq("version") {
+            saw_version = true
+            let ver = match try field.value.as_u64() {
+                .Ok(v) => v
+                .Err(_) => return .Err("baseline 'version' must be an integer")
+            }
+            if ver != BASELINE_SCHEMA_VERSION.to_u64() {
+                return .Err("unsupported baseline version $ver (expected $BASELINE_SCHEMA_VERSION)")
+            }
+        } else if field.key_eq("entries") {
+            saw_entries = true
+            let k = match try field.value.kind() {
+                .Ok(vk) => vk
+                .Err(_) => return .Err("baseline 'entries' must be an array")
+            }
+            if !(k is .Array) {
+                return .Err("baseline 'entries' must be an array")
+            }
+            let arr_iter = field.value
+            loop {
+                let elem_opt = match try arr_iter.next_elem() {
+                    .Ok(eo) => eo
+                    .Err(b) => return .Err("invalid baseline entry: ${b.format_in(raw)}")
+                }
+                let .Some(elem) = elem_opt else { break }
+                let ek = match try elem.kind() {
+                    .Ok(k2) => k2
+                    .Err(_) => return .Err("baseline entry must be an object")
+                }
+                if !(ek is .Object) {
+                    return .Err("baseline entry must be an object")
+                }
+                let fp_val: Option<str> = .None
+                let e_iter = elem
+                loop {
+                    let ef_opt = match try e_iter.next_field() {
+                        .Ok(fo) => fo
+                        .Err(b) => return .Err("invalid baseline entry field: ${b.format_in(raw)}")
+                    }
+                    let .Some(ef) = ef_opt else { break }
+                    if ef.key_eq("fingerprint") {
+                        match try ef.value.as_str() {
+                            .Ok(s) => { fp_val = .Some(s) }
+                            .Err(_) => return .Err("baseline entry 'fingerprint' must be a string")
+                        }
+                    } else if ef.key_eq("rule_id") || ef.key_eq("path") {
+                        if (try ef.value.as_str()).is_err() {
+                            return .Err("baseline entry 'rule_id'/'path' must be strings")
+                        }
+                    } else {
+                        let bad_k = (try ef.key_str()).unwrap_or("<unknown>")
+                        return .Err("unknown field '$bad_k' in baseline entry")
+                    }
+                }
+                let .Some(fp) = fp_val else {
+                    return .Err("baseline entry missing 'fingerprint'")
+                }
+                if !fp.is_empty() {
+                    let _ = fingerprints.insert(fp)
+                }
+            }
+        } else {
+            let bad_k = (try field.key_str()).unwrap_or("<unknown>")
+            return .Err("unknown top-level field '$bad_k' in baseline JSON")
+        }
+    }
+
+    if !saw_version || !saw_entries {
+        return .Err("baseline JSON must contain both 'version' and 'entries'")
+    }
+    .Ok(fingerprints)
+}
+
+/// Filters out any issue whose canonical `fingerprint` is present in `baseline_fingerprints`.
+pub fn filter_baseline_issues(
+    baseline_fingerprints: Set<str>,
+    move issues: Vec<redline_core.shared.Issue>,
+) -> Vec<redline_core.shared.Issue> {
+    let kept: Vec<redline_core.shared.Issue> = []
+    for iss in move issues {
+        if !baseline_fingerprints.contains(iss.fingerprint) {
+            kept.push(move iss)
+        }
+    }
+    kept
+}

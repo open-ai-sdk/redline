@@ -1,0 +1,48 @@
+/// Shared `LockfileParser` trait and Package URL (`purl`) builder for SBOM & OSV advisory matching.
+namespace redline_core.shared
+
+/// Standardized lockfile parser contract implemented per ecosystem (`npm`, `go`, `cargo`, `gradle`,
+/// `pub`, `swiftpm`) in Phases 3 and 6.
+pub trait LockfileParser {
+    fn ecosystem(parser: Self) -> str
+    fn matches_path(parser: Self, rel_path: str) -> bool
+    fn parse_lockfile(parser: Self, rel_path: str, raw: [u8], max_bytes: u64) -> Result<Vec<Dependency>, Warning>
+}
+
+priv fn push_purl_segment(mut out: std.bytes.Bytes, seg: str) {
+    for idx in 0..seg.len() {
+        let b = seg.byte(idx)
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0f).to_u64()))
+        }
+    }
+}
+
+/// Formats a canonical Package URL (`pkg:<type>/<namespace>/<name>@<version>`) per the purl spec,
+/// percent-encoding `@scope` (`%40scope`) and special version characters deterministically.
+pub fn format_purl(ecosystem_type: str, pkg_namespace: Option<str>, name: str, version: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(ecosystem_type.len() + name.len() + version.len() + 16)
+    out.push_str("pkg:")
+    push_purl_segment(mut out, ecosystem_type)
+    out.push_byte('/')
+    if pkg_namespace is .Some(ns) && !ns.is_empty() {
+        push_purl_segment(mut out, ns)
+        out.push_byte('/')
+    }
+    push_purl_segment(mut out, name)
+    if !version.is_empty() {
+        out.push_byte('@')
+        push_purl_segment(mut out, version)
+    }
+    out.to_str() ?? ""
+}

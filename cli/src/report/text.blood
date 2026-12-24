@@ -1,0 +1,114 @@
+/// Terminal-safe human-readable text report renderer (`report/text`).
+/// Sanitizes all untrusted paths, rule messages, snippets, and warnings through `terminal_safe`
+/// so hostile ANSI CSI/OSC/BEL/BS/CR escape sequences in scanned repositories can NEVER hijack a
+/// developer's or CI runner's terminal.
+namespace redline_cli.report
+
+/// Escapes all ASCII C0 (`0x00..=0x1f`, except `\t` expanded to 2 spaces) and C1 (`0x7f..=0x9f`)
+/// control bytes — including `ESC` (`\x1b`), `BEL` (`\x07`), `BS` (`\x08`), and `CR` (`\x0d`) —
+/// into literal `\xHH` hex sequences.
+pub fn terminal_safe(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\t' {
+            out.push_str("  ")
+            i += 1
+            continue
+        }
+        // Check UTF-8 C1 controls (`U+0080..=U+009F` = `0xC2 0x80..=0x9F`)
+        if b == 0xc2 && i + 1 < raw.len() {
+            let b2 = raw.byte(i + 1)
+            if b2 >= 0x80 && b2 <= 0x9f {
+                out.push_str("\\u00")
+                out.push_byte(std.enc.hex_digit_lower((b2 >> 4).to_u64()))
+                out.push_byte(std.enc.hex_digit_lower((b2 & 0x0f).to_u64()))
+                i += 2
+                continue
+            }
+        }
+        if b < 0x20 || b == 0x7f {
+            out.push_str("\\x")
+            out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((b & 0x0f).to_u64()))
+            i += 1
+            continue
+        }
+        // Copy valid UTF-8 scalar or safe ASCII byte
+        let next_i = i + 1
+        while next_i < raw.len() && !raw.is_char_boundary(next_i) {
+            next_i += 1
+        }
+        let slice_v: view str = raw[i..next_i]
+        out.push_str(slice_v.to_owned())
+        i = next_i
+    }
+    out.to_str() ?? ""
+}
+
+priv fn format_scaled_100(scaled: i64, is_percent: bool) -> str {
+    let neg = scaled < 0
+    let abs_v: u64 = if neg { (-scaled).to_u64() } else { scaled.to_u64() }
+    let whole = abs_v / 100
+    let frac = abs_v % 100
+    let sign: str = if neg { "-" } else { "" }
+    if !is_percent && frac == 0 {
+        return "$sign$whole"
+    }
+    let pad: str = if frac < 10 { "0" } else { "" }
+    let suffix: str = if is_percent { "%" } else { "" }
+    "$sign$whole.$pad$frac$suffix"
+}
+
+pub fn render_text_report(report: redline_core.shared.Report) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("Redline Scan Report (v${terminal_safe(report.redline_version)})\n")
+    out.push_str("============================================================\n")
+    out.push_str("Files scanned: ${report.files_scanned} | Incomplete: ${report.incomplete_files} | Skipped: ${report.skipped_files}\n\n")
+
+    if report.issues.is_empty() {
+        out.push_str("Issues: 0 findings\n")
+    } else {
+        out.push_str("Issues (${report.issues.len()}):\n")
+        for iss in report.issues {
+            let new_tag: str = if iss.is_new { " [NEW]" } else { "" }
+            let safe_path = terminal_safe(iss.path)
+            let safe_rule = terminal_safe(iss.rule_id)
+            let safe_msg = terminal_safe(iss.message)
+            out.push_str("  [${iss.severity.as_str()}] [${iss.category.as_str()}]$new_tag $safe_path:${iss.line}:${iss.col} ($safe_rule)\n")
+            out.push_str("    $safe_msg\n")
+            for step in iss.taint_steps {
+                let sp = terminal_safe(step.file_path)
+                let sk = terminal_safe(step.kind)
+                let sm = terminal_safe(step.message)
+                out.push_str("      -> [$sk] $sp:${step.line}:${step.col} $sm\n")
+            }
+        }
+    }
+
+    if !report.warnings.is_empty() {
+        out.push_str("\nWarnings (${report.warnings.len()}):\n")
+        for w in report.warnings {
+            out.push_str("  [${w.kind}] ${terminal_safe(w.path)}: ${terminal_safe(w.message)}\n")
+        }
+    }
+
+    out.push_str("\nQuality Gate: ")
+    match report.gate.state {
+        .Passed => out.push_str("PASSED\n")
+        .Failed => {
+            out.push_str("FAILED\n")
+            for fc in report.gate.failed_conditions {
+                let op_sym: str = match fc.op { .Gt => ">", .Lt => "<" }
+                let is_pct = fc.metric is .Coverage | .NewCoverage | .DuplicatedLinesDensity | .NewDuplicatedLinesDensity
+                out.push_str("  - ${fc.metric.key()} $op_sym ${format_scaled_100(fc.threshold_scaled_100, is_pct)}\n")
+            }
+        }
+        .Partial => {
+            out.push_str("PARTIAL (incomplete_files=${report.incomplete_files}, worker_crashes=${report.worker_crashes})\n")
+        }
+    }
+
+    out.to_str() ?? ""
+}

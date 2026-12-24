@@ -1,0 +1,378 @@
+/// Structural file metrics (`FileMetrics`), complexity/parameter threshold findings
+/// (`common/too-many-parameters`, `common/cognitive-complexity`), and 33 project `MetricValue`s.
+/// Strictly pure (`domain` layer: zero I/O, configured exclusively via `SyntaxTable`).
+namespace redline_core.domain
+
+pub struct FileMeasureResult {
+    pub metrics: redline_core.shared.FileMetrics
+    pub threshold_issues: Vec<redline_core.shared.Issue>
+}
+
+@derive(Copy)
+priv struct ComplexityFrame {
+    pub node: NodeId
+    pub nesting: u32
+    pub is_exit: bool
+}
+
+priv fn count_function_params(
+    table: redline_core.shared.SyntaxTable,
+    arena: IrArena,
+    param_list_id: NodeId,
+) -> u32 {
+    let total: u32 = 0
+    for p_id in arena.children_of(param_list_id) {
+        let .Some(pn) = arena.node(p_id) else { continue }
+        if !(pn.kind is .Param) { continue }
+        let (grouped_arity, is_self): (u32, bool) = match arena.get_ext(p_id) {
+            .Some(ext) => {
+                let self_param = ext.tag == "self" || ext.text == "self" || ext.text == "&self" || ext.text == "&mut self"
+                (ext.arity, self_param)
+            }
+            .None => (1, false)
+        }
+        total += table.count_param_node(grouped_arity, is_self)
+    }
+    total
+}
+
+priv fn is_nesting_construct(
+    table: redline_core.shared.SyntaxTable,
+    kind: redline_core.shared.IrKind,
+) -> bool {
+    match kind {
+        .IfStmt | .ForStmt | .WhileStmt | .DoWhileStmt | .LoopStmt | .SwitchStmt | .MatchExpr | .CatchClause | .TernaryExpr => true
+        .ClosureExpr => table.file_cognitive_nests_closures
+        _ => false
+    }
+}
+
+priv fn compute_function_complexity(
+    table: redline_core.shared.SyntaxTable,
+    arena: IrArena,
+    fn_id: NodeId,
+) -> (u32, u32) {
+    // Base cyclomatic complexity of every function/method is 1; cognitive starts at 0.
+    let cyclomatic: u32 = 1
+    let cognitive: u32 = 0
+
+    let stack: Vec<ComplexityFrame> = []
+    let root_children = arena.children_of(fn_id)
+    let rem_root = root_children.len()
+    while rem_root > 0 {
+        rem_root -= 1
+        stack.push(ComplexityFrame {
+            node: root_children[rem_root]
+            nesting: 0
+            is_exit: false
+        })
+    }
+
+    while (try stack.pop()).ok() is .Some(frame) {
+        if frame.is_exit { continue }
+        let .Some(n) = arena.node(frame.node) else { continue }
+
+        // Nested named functions are measured independently; closures follow `SyntaxTable`.
+        if n.kind is .FunctionDecl | .MethodDecl {
+            continue
+        }
+
+        let is_default_arm: bool = match arena.get_ext(frame.node) {
+            .Some(ext) => ext.tag == "default" || ext.text == "_"
+            .None => false
+        }
+        let (cyc_d, cog_d) = table.complexity_delta(n.kind, frame.nesting, is_default_arm)
+        cyclomatic += cyc_d
+        cognitive += cog_d
+
+        // Logical binary operators `&&` and `||`
+        if n.kind is .BinaryExpr {
+            if arena.get_ext(frame.node) is .Some(ext) {
+                if ext.text == "&&" {
+                    cyclomatic += 1
+                    cognitive += 1
+                } else if ext.text == "||" {
+                    cyclomatic += 1
+                    if !table.cognitive_skips_logical_or {
+                        cognitive += 1
+                    }
+                }
+            }
+        }
+
+        let next_nesting: u32 = if is_nesting_construct(table, n.kind) {
+            frame.nesting + 1
+        } else {
+            frame.nesting
+        }
+
+        let children = arena.children_of(frame.node)
+        let rem = children.len()
+        while rem > 0 {
+            rem -= 1
+            stack.push(ComplexityFrame {
+                node: children[rem]
+                nesting: next_nesting
+                is_exit: false
+            })
+        }
+    }
+
+    (cyclomatic, cognitive)
+}
+
+/// Computes `FileMetrics` (`lines`, `ncloc`, `comment_lines`, `functions`, `complexity`,
+/// `cognitive_complexity`) and emits threshold issues (`common/too-many-parameters` and
+/// `common/cognitive-complexity`) using `SyntaxTable` hooks.
+pub fn compute_file_measures(
+    ctx: redline_core.domain.rules.FileRuleContext,
+    arena: IrArena,
+    tokens: [LexToken],
+    max_parameters: u32,
+    max_cognitive_complexity: u32,
+) -> FileMeasureResult {
+    let table = redline_core.shared.syntax_table_for(ctx.lang)
+    let total_lines = ctx.line_idx.line_count()
+
+    let code_lines: Set<u32> = Set.new()
+    let comment_lines_set: Set<u32> = Set.new()
+
+    for tok in tokens {
+        match tok.kind {
+            .Eof => {}
+            .LineComment | .BlockComment => {
+                let sp = ctx.line_idx.span_for(tok.start.to_u64(), tok.end.to_u64())
+                let ln = sp.line
+                while ln <= sp.end_line {
+                    let _ = comment_lines_set.insert(ln)
+                    ln += 1
+                }
+            }
+            _ => {
+                let sp = ctx.line_idx.span_for(tok.start.to_u64(), tok.end.to_u64())
+                let ln = sp.line
+                while ln <= sp.end_line {
+                    let _ = code_lines.insert(ln)
+                    ln += 1
+                }
+            }
+        }
+    }
+
+    // Pure comment lines exclude lines that also carry executable code tokens.
+    let pure_comment_count: u32 = 0
+    for cl in comment_lines_set.items_view() {
+        if !code_lines.contains(cl) {
+            pure_comment_count += 1
+        }
+    }
+
+    let fn_count: u32 = 0
+    let file_cyc: u32 = 0
+    let file_cog: u32 = 0
+    let issues: Vec<redline_core.shared.Issue> = []
+
+    for raw_idx in 0..arena.nodes.len() {
+        let nid = NodeId { idx: raw_idx.to_u32() }
+        let node = arena.nodes[raw_idx]
+        if !table.is_function_node(node.kind) {
+            continue
+        }
+        fn_count += 1
+        let fn_name: str = match arena.get_ext(nid) {
+            .Some(ext) => if ext.text.is_empty() { "<anonymous>" } else { ext.text.clone() }
+            .None => "<anonymous>"
+        }
+
+        let ch = arena.children_of(nid)
+        if !ch.is_empty() {
+            if arena.node(ch[0]) is .Some(pn) && (pn.kind is .ParamList) {
+                let param_count = count_function_params(table, arena, ch[0])
+                if param_count > max_parameters && ctx.is_rule_enabled("common/too-many-parameters") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx,
+                        arena,
+                        ch[0],
+                        "common/too-many-parameters",
+                        .Major,
+                        .CodeSmell,
+                        15,
+                        "Function '$fn_name' has $param_count parameters (maximum allowed is $max_parameters).",
+                    ))
+                }
+            }
+        }
+
+        let (cyc, cog) = compute_function_complexity(table, arena, nid)
+        file_cyc += cyc
+        file_cog += cog
+
+        if cog > max_cognitive_complexity && ctx.is_rule_enabled("common/cognitive-complexity") {
+            let effort = 10 + (cog - max_cognitive_complexity) * 2
+            issues.push(redline_core.domain.rules.make_node_issue(
+                ctx,
+                arena,
+                nid,
+                "common/cognitive-complexity",
+                .Major,
+                .CodeSmell,
+                effort,
+                "Refactor '$fn_name' to reduce its Cognitive Complexity from $cog to the $max_cognitive_complexity allowed.",
+            ))
+        }
+    }
+
+    FileMeasureResult {
+        metrics: redline_core.shared.FileMetrics {
+            lines: total_lines
+            ncloc: code_lines.len().to_u32()
+            comment_lines: pure_comment_count
+            functions: fn_count
+            complexity: file_cyc
+            cognitive_complexity: file_cog
+        }
+        threshold_issues: issues
+    }
+}
+
+/// Aggregated inputs used to produce all 33 project & new-code `MetricValue`s (`value_scaled_100`).
+pub struct ProjectMeasureInputs {
+    pub files_scanned: u64
+    pub total_lines: u64
+    pub total_ncloc: u64
+    pub total_functions: u64
+    pub total_complexity: u64
+    pub total_cognitive_complexity: u64
+    pub duplicated_lines: u64
+    pub has_coverage_report: bool
+    pub coverable_lines: u64
+    pub covered_lines: u64
+    pub new_lines: u64
+    pub new_duplicated_lines: u64
+    pub new_coverable_lines: u64
+    pub new_covered_lines: u64
+    pub vulnerable_deps: u64
+    pub severe_vulnerable_deps: u64
+    pub new_vulnerable_deps: u64
+    pub new_severe_vulnerable_deps: u64
+}
+
+priv fn pct_scaled_100(numer: u64, denom: u64, empty_default_scaled: i64) -> i64 {
+    if denom == 0 {
+        return empty_default_scaled
+    }
+    ((numer * 10_000) / denom).to_i64()
+}
+
+priv fn mv(metric: redline_core.shared.Metric, val_scaled: i64) -> redline_core.shared.MetricValue {
+    redline_core.shared.MetricValue {
+        metric
+        value_scaled_100: val_scaled
+    }
+}
+
+/// Computes the canonical sorted 33-metric vector for a scan report.
+pub fn aggregate_project_metrics(
+    inp: ProjectMeasureInputs,
+    issues: [redline_core.shared.Issue],
+) -> Vec<redline_core.shared.MetricValue> {
+    let total_issues: i64 = 0
+    let bugs: i64 = 0
+    let vulns: i64 = 0
+    let smells: i64 = 0
+    let blockers: i64 = 0
+    let criticals: i64 = 0
+    let majors: i64 = 0
+    let debt: i64 = 0
+
+    let new_issues: i64 = 0
+    let new_bugs: i64 = 0
+    let new_vulns: i64 = 0
+    let new_smells: i64 = 0
+    let new_blockers: i64 = 0
+    let new_criticals: i64 = 0
+    let new_majors: i64 = 0
+    let new_debt: i64 = 0
+
+    for iss in issues {
+        if iss.status is .FalsePositive | .Fixed {
+            continue
+        }
+        total_issues += 1
+        debt += iss.effort_minutes.to_i64()
+        match iss.category {
+            .Bug => { bugs += 1 }
+            .Vulnerability => { vulns += 1 }
+            .CodeSmell => { smells += 1 }
+        }
+        match iss.severity {
+            .Blocker => { blockers += 1 }
+            .Critical => { criticals += 1 }
+            .Major => { majors += 1 }
+            _ => {}
+        }
+
+        if iss.is_new {
+            new_issues += 1
+            new_debt += iss.effort_minutes.to_i64()
+            match iss.category {
+                .Bug => { new_bugs += 1 }
+                .Vulnerability => { new_vulns += 1 }
+                .CodeSmell => { new_smells += 1 }
+            }
+            match iss.severity {
+                .Blocker => { new_blockers += 1 }
+                .Critical => { new_criticals += 1 }
+                .Major => { new_majors += 1 }
+                _ => {}
+            }
+        }
+    }
+
+    let dup_density = pct_scaled_100(inp.duplicated_lines, inp.total_lines, 0)
+    let cov_pct = pct_scaled_100(inp.covered_lines, inp.coverable_lines, 10_000)
+    let new_dup_density = pct_scaled_100(inp.new_duplicated_lines, inp.new_lines, 0)
+    let new_cov_pct = pct_scaled_100(inp.new_covered_lines, inp.new_coverable_lines, 10_000)
+
+    let out: Vec<redline_core.shared.MetricValue> = [
+        mv(.Files, inp.files_scanned.to_i64() * 100),
+        mv(.Lines, inp.total_lines.to_i64() * 100),
+        mv(.Ncloc, inp.total_ncloc.to_i64() * 100),
+        mv(.Functions, inp.total_functions.to_i64() * 100),
+        mv(.Complexity, inp.total_complexity.to_i64() * 100),
+        mv(.CognitiveComplexity, inp.total_cognitive_complexity.to_i64() * 100),
+        mv(.Issues, total_issues * 100),
+        mv(.Bugs, bugs * 100),
+        mv(.Vulnerabilities, vulns * 100),
+        mv(.CodeSmells, smells * 100),
+        mv(.BlockerIssues, blockers * 100),
+        mv(.CriticalIssues, criticals * 100),
+        mv(.MajorIssues, majors * 100),
+        mv(.DebtMinutes, debt * 100),
+        mv(.DuplicatedLines, inp.duplicated_lines.to_i64() * 100),
+        mv(.DuplicatedLinesDensity, dup_density),
+        mv(.NewLines, inp.new_lines.to_i64() * 100),
+        mv(.NewIssues, new_issues * 100),
+        mv(.NewBugs, new_bugs * 100),
+        mv(.NewVulnerabilities, new_vulns * 100),
+        mv(.NewCodeSmells, new_smells * 100),
+        mv(.NewBlockerIssues, new_blockers * 100),
+        mv(.NewCriticalIssues, new_criticals * 100),
+        mv(.NewMajorIssues, new_majors * 100),
+        mv(.NewDebtMinutes, new_debt * 100),
+        mv(.NewDuplicatedLines, inp.new_duplicated_lines.to_i64() * 100),
+        mv(.NewDuplicatedLinesDensity, new_dup_density),
+        mv(.VulnerableDependencies, inp.vulnerable_deps.to_i64() * 100),
+        mv(.SevereVulnerableDependencies, inp.severe_vulnerable_deps.to_i64() * 100),
+        mv(.NewVulnerableDependencies, inp.new_vulnerable_deps.to_i64() * 100),
+        mv(.NewSevereVulnerableDependencies, inp.new_severe_vulnerable_deps.to_i64() * 100),
+    ]
+    if inp.has_coverage_report {
+        out.push(mv(.Coverage, cov_pct))
+        if inp.new_coverable_lines > 0 {
+            out.push(mv(.NewCoverage, new_cov_pct))
+        }
+    }
+    out.sort_by { a, b => a.metric.cmp(b.metric) }
+    out
+}

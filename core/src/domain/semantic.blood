@@ -1,0 +1,201 @@
+/// Per-file `SemanticBinder` contract & lexical scope/shadowing model.
+/// Used by Phase 3/6 intra-file taint and Phase 7 cross-file symbol/taint summaries.
+namespace redline_core.domain
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ScopeId {
+    pub idx: u32
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct SymbolId {
+    pub idx: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScopeKind {
+    Module
+    Function
+    Block
+    ClassOrType
+    Loop
+    Catch
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SymbolKind {
+    Var
+    Const
+    Param
+    Function
+    Import
+    Export
+    TypeDecl
+    Field
+}
+
+/// Lightweight local/receiver type record (constructors, literals, explicit annotations) without
+/// running external language toolchains.
+@derive(Eq, Show, std.Json)
+pub enum TypeRecord {
+    Unknown
+    Primitive(str)
+    Named(str)
+    Constructor(str)
+}
+
+pub struct ScopeNode {
+    pub id: ScopeId
+    pub kind: ScopeKind
+    pub parent: Option<ScopeId>
+    pub ir_node: NodeId
+    pub bindings: Map<str, SymbolId>
+}
+
+pub struct SymbolDecl {
+    pub id: SymbolId
+    pub name: str
+    pub kind: SymbolKind
+    pub scope: ScopeId
+    pub decl_node: NodeId
+    pub shadows: Option<SymbolId>
+    pub type_record: TypeRecord
+    pub is_exported: bool
+    pub import_module: Option<str>
+}
+
+pub struct SymbolRef {
+    pub ref_node: NodeId
+    pub name: str
+    pub scope: ScopeId
+    pub target: Option<SymbolId>
+    pub is_write: bool
+}
+
+/// Output of running a language's `SemanticBinder` over one `IrArena`.
+pub struct SemanticModel {
+    pub scopes: Vec<ScopeNode>
+    pub symbols: Vec<SymbolDecl>
+    pub references: Vec<SymbolRef>
+    pub receiver_types: Map<u32, TypeRecord>
+}
+
+pub fn SemanticModel.new(root_node: NodeId) -> SemanticModel {
+    let root_scope = ScopeNode {
+        id: ScopeId { idx: 0 }
+        kind: .Module
+        parent: .None
+        ir_node: root_node
+        bindings: Map.new()
+    }
+    SemanticModel {
+        scopes: [root_scope]
+        symbols: []
+        references: []
+        receiver_types: Map.new()
+    }
+}
+
+pub fn SemanticModel.push_scope(
+    mut model: SemanticModel,
+    kind: ScopeKind,
+    parent: ScopeId,
+    ir_node: NodeId,
+) -> ScopeId {
+    let id = ScopeId { idx: model.scopes.len().to_u32() }
+    model.scopes.push(ScopeNode {
+        id
+        kind
+        parent: .Some(parent)
+        ir_node
+        bindings: Map.new()
+    })
+    id
+}
+
+/// Iteratively walks `scope` -> `parent` -> ... -> root to resolve the innermost lexical binding.
+pub fn SemanticModel.resolve(model: SemanticModel, start_scope: ScopeId, name: str) -> Option<SymbolId> {
+    let curr_opt: Option<ScopeId> = .Some(start_scope)
+    let hops: u64 = 0
+    let max_hops = model.scopes.len() + 1
+    while curr_opt is .Some(sid) && hops < max_hops {
+        hops += 1
+        let idx = sid.idx.to_u64()
+        if idx >= model.scopes.len() { return .None }
+        if model.scopes[idx].bindings.lookup(name) is .Some(sym_id) {
+            return .Some(sym_id)
+        }
+        curr_opt = model.scopes[idx].parent
+    }
+    .None
+}
+
+/// Declares `name` in `scope`, automatically recording `shadows` if an enclosing scope already
+/// binds `name` (preventing shadowed variables from colliding in taint tracking).
+pub fn SemanticModel.declare(
+    mut model: SemanticModel,
+    scope: ScopeId,
+    name: str,
+    kind: SymbolKind,
+    decl_node: NodeId,
+    type_record: TypeRecord,
+    is_exported: bool,
+    import_module: Option<str>,
+) -> SymbolId {
+    let outer_shadow = model.resolve(scope, name)
+    let sym_id = SymbolId { idx: model.symbols.len().to_u32() }
+    model.symbols.push(SymbolDecl {
+        id: sym_id
+        name: name.clone()
+        kind
+        scope
+        decl_node
+        shadows: outer_shadow
+        type_record: type_record.clone()
+        is_exported
+        import_module: import_module.clone()
+    })
+    let s_idx = scope.idx.to_u64()
+    if s_idx < model.scopes.len() {
+        model.scopes[s_idx].bindings.insert(name.clone(), sym_id)
+    }
+    sym_id
+}
+
+pub fn SemanticModel.record_ref(
+    mut model: SemanticModel,
+    scope: ScopeId,
+    ref_node: NodeId,
+    name: str,
+    is_write: bool,
+) -> Option<SymbolId> {
+    let resolved = model.resolve(scope, name)
+    model.references.push(SymbolRef {
+        ref_node
+        name: name.clone()
+        scope
+        target: resolved
+        is_write
+    })
+    resolved
+}
+
+pub fn SemanticModel.set_receiver_type(mut model: SemanticModel, node: NodeId, move ty: TypeRecord) {
+    model.receiver_types.insert(node.idx, move ty)
+}
+
+pub fn SemanticModel.get_receiver_type(model: SemanticModel, node: NodeId) -> Option<view TypeRecord> {
+    model.receiver_types.get_view(node.idx)
+}
+
+/// Language-specific semantic binder contract implemented for TS/JS (Phase 3) and Go/Rust/Kotlin/Dart/Swift (Phase 6).
+pub trait SemanticBinder {
+    fn lang(binder: Self) -> redline_core.shared.Lang
+    fn bind_arena(
+        binder: Self,
+        rel_path: str,
+        src: str,
+        arena: IrArena,
+        max_steps: u64,
+    ) -> Result<SemanticModel, redline_core.shared.Warning>
+}

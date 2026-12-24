@@ -1,0 +1,24 @@
+/// Phase 1 CLI baseline tests (`--version`, `help`, exit codes `0`/`1`/`2`).
+namespace redline_cli
+
+test "cli --version prints redline version and pinned blood commit sha" {
+    let args: [str; 1] = ["--version"]
+    let out = dispatch_args(args)
+    assert out.code == 0
+    assert out.stdout.contains(redline_core.REDLINE_VERSION)
+    assert out.stdout.contains(redline_core.BLOOD_TOOLCHAIN_COMMIT)
+    assert out.stderr.is_empty()
+}
+
+test "cli help exits 0 and unknown command exits 2" {
+    let help_args: [str; 1] = ["help"]
+    let h = dispatch_args(help_args)
+    assert h.code == redline_core.domain.EXIT_OK
+    assert h.stdout.contains("Usage:")
+
+    let bad_args: [str; 1] = ["--bogus-flag"]
+    let bad = dispatch_args(bad_args)
+    assert bad.code == redline_core.domain.EXIT_ERROR
+    assert bad.stderr.contains("unknown")
+    assert redline_core.domain.EXIT_GATE_FAILED == 1
+}

@@ -1,0 +1,355 @@
+/// TypeScript / JavaScript semantic scope & symbol binder (`semantic/tsjs`, ADR-0008 S1).
+/// Iteratively builds lexical scopes (`Module`, `Function`, `Block`, `ClassOrType`, `Loop`, `Catch`),
+/// distinguishes `var` function hoisting from `let`/`const` block bindings, tracks destructuring,
+/// `import` / `export` declarations, constructor receiver types, and inner-scope shadowing.
+namespace redline_core.domain.semantic.tsjs
+
+@derive(Copy)
+pub struct TsJsBinder {
+    pub lang: redline_core.shared.Lang
+}
+
+pub fn TsJsBinder.new(lang: redline_core.shared.Lang) -> TsJsBinder {
+    TsJsBinder { lang }
+}
+
+@derive(Copy)
+priv struct BindFrame {
+    pub node: redline_core.domain.NodeId
+    pub scope: redline_core.domain.ScopeId
+    pub fn_scope: redline_core.domain.ScopeId
+    pub is_exported: bool
+}
+
+priv fn infer_initializer_type(
+    arena: redline_core.domain.IrArena,
+    init_node: redline_core.domain.NodeId,
+) -> redline_core.domain.TypeRecord {
+    let .Some(n) = arena.node(init_node) else { return .Unknown }
+    match n.kind {
+        .LiteralString | .TemplateString => .Primitive("string")
+        .LiteralNumber => .Primitive("number")
+        .LiteralBool => .Primitive("boolean")
+        .CallExpr => {
+            if arena.get_ext(init_node) is .Some(ext) && ext.tag == "op" && ext.text == "new" {
+                let ch = arena.children_of(init_node)
+                if !ch.is_empty() {
+                    let inner_ch = arena.children_of(ch[0])
+                    let target_id = if !inner_ch.is_empty() { inner_ch[0] } else { ch[0] }
+                    if arena.get_ext(target_id) is .Some(cext) {
+                        return .Constructor(cext.text.clone())
+                    }
+                }
+            }
+            .Unknown
+        }
+        _ => .Unknown
+    }
+}
+
+pub fn bind_tsjs_arena(
+    rel_path: str,
+    src: str,
+    arena: redline_core.domain.IrArena,
+    max_steps: u64,
+) -> Result<redline_core.domain.SemanticModel, redline_core.shared.Warning> {
+    let _ = src
+    let root_id = arena.root ?? redline_core.domain.NodeId { idx: 0 }
+    let model = redline_core.domain.SemanticModel.new(root_id)
+    let root_scope = redline_core.domain.ScopeId { idx: 0 }
+
+    let stack: Vec<BindFrame> = [BindFrame {
+        node: root_id
+        scope: root_scope
+        fn_scope: root_scope
+        is_exported: false
+    }]
+    let steps: u64 = 0
+
+    while (try stack.pop()).ok() is .Some(frame) {
+        steps += 1
+        if max_steps > 0 && steps > max_steps {
+            return .Err(redline_core.shared.Warning {
+                kind: .SemanticIncomplete
+                path: rel_path.clone()
+                message: "semantic binder exceeded step budget ($max_steps)"
+            })
+        }
+
+        let .Some(ir_node) = arena.node(frame.node) else { continue }
+        let children = arena.children_of(frame.node)
+
+        match ir_node.kind {
+            .ExportDecl => {
+                let rem = children.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(BindFrame {
+                        node: children[rem]
+                        scope: frame.scope
+                        fn_scope: frame.fn_scope
+                        is_exported: true
+                    })
+                }
+            }
+            .ImportDecl => {
+                let mod_name: str = match arena.get_ext(frame.node) {
+                    .Some(ext) => ext.text.clone()
+                    .None => ""
+                }
+                for ch in children {
+                    if arena.get_ext(ch) is .Some(bext) && !bext.text.is_empty() {
+                        let _ = model.declare(
+                            frame.scope,
+                            bext.text,
+                            .Import,
+                            ch,
+                            .Unknown,
+                            false,
+                            .Some(mod_name.clone()),
+                        )
+                    }
+                }
+            }
+            .FunctionDecl | .MethodDecl | .ClosureExpr => {
+                if (ir_node.kind is .FunctionDecl) {
+                    if arena.get_ext(frame.node) is .Some(fext) && fext.text != "<anon>" && !fext.text.is_empty() {
+                        let _ = model.declare(
+                            frame.scope,
+                            fext.text,
+                            .Function,
+                            frame.node,
+                            .Unknown,
+                            frame.is_exported,
+                            .None,
+                        )
+                    }
+                }
+                let next_fn_scope = model.push_scope(.Function, frame.scope, frame.node)
+                let rem = children.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(BindFrame {
+                        node: children[rem]
+                        scope: next_fn_scope
+                        fn_scope: next_fn_scope
+                        is_exported: false
+                    })
+                }
+            }
+            .ParamList => {
+                for ch in children {
+                    if arena.get_ext(ch) is .Some(pext) && !pext.text.is_empty() {
+                        let _ = model.declare(
+                            frame.scope,
+                            pext.text,
+                            .Param,
+                            ch,
+                            .Unknown,
+                            false,
+                            .None,
+                        )
+                    }
+                }
+            }
+            .VarDecl => {
+                let decl_tag: str = match arena.get_ext(frame.node) {
+                    .Some(ext) => ext.tag.clone()
+                    .None => "let"
+                }
+                let sym_kind: redline_core.domain.SymbolKind = if decl_tag == "const" {
+                    .Const
+                } else if decl_tag == "field" {
+                    .Field
+                } else {
+                    .Var
+                }
+                // `var` hoists to enclosing function/module scope; `let`/`const` bind to current block!
+                let target_scope = if decl_tag == "var" { frame.fn_scope } else { frame.scope }
+
+                // Evaluate initializer expression BEFORE declaring `let`/`const` so `let x = x + 1`
+                // or rhs references in the same statement resolve first, then bind LHS patterns.
+                let init_ty: redline_core.domain.TypeRecord = if !children.is_empty() {
+                    let last_ch = children[children.len() - 1]
+                    if arena.node(last_ch) is .Some(ln) && !(ln.kind is .Param | .TypeAnnotation) {
+                        infer_initializer_type(arena, last_ch)
+                    } else {
+                        .Unknown
+                    }
+                } else {
+                    .Unknown
+                }
+
+                for ch in children {
+                    if arena.node(ch) is .Some(cn) {
+                        if cn.kind is .Param {
+                            if arena.get_ext(ch) is .Some(pext) && !pext.text.is_empty() {
+                                let _ = model.declare(
+                                    target_scope,
+                                    pext.text,
+                                    sym_kind,
+                                    ch,
+                                    init_ty,
+                                    frame.is_exported,
+                                    .None,
+                                )
+                            }
+                        } else if !(cn.kind is .TypeAnnotation) {
+                            stack.push(BindFrame {
+                                node: ch
+                                scope: frame.scope
+                                fn_scope: frame.fn_scope
+                                is_exported: false
+                            })
+                        }
+                    }
+                }
+            }
+            .Block => {
+                let is_lit = match arena.get_ext(frame.node) {
+                    .Some(ext) => ext.tag == "object_literal" || ext.tag == "array_literal"
+                    .None => false
+                }
+                let blk_scope = if is_lit {
+                    frame.scope
+                } else {
+                    model.push_scope(.Block, frame.scope, frame.node)
+                }
+                let rem = children.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(BindFrame {
+                        node: children[rem]
+                        scope: blk_scope
+                        fn_scope: frame.fn_scope
+                        is_exported: false
+                    })
+                }
+            }
+            .ForStmt | .WhileStmt | .DoWhileStmt => {
+                let loop_scope = model.push_scope(.Loop, frame.scope, frame.node)
+                let rem = children.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(BindFrame {
+                        node: children[rem]
+                        scope: loop_scope
+                        fn_scope: frame.fn_scope
+                        is_exported: false
+                    })
+                }
+            }
+            .CatchClause => {
+                let catch_scope = model.push_scope(.Catch, frame.scope, frame.node)
+                for ch in children {
+                    if arena.node(ch) is .Some(cn) && (cn.kind is .Param) {
+                        if arena.get_ext(ch) is .Some(pext) && !pext.text.is_empty() {
+                            let _ = model.declare(catch_scope, pext.text, .Param, ch, .Unknown, false, .None)
+                        }
+                    } else {
+                        stack.push(BindFrame {
+                            node: ch
+                            scope: catch_scope
+                            fn_scope: frame.fn_scope
+                            is_exported: false
+                        })
+                    }
+                }
+            }
+            .ClassDecl | .InterfaceDecl | .EnumDecl => {
+                if arena.get_ext(frame.node) is .Some(cext) && cext.text != "<anon>" && !cext.text.is_empty() {
+                    let _ = model.declare(
+                        frame.scope,
+                        cext.text,
+                        .TypeDecl,
+                        frame.node,
+                        .Named(cext.text.clone()),
+                        frame.is_exported,
+                        .None,
+                    )
+                }
+                let cls_scope = model.push_scope(.ClassOrType, frame.scope, frame.node)
+                let rem = children.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(BindFrame {
+                        node: children[rem]
+                        scope: cls_scope
+                        fn_scope: frame.fn_scope
+                        is_exported: false
+                    })
+                }
+            }
+            .AssignExpr => {
+                if children.len() == 2 {
+                    // Push LHS write after RHS read (LIFO stack -> push LHS first, RHS second so RHS runs first!)
+                    if arena.node(children[0]) is .Some(ln) && (ln.kind is .Ident) {
+                        if arena.get_ext(children[0]) is .Some(lext) && lext.tag == "lexeme" {
+                            let _ = model.record_ref(frame.scope, children[0], lext.text, true)
+                        }
+                    } else {
+                        stack.push(BindFrame {
+                            node: children[0]
+                            scope: frame.scope
+                            fn_scope: frame.fn_scope
+                            is_exported: false
+                        })
+                    }
+                    stack.push(BindFrame {
+                        node: children[1]
+                        scope: frame.scope
+                        fn_scope: frame.fn_scope
+                        is_exported: false
+                    })
+                }
+            }
+            .MemberExpr => {
+                // Only left-hand receiver of `obj.prop` is a lexical variable reference (`prop` is a property name).
+                if !children.is_empty() {
+                    stack.push(BindFrame {
+                        node: children[0]
+                        scope: frame.scope
+                        fn_scope: frame.fn_scope
+                        is_exported: false
+                    })
+                }
+            }
+            .Ident => {
+                if arena.get_ext(frame.node) is .Some(iext) && iext.tag == "lexeme" {
+                    let _ = model.record_ref(frame.scope, frame.node, iext.text, false)
+                }
+            }
+            _ => {
+                let rem = children.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(BindFrame {
+                        node: children[rem]
+                        scope: frame.scope
+                        fn_scope: frame.fn_scope
+                        is_exported: false
+                    })
+                }
+            }
+        }
+    }
+
+    .Ok(model)
+}
+
+impl redline_core.domain.SemanticBinder for TsJsBinder {
+    fn lang(binder: Self) -> redline_core.shared.Lang {
+        binder.lang
+    }
+
+    fn bind_arena(
+        binder: Self,
+        rel_path: str,
+        src: str,
+        arena: redline_core.domain.IrArena,
+        max_steps: u64,
+    ) -> Result<redline_core.domain.SemanticModel, redline_core.shared.Warning> {
+        let _ = binder
+        bind_tsjs_arena(rel_path, src, arena, max_steps)
+    }
+}

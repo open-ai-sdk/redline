@@ -1,0 +1,483 @@
+/// Built-in Go rule catalog (`rules/catalog/go`, ADR-0031): 24 AST + semantic rules + 5 taint rules
+/// = 29 built-in Go rules under the reserved `go/` prefix.
+/// Precision-first invariants from ADR-0031:
+/// - `go/identical-operands` skips `x != x` on an identifier (standard Go NaN check).
+/// - Package calls (`md5.Sum`, `sha1.New`, `des.NewCipher`, `rc4.NewCipher`) verify the file
+///   actually imports `crypto/md5`, `crypto/sha1`, `crypto/des`, or `crypto/rc4`!
+/// - `go/shadowed-variable` uses `SemanticModel` `shadows` to flag inner-block `err`/local shadowing.
+namespace redline_core.domain.rules.catalog.go
+
+priv fn meta(
+    id: str,
+    severity: redline_core.shared.Severity,
+    category: redline_core.shared.Category,
+    title: str,
+    effort: u32,
+) -> redline_core.shared.RuleMeta {
+    redline_core.shared.RuleMeta {
+        id: id.clone()
+        lang: .Go
+        severity
+        category
+        title: title.clone()
+        effort_minutes: effort
+        is_custom: false
+    }
+}
+
+pub fn go_builtin_catalog() -> Vec<redline_core.shared.RuleMeta> {
+    [
+        // Bugs (8)
+        meta("go/self-assignment", .Major, .Bug, "Disallow assigning a variable to itself", 10),
+        meta("go/identical-operands", .Major, .Bug, "Disallow identical operands in binary expressions (except x != x NaN checks)", 10),
+        meta("go/same-condition-in-chain", .Critical, .Bug, "Disallow duplicate conditions in if / else if chains", 10),
+        meta("go/duplicate-case", .Critical, .Bug, "Disallow duplicate switch case expressions", 10),
+        meta("go/defer-in-loop", .Major, .Bug, "Avoid defer inside loops where deferred resources accumulate until function exit", 15),
+        meta("go/empty-error-branch", .Major, .Bug, "Disallow empty if err != nil blocks that silently swallow errors", 15),
+        meta("go/unreachable-code", .Major, .Bug, "Disallow unreachable statements after return, break, or continue", 10),
+        meta("go/ignored-result", .Major, .Bug, "Disallow discarding pure string/slice return values (strings.Trim, append)", 10),
+        // Code Smells (7)
+        meta("go/redundant-bool-literal", .Minor, .CodeSmell, "Avoid redundant == true or == false boolean comparisons", 5),
+        meta("go/collapsible-if", .Minor, .CodeSmell, "Merge nested single-statement if blocks without else", 5),
+        meta("go/empty-function", .Minor, .CodeSmell, "Avoid empty function bodies without an explanatory comment", 5),
+        meta("go/context-not-first", .Minor, .CodeSmell, "Place context.Context as the first parameter of a Go function", 10),
+        meta("go/error-not-last", .Minor, .CodeSmell, "Place error as the final return value of a Go function", 10),
+        meta("go/underscore-in-name", .Minor, .CodeSmell, "Use MixedCaps/mixedCaps instead of underscores in Go identifiers", 5),
+        meta("go/shadowed-variable", .Major, .CodeSmell, "Avoid shadowing outer variables (especially err) in inner blocks", 15),
+        // Vulnerabilities (9 AST/semantic + 5 taint = 14)
+        meta("go/hardcoded-credentials", .Blocker, .Vulnerability, "Disallow hardcoded passwords, secrets, or API keys", 30),
+        meta("go/weak-hash", .Critical, .Vulnerability, "Disallow weak MD5 and SHA-1 cryptographic hashes", 20),
+        meta("go/weak-cipher", .Critical, .Vulnerability, "Disallow broken DES, 3DES, and RC4 ciphers", 20),
+        meta("go/tls-unverified", .Blocker, .Vulnerability, "Disallow InsecureSkipVerify: true in tls.Config", 20),
+        meta("go/weak-tls", .Critical, .Vulnerability, "Disallow deprecated SSLv3, TLS 1.0, and TLS 1.1 protocol versions", 20),
+        meta("go/sql-concatenation", .Critical, .Vulnerability, "Disallow building SQL queries via string concatenation or fmt.Sprintf", 25),
+        meta("go/shell-command", .Critical, .Vulnerability, "Audit shell command invocation via sh -c or bash -c", 20),
+        meta("go/permissive-file-mode", .Major, .Vulnerability, "Avoid world-writable file permissions (0666 / 0777)", 15),
+        meta("go/ssh-insecure-host-key", .Blocker, .Vulnerability, "Disallow ssh.InsecureIgnoreHostKey() in SSH client config", 20),
+        // Taint rules
+        meta("go/sql-injection", .Blocker, .Vulnerability, "SQL query built from untrusted Go HTTP request input", 30),
+        meta("go/command-injection", .Blocker, .Vulnerability, "OS command built from untrusted Go HTTP request input", 30),
+        meta("go/path-injection", .Critical, .Vulnerability, "Filesystem path built from untrusted Go HTTP request input", 25),
+        meta("go/open-redirect", .Major, .Vulnerability, "HTTP redirect target built from untrusted Go HTTP request input", 20),
+        meta("go/ssrf", .Critical, .Vulnerability, "Outbound HTTP request URL built from untrusted Go HTTP request input", 25),
+    ]
+}
+
+priv fn ascii_lower_go(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+priv fn has_secret_name_go(lo: str) -> bool {
+    (lo.contains("password") || lo.contains("passwd") || lo.contains("secret") || lo.contains("api_key") || lo.contains("apikey") || lo.contains("private_key"))
+        && !lo.contains("env")
+        && !lo.contains("header")
+        && !lo.contains("file")
+        && !lo.contains("path")
+}
+
+priv fn looks_like_sql_text(s: str) -> bool {
+    let lo = ascii_lower_go(s)
+    lo.contains("select ") && lo.contains(" from ")
+        || lo.contains("insert into ")
+        || lo.contains("update ") && lo.contains(" set ")
+        || lo.contains("delete from ")
+}
+
+pub fn run_builtin_go_rules(
+    ctx: redline_core.domain.rules.FileRuleContext,
+    arena: redline_core.domain.IrArena,
+    sem: redline_core.domain.SemanticModel,
+) -> Vec<redline_core.shared.Issue> {
+    let issues: Vec<redline_core.shared.Issue> = []
+
+    // Collect imported standard-library / security packages for import-verified call rules!
+    let imported_paths: Set<str> = Set.new()
+    for sym in sem.symbols {
+        if sym.kind is .Import {
+            if sym.import_module is .Some(mp) {
+                let _ = imported_paths.insert(mp.clone())
+            }
+        }
+    }
+
+    // Track shadowed inner-block variables (`go/shadowed-variable`)
+    if ctx.is_rule_enabled("go/shadowed-variable") {
+        for sym in sem.symbols {
+            if (sym.kind is .Var) && sym.shadows is .Some(outer_id) {
+                let outer_idx = outer_id.idx.to_u64()
+                // Only flag shadowing of local/param symbols (not package-level names), and skip `x := x`
+                if outer_idx < sem.symbols.len() && sem.symbols[outer_idx].scope.idx != 0 {
+                    let decl_txt = redline_core.domain.rules.node_source_text(ctx.src, arena, sym.decl_node)
+                    if decl_txt == sym.name {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, sym.decl_node, "go/shadowed-variable", .Major, .CodeSmell, 15,
+                            "Inner declaration of '${sym.name}' shadows an outer local variable.",
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    for raw_i in 0..arena.nodes.len() {
+        let nid = redline_core.domain.NodeId { idx: raw_i.to_u32() }
+        let node = arena.nodes[raw_i]
+        let ch = arena.children_of(nid)
+
+        // 1. Self-assignment `x = x`
+        if (node.kind is .AssignExpr) && ch.len() == 2 {
+            let op_s: str = match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "=" }
+            if op_s == "=" && ctx.is_rule_enabled("go/self-assignment") {
+                let ltxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+                let rtxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])
+                if !ltxt.is_empty() && ltxt == rtxt {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "go/self-assignment", .Major, .Bug, 10,
+                        "Remove self-assignment of '$ltxt'.",
+                    ))
+                }
+            }
+        }
+
+        // 2. Binary expressions: `go/identical-operands`, `go/redundant-bool-literal`, `go/sql-concatenation`
+        if (node.kind is .BinaryExpr) && ch.len() == 2 {
+            let op_s: str = match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "" }
+            let ltxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+            let rtxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])
+
+            if (op_s == "==" || op_s == "!=" || op_s == "<" || op_s == "<=" || op_s == ">" || op_s == ">=" || op_s == "&&" || op_s == "||" || op_s == "-" || op_s == "/")
+                && !ltxt.is_empty() && ltxt == rtxt && ctx.is_rule_enabled("go/identical-operands") {
+                // Skip `x != x` on an Ident (Go's idiomatic NaN check!)
+                let is_nan_check = op_s == "!=" && (match arena.node(ch[0]) { .Some(ln) => ln.kind is .Ident, .None => false })
+                if !is_nan_check && !ltxt.contains("(") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "go/identical-operands", .Major, .Bug, 10,
+                        "Identical operands '$ltxt' on both sides of '$op_s'.",
+                    ))
+                }
+            }
+
+            if (op_s == "==" || op_s == "!=") && (rtxt == "true" || rtxt == "false" || ltxt == "true" || ltxt == "false")
+                && ctx.is_rule_enabled("go/redundant-bool-literal") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "go/redundant-bool-literal", .Minor, .CodeSmell, 5,
+                    "Simplify redundant boolean literal comparison.",
+                ))
+            }
+
+            if op_s == "+" && looks_like_sql_text(ltxt) && ctx.is_rule_enabled("go/sql-concatenation") {
+                let rhs_is_lit = match arena.node(ch[1]) {
+                    .Some(rn) => rn.kind is .LiteralString
+                    .None => false
+                }
+                if !rhs_is_lit {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "go/sql-concatenation", .Critical, .Vulnerability, 25,
+                        "Use parameterized SQL placeholders instead of string concatenation.",
+                    ))
+                }
+            }
+        }
+
+        // 3. `IfStmt`: `go/same-condition-in-chain`, `go/empty-error-branch`, `go/collapsible-if`
+        if (node.kind is .IfStmt) && ch.len() >= 2 {
+            let c1 = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+            let then_ch = arena.children_of(ch[1])
+
+            if then_ch.is_empty() && c1.contains("err") && c1.contains("!=") && c1.contains("nil")
+                && ctx.is_rule_enabled("go/empty-error-branch") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "go/empty-error-branch", .Major, .Bug, 15,
+                    "Empty 'if err != nil' branch silently ignores error.",
+                ))
+            }
+
+            if ch.len() == 2 && then_ch.len() == 1 && ctx.is_rule_enabled("go/collapsible-if") {
+                if arena.node(then_ch[0]) is .Some(inner_if) && (inner_if.kind is .IfStmt) {
+                    if arena.children_of(then_ch[0]).len() == 2 {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, nid, "go/collapsible-if", .Minor, .CodeSmell, 5,
+                            "Nested 'if' without 'else' can be combined using '&&'.",
+                        ))
+                    }
+                }
+            }
+
+            if ch.len() == 3 && ctx.is_rule_enabled("go/same-condition-in-chain") {
+                for el_c in arena.children_of(ch[2]) {
+                    if arena.node(el_c) is .Some(eln) && (eln.kind is .IfStmt) {
+                        let el_ch = arena.children_of(el_c)
+                        if !el_ch.is_empty() {
+                            let c2 = redline_core.domain.rules.node_source_text(ctx.src, arena, el_ch[0])
+                            if !c1.is_empty() && c1 == c2 {
+                                issues.push(redline_core.domain.rules.make_node_issue(
+                                    ctx, arena, el_c, "go/same-condition-in-chain", .Critical, .Bug, 10,
+                                    "Duplicate condition '$c2' in if / else if chain.",
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. `SwitchStmt`: `go/duplicate-case`
+        if (node.kind is .SwitchStmt) && ctx.is_rule_enabled("go/duplicate-case") {
+            let seen_cases: Set<str> = Set.new()
+            for sc_id in ch {
+                if arena.node(sc_id) is .Some(scn) && (scn.kind is .SwitchCase) {
+                    let is_def = match arena.get_ext(sc_id) { .Some(e) => e.tag == "default", .None => false }
+                    if !is_def {
+                        let sc_ch = arena.children_of(sc_id)
+                        if !sc_ch.is_empty() {
+                            let lbl = redline_core.domain.rules.node_source_text(ctx.src, arena, sc_ch[0])
+                            if !lbl.is_empty() && !seen_cases.insert(lbl.clone()) {
+                                issues.push(redline_core.domain.rules.make_node_issue(
+                                    ctx, arena, sc_id, "go/duplicate-case", .Critical, .Bug, 10,
+                                    "Duplicate switch case '$lbl'.",
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. `ForStmt`: `go/defer-in-loop`
+        if (node.kind is .ForStmt) && ctx.is_rule_enabled("go/defer-in-loop") {
+            let body_nodes = arena.walk_dfs(nid, { id, n =>
+                id == nid || !(n.kind is .FunctionDecl | .MethodDecl | .ClosureExpr)
+            })
+            for b_id in body_nodes {
+                if arena.node(b_id) is .Some(bn) && (bn.kind is .UnaryExpr) {
+                    if arena.get_ext(b_id) is .Some(be) && be.tag == "kw" && be.text == "defer" {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, b_id, "go/defer-in-loop", .Major, .Bug, 15,
+                            "Deferred call inside a loop will not run until the enclosing function returns.",
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 6. `Block`: `go/unreachable-code` & `go/ignored-result`
+        if node.kind is .Block | .SwitchCase {
+            let saw_term = false
+            for st_id in ch {
+                if saw_term && ctx.is_rule_enabled("go/unreachable-code") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, st_id, "go/unreachable-code", .Major, .Bug, 10,
+                        "Unreachable code after return, break, or continue.",
+                    ))
+                    break
+                }
+                if arena.node(st_id) is .Some(stn) {
+                    if stn.kind is .ReturnStmt | .BreakStmt | .ContinueStmt {
+                        saw_term = true
+                    }
+                    // Statement-level pure call whose return value is discarded (`strings.TrimSpace(s)`, `append(xs, 1)`)
+                    if (stn.kind is .CallExpr) && ctx.is_rule_enabled("go/ignored-result") {
+                        let cn = redline_core.domain.rules.callee_full_name(ctx.src, arena, st_id)
+                        if cn == "append" || cn.starts_with("strings.Trim") || cn.starts_with("strings.Replace") || cn == "filepath.Join" {
+                            issues.push(redline_core.domain.rules.make_node_issue(
+                                ctx, arena, st_id, "go/ignored-result", .Major, .Bug, 10,
+                                "Result of pure call '$cn' is ignored.",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. `FunctionDecl` / `MethodDecl`: `go/empty-function`, `go/context-not-first`, `go/error-not-last`, `go/underscore-in-name`
+        if node.kind is .FunctionDecl | .MethodDecl {
+            let fname: str = match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "" }
+            if fname.contains("_") && !fname.starts_with("Test") && !fname.starts_with("Benchmark") && !fname.starts_with("<")
+                && ctx.is_rule_enabled("go/underscore-in-name") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "go/underscore-in-name", .Minor, .CodeSmell, 5,
+                    "Go function '$fname' should use MixedCaps instead of underscores.",
+                ))
+            }
+
+            for f_c in ch {
+                if arena.node(f_c) is .Some(fcn) {
+                    if (fcn.kind is .ParamList) && ctx.is_rule_enabled("go/context-not-first") {
+                        let ps = arena.children_of(f_c)
+                        for pi in 1..ps.len() {
+                            if arena.get_ext(ps[pi]) is .Some(pe) && (pe.text == "context.Context" || pe.text.ends_with(".Context")) {
+                                issues.push(redline_core.domain.rules.make_node_issue(
+                                    ctx, arena, ps[pi], "go/context-not-first", .Minor, .CodeSmell, 10,
+                                    "Pass context.Context as the first parameter of '$fname'.",
+                                ))
+                            }
+                        }
+                    }
+                    if (fcn.kind is .TypeAnnotation) && ctx.is_rule_enabled("go/error-not-last") {
+                        if arena.get_ext(f_c) is .Some(re) && re.tag == "returns" && re.text.starts_with("(") {
+                            let inner = re.text.replace("(", "").replace(")", "")
+                            let rparts = inner.split(",")
+                            if rparts.len() >= 2 {
+                                for ri in 0..rparts.len() - 1 {
+                                    if rparts[ri].trim() == "error" || rparts[ri].trim().ends_with(" error") {
+                                        issues.push(redline_core.domain.rules.make_node_issue(
+                                            ctx, arena, f_c, "go/error-not-last", .Minor, .CodeSmell, 10,
+                                            "Return 'error' as the final return value of '$fname'.",
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (fcn.kind is .Block) && arena.children_of(f_c).is_empty() && fname != "init" && !fname.starts_with("<")
+                        && ctx.is_rule_enabled("go/empty-function") {
+                        let blk_txt = redline_core.domain.rules.node_source_text(ctx.src, arena, f_c)
+                        if !blk_txt.contains("//") && !blk_txt.contains("/*") {
+                            issues.push(redline_core.domain.rules.make_node_issue(
+                                ctx, arena, nid, "go/empty-function", .Minor, .CodeSmell, 5,
+                                "Function '$fname' has an empty body with no explanatory comment.",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. `VarDecl`: `go/hardcoded-credentials` & `InsecureSkipVerify: true` / `VersionTLS10`
+        if node.kind is .VarDecl {
+            let vname: str = match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "" }
+            if !vname.is_empty() && has_secret_name_go(ascii_lower_go(vname)) && !ch.is_empty()
+                && ctx.is_rule_enabled("go/hardcoded-credentials") {
+                let rhs = ch[ch.len() - 1]
+                if arena.node(rhs) is .Some(rn) && (rn.kind is .LiteralString) {
+                    let lit = redline_core.domain.rules.node_source_text(ctx.src, arena, rhs)
+                    if lit.len() >= 6 && !lit.contains(" ") {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, nid, "go/hardcoded-credentials", .Blocker, .Vulnerability, 30,
+                            "Hardcoded credential assigned to '$vname'.",
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 9. `CallExpr`: `go/weak-hash`, `go/weak-cipher`, `go/shell-command`, `go/permissive-file-mode`, `go/ssh-insecure-host-key`, `go/sql-concatenation` (`fmt.Sprintf`)
+        if node.kind is .CallExpr {
+            let cname = redline_core.domain.rules.callee_full_name(ctx.src, arena, nid)
+
+            if ((cname.starts_with("md5.") && imported_paths.contains("crypto/md5"))
+                || (cname.starts_with("sha1.") && imported_paths.contains("crypto/sha1")))
+                && ctx.is_rule_enabled("go/weak-hash") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "go/weak-hash", .Critical, .Vulnerability, 20,
+                    "Weak cryptographic hash '$cname'; prefer SHA-256 or SHA-512.",
+                ))
+            }
+
+            if ((cname.starts_with("des.") && imported_paths.contains("crypto/des"))
+                || (cname.starts_with("rc4.") && imported_paths.contains("crypto/rc4")))
+                && ctx.is_rule_enabled("go/weak-cipher") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "go/weak-cipher", .Critical, .Vulnerability, 20,
+                    "Broken cipher '$cname'; prefer AES-GCM or ChaCha20-Poly1305.",
+                ))
+            }
+
+            if cname == "ssh.InsecureIgnoreHostKey" && ctx.is_rule_enabled("go/ssh-insecure-host-key") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "go/ssh-insecure-host-key", .Blocker, .Vulnerability, 20,
+                    "ssh.InsecureIgnoreHostKey() disables SSH host verification (MITM risk).",
+                ))
+            }
+
+            if (cname == "exec.Command" || cname == "exec.CommandContext") && ch.len() >= 3
+                && ctx.is_rule_enabled("go/shell-command") {
+                let full_call = redline_core.domain.rules.node_source_text(ctx.src, arena, nid)
+                if (full_call.contains("\"sh\"") || full_call.contains("\"bash\"") || full_call.contains("\"/bin/sh\""))
+                    && full_call.contains("\"-c\"") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "go/shell-command", .Critical, .Vulnerability, 20,
+                        "Invoking a subshell with '-c' risks OS command injection.",
+                    ))
+                }
+            }
+
+            if (cname == "os.Chmod" || cname == "os.WriteFile" || cname == "os.Mkdir" || cname == "os.MkdirAll" || cname == "os.OpenFile")
+                && ctx.is_rule_enabled("go/permissive-file-mode") {
+                let last_arg = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[ch.len() - 1])
+                if last_arg == "0777" || last_arg == "0o777" || last_arg == "0666" || last_arg == "0o666" {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "go/permissive-file-mode", .Major, .Vulnerability, 15,
+                        "Overly permissive world-writable file mode '$last_arg'.",
+                    ))
+                }
+            }
+
+            if cname == "fmt.Sprintf" && ch.len() >= 3 && ctx.is_rule_enabled("go/sql-concatenation") {
+                let fmt_arg = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])
+                if looks_like_sql_text(fmt_arg) {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "go/sql-concatenation", .Critical, .Vulnerability, 25,
+                        "SQL query formatted with fmt.Sprintf instead of parameterized placeholders.",
+                    ))
+                }
+            }
+        }
+    }
+
+    // Line-level composite-literal checks for `InsecureSkipVerify: true` and `tls.VersionSSL30`/`VersionTLS10`/`VersionTLS11`
+    let lines = ctx.src.lines()
+    for li in 0..lines.len() {
+        let ltxt = lines[li].trim()
+        if ltxt.starts_with("//") { continue }
+        let ln = (li + 1).to_u32()
+        if ltxt.contains("InsecureSkipVerify") && ltxt.contains("true") && ctx.is_rule_enabled("go/tls-unverified") {
+            let snip = redline_core.shared.SourceSnippet.from_source(ctx.src, ln, 1, ln, (lines[li].len() + 1).to_u32())
+            issues.push(redline_core.shared.Issue {
+                rule_id: "go/tls-unverified"
+                severity: .Blocker
+                category: .Vulnerability
+                status: .Open
+                message: "tls.Config sets InsecureSkipVerify: true, disabling TLS certificate validation."
+                path: ctx.rel_path.clone()
+                line: ln
+                col: 1
+                end_line: ln
+                end_col: (lines[li].len() + 1).to_u32()
+                effort_minutes: 20
+                is_new: false
+                fingerprint: ""
+                snippet: snip
+                taint_steps: []
+            })
+        }
+        if (ltxt.contains("tls.VersionSSL30") || ltxt.contains("tls.VersionTLS10") || ltxt.contains("tls.VersionTLS11"))
+            && ctx.is_rule_enabled("go/weak-tls") {
+            let snip = redline_core.shared.SourceSnippet.from_source(ctx.src, ln, 1, ln, (lines[li].len() + 1).to_u32())
+            issues.push(redline_core.shared.Issue {
+                rule_id: "go/weak-tls"
+                severity: .Critical
+                category: .Vulnerability
+                status: .Open
+                message: "Deprecated TLS protocol version (< TLS 1.2) configured."
+                path: ctx.rel_path.clone()
+                line: ln
+                col: 1
+                end_line: ln
+                end_col: (lines[li].len() + 1).to_u32()
+                effort_minutes: 20
+                is_new: false
+                fingerprint: ""
+                snippet: snip
+                taint_steps: []
+            })
+        }
+    }
+
+    issues
+}

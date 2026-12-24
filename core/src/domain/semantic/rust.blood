@@ -1,0 +1,272 @@
+/// Rust semantic scope & symbol binder (`semantic/rust`, ADR-0008 S1 & ADR-0026).
+/// - Hoists module-level `fn`, `struct`, `enum`, `trait`, `mod`, and `use` bindings (including
+///   `use path::Item as Alias;` and simple `use crate::db::query;`).
+/// - Tracks `impl [Trait for] TargetType` blocks, binding `Self` -> `TargetType` and attaching
+///   `TypeRecord.Named(TargetType)` to `&self` methods.
+/// - Handles Rust's same-block `let` shadowing (`let x = req.query_string(); let x = "safe";`):
+///   each `let` creates a fresh `SymbolId` whose `shadows` points to the previous `SymbolId`, after
+///   resolving the RHS initializer against the *prior* binding (`let x = sanitize(x);`)!
+namespace redline_core.domain.semantic.rust
+
+@derive(Copy)
+pub struct RustBinder {}
+
+pub fn RustBinder.new() -> RustBinder {
+    RustBinder {}
+}
+
+priv fn extract_impl_self_type(raw_target: str) -> str {
+    let t = raw_target.trim()
+    if (try t.find(" for ")) is .Ok(fp) {
+        let after_v: view str = t[fp + 5..t.len()]
+        let after = after_v.trim()
+        let parts = after.split(" ")
+        return parts[0].clone()
+    }
+    let parts = t.split(" ")
+    parts[0].clone()
+}
+
+priv fn bind_rust_use_leaf(
+    mut model: redline_core.domain.SemanticModel,
+    scope: redline_core.domain.ScopeId,
+    use_node: redline_core.domain.NodeId,
+    use_path: str,
+) {
+    let clean = use_path.trim()
+    if clean.is_empty() || clean.ends_with("*") || clean.contains("{") {
+        return
+    }
+    if (try clean.find("as")) is .Ok(ap) && ap > 0 && ap + 2 < clean.len() {
+        let orig_v: view str = clean[0..ap]
+        let alias_v: view str = clean[ap + 2..clean.len()]
+        let alias = alias_v.trim()
+        if !alias.is_empty() && alias != "_" {
+            let _ = model.declare(scope, alias, .Import, use_node, .Unknown, false, .Some(orig_v.trim()))
+            return
+        }
+    }
+    let segs = clean.split("::")
+    if !segs.is_empty() {
+        let leaf = segs[segs.len() - 1].trim()
+        if !leaf.is_empty() && leaf != "self" {
+            let _ = model.declare(scope, leaf, .Import, use_node, .Unknown, false, .Some(clean))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RustBindFrame {
+    pub node: redline_core.domain.NodeId
+    pub scope: redline_core.domain.ScopeId
+}
+
+pub fn bind_rust_arena(
+    rel_path: str,
+    src: str,
+    arena: redline_core.domain.IrArena,
+    max_steps: u64,
+) -> Result<redline_core.domain.SemanticModel, redline_core.shared.Warning> {
+    let _ = src
+    let root_id = arena.root ?? redline_core.domain.NodeId { idx: 0 }
+    let model = redline_core.domain.SemanticModel.new(root_id)
+    let root_scope = redline_core.domain.ScopeId { idx: 0 }
+
+    // Pass 1: hoist top-level items in module scope
+    for top_ch in arena.children_of(root_id) {
+        let .Some(tn) = arena.node(top_ch) else { continue }
+        match tn.kind {
+            .ImportDecl => {
+                if arena.get_ext(top_ch) is .Some(ext) {
+                    bind_rust_use_leaf(mut model, root_scope, top_ch, ext.text)
+                }
+            }
+            .FunctionDecl => {
+                if arena.get_ext(top_ch) is .Some(ext) && !ext.text.is_empty() {
+                    let is_pub = ext.tag == "pub"
+                    let _ = model.declare(root_scope, ext.text.clone(), .Function, top_ch, .Unknown, is_pub, .None)
+                }
+            }
+            .StructDecl | .EnumDecl | .TraitDecl => {
+                if arena.get_ext(top_ch) is .Some(ext) && !ext.text.is_empty() {
+                    let _ = model.declare(root_scope, ext.text.clone(), .TypeDecl, top_ch, .Named(ext.text.clone()), true, .None)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let stack: Vec<RustBindFrame> = []
+    let top_children = arena.children_of(root_id)
+    let rem_t = top_children.len()
+    while rem_t > 0 {
+        rem_t -= 1
+        stack.push(RustBindFrame { node: top_children[rem_t], scope: root_scope })
+    }
+
+    let steps: u64 = 0
+    while (try stack.pop()) is .Ok(frame) {
+        steps += 1
+        if max_steps > 0 && steps > max_steps {
+            return .Err(redline_core.shared.Warning {
+                kind: .SemanticIncomplete
+                path: rel_path.clone()
+                message: "Rust semantic binder exceeded step budget ($max_steps)"
+            })
+        }
+
+        let .Some(n) = arena.node(frame.node) else { continue }
+        let ch = arena.children_of(frame.node)
+
+        match n.kind {
+            .ModuleDecl => {
+                let mod_scope = model.push_scope(.Module, frame.scope, frame.node)
+                let rem = ch.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(RustBindFrame { node: ch[rem], scope: mod_scope })
+                }
+            }
+            .ImplBlock | .TraitDecl => {
+                let impl_scope = model.push_scope(.ClassOrType, frame.scope, frame.node)
+                if arena.get_ext(frame.node) is .Some(ext) && !ext.text.is_empty() {
+                    let self_ty = extract_impl_self_type(ext.text)
+                    let _ = model.declare(impl_scope, "Self", .TypeDecl, frame.node, .Named(self_ty.clone()), false, .None)
+                    model.set_receiver_type(frame.node, .Named(self_ty))
+                }
+                let rem = ch.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(RustBindFrame { node: ch[rem], scope: impl_scope })
+                }
+            }
+            .FunctionDecl | .MethodDecl | .ClosureExpr => {
+                let fn_scope = model.push_scope(.Function, frame.scope, frame.node)
+                let self_ty_opt = model.resolve(frame.scope, "Self")
+                for c_id in ch {
+                    if arena.node(c_id) is .Some(cn) {
+                        if cn.kind is .ParamList {
+                            for p_id in arena.children_of(c_id) {
+                                if arena.get_ext(p_id) is .Some(pe) {
+                                    if pe.tag == "self" {
+                                        let sty: redline_core.domain.TypeRecord = match self_ty_opt {
+                                            .Some(sid) => model.symbols[sid.idx.to_u64()].type_record.clone()
+                                            .None => .Named("Self")
+                                        }
+                                        let _ = model.declare(fn_scope, "self", .Param, p_id, sty, false, .None)
+                                    } else if !pe.text.is_empty() && pe.text != "_" {
+                                        let pty = if pe.tag.is_empty() {
+                                            redline_core.domain.TypeRecord.Unknown
+                                        } else {
+                                            redline_core.domain.TypeRecord.Named(pe.tag.clone())
+                                        }
+                                        let _ = model.declare(fn_scope, pe.text.clone(), .Param, p_id, pty, false, .None)
+                                    }
+                                }
+                            }
+                        } else if cn.kind is .Block {
+                            let bch = arena.children_of(c_id)
+                            let rem = bch.len()
+                            while rem > 0 {
+                                rem -= 1
+                                stack.push(RustBindFrame { node: bch[rem], scope: fn_scope })
+                            }
+                        }
+                    }
+                }
+            }
+            .Block | .MatchArm => {
+                let blk_scope = model.push_scope(.Block, frame.scope, frame.node)
+                let rem = ch.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(RustBindFrame { node: ch[rem], scope: blk_scope })
+                }
+            }
+            .ForStmt | .WhileStmt | .LoopStmt => {
+                let loop_scope = model.push_scope(.Loop, frame.scope, frame.node)
+                let rem = ch.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(RustBindFrame { node: ch[rem], scope: loop_scope })
+                }
+            }
+            .VarDecl => {
+                // Evaluate RHS against current bindings BEFORE introducing the new `let` binding (so `let x = sanitize(x)` resolves outer `x`!)
+                if !ch.is_empty() {
+                    let rhs_id = ch[ch.len() - 1]
+                    if arena.node(rhs_id) is .Some(rn) && !(rn.kind is .Param) {
+                        let rhs_nodes = arena.walk_dfs(rhs_id, { _, _ => true })
+                        for rn_id in rhs_nodes {
+                            if arena.node(rn_id) is .Some(sn) && (sn.kind is .Ident) {
+                                if arena.get_ext(rn_id) is .Some(ie) {
+                                    let _ = model.record_ref(frame.scope, rn_id, ie.text, false)
+                                }
+                            }
+                        }
+                    }
+                }
+                let sk: redline_core.domain.SymbolKind = match arena.get_ext(frame.node) {
+                    .Some(ve) if ve.tag == "const" || ve.tag == "static" => .Const
+                    _ => .Var
+                }
+                for lhs_p in ch {
+                    if arena.node(lhs_p) is .Some(pn) && (pn.kind is .Param) {
+                        if arena.get_ext(lhs_p) is .Some(pe) && !pe.text.is_empty() && pe.text != "_" {
+                            let _ = model.declare(frame.scope, pe.text.clone(), sk, lhs_p, .Unknown, false, .None)
+                        }
+                    }
+                }
+            }
+            .AssignExpr => {
+                if ch.len() == 2 {
+                    stack.push(RustBindFrame { node: ch[1], scope: frame.scope })
+                    if arena.node(ch[0]) is .Some(ln) && (ln.kind is .Ident) {
+                        if arena.get_ext(ch[0]) is .Some(le) {
+                            let _ = model.record_ref(frame.scope, ch[0], le.text, true)
+                        }
+                    } else {
+                        stack.push(RustBindFrame { node: ch[0], scope: frame.scope })
+                    }
+                }
+            }
+            .MemberExpr => {
+                if !ch.is_empty() {
+                    stack.push(RustBindFrame { node: ch[0], scope: frame.scope })
+                }
+            }
+            .Ident => {
+                if arena.get_ext(frame.node) is .Some(ext) {
+                    let _ = model.record_ref(frame.scope, frame.node, ext.text, false)
+                }
+            }
+            _ => {
+                let rem = ch.len()
+                while rem > 0 {
+                    rem -= 1
+                    stack.push(RustBindFrame { node: ch[rem], scope: frame.scope })
+                }
+            }
+        }
+    }
+
+    .Ok(model)
+}
+
+impl redline_core.domain.SemanticBinder for RustBinder {
+    fn lang(binder: Self) -> redline_core.shared.Lang {
+        let _ = binder
+        .Rust
+    }
+
+    fn bind_arena(
+        binder: Self,
+        rel_path: str,
+        src: str,
+        arena: redline_core.domain.IrArena,
+        max_steps: u64,
+    ) -> Result<redline_core.domain.SemanticModel, redline_core.shared.Warning> {
+        let _ = binder
+        bind_rust_arena(rel_path, src, arena, max_steps)
+    }
+}

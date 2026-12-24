@@ -1,0 +1,247 @@
+/// Pure-Blood `package-lock.json` (v2 & v3, plus v1 fallback) `LockfileParser` (`deps/npm`).
+/// Resolves direct vs transitive dependencies, scoped `@scope/name` Package URLs (`pkg:npm/%40scope/name@ver`),
+/// and SPDX license strings without running `npm` or performing any I/O.
+namespace redline_core.domain.deps
+
+@derive(Copy)
+pub struct NpmLockfileParser {}
+
+pub fn NpmLockfileParser.new() -> NpmLockfileParser {
+    NpmLockfileParser {}
+}
+
+priv fn split_npm_scope(pkg_name: str) -> (Option<str>, str) {
+    if pkg_name.starts_with("@") {
+        if (try pkg_name.find("/")) is .Ok(slash) {
+            let scope_v: view str = pkg_name[0..slash]
+            let leaf_v: view str = pkg_name[slash + 1..pkg_name.len()]
+            return (.Some(scope_v.to_owned()), leaf_v.to_owned())
+        }
+    }
+    (.None, pkg_name.clone())
+}
+
+/// Extracts canonical package name from a `packages` key like `"node_modules/@solidjs/router"`
+/// or nested `"node_modules/a/node_modules/lodash"`.
+priv fn package_name_from_lock_key(key: str) -> Option<str> {
+    if key.is_empty() { return .None }
+    let needle = "node_modules/"
+    let last_pos: Option<u64> = .None
+    let search_from: u64 = 0
+    while search_from < key.len() {
+        match try key.find_from(needle, search_from) {
+            .Ok(found) => {
+                last_pos = .Some(found + needle.len())
+                search_from = found + needle.len()
+            }
+            .Err(_) => break
+        }
+    }
+    let .Some(start) = last_pos else { return .None }
+    if start >= key.len() { return .None }
+    let tail: view str = key[start..key.len()]
+    .Some(tail.to_owned())
+}
+
+priv fn collect_object_keys_into(obj_cur: std.json.Cursor, mut into: Set<str>) {
+    let k = match try obj_cur.kind() {
+        .Ok(vk) => vk
+        .Err(_) => return
+    }
+    if !(k is .Object) { return }
+    let iter = obj_cur
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        if (try f.key_str()) is .Ok(name) {
+            let _ = into.insert(name)
+        }
+    }
+}
+
+pub fn parse_npm_package_lock(
+    rel_path: str,
+    raw: [u8],
+    max_bytes: u64,
+) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+    if raw.len() > max_bytes {
+        return .Err(redline_core.shared.Warning {
+            kind: .MalformedLockfile
+            path: rel_path.clone()
+            message: "package-lock.json (${raw.len()} bytes) exceeds max_bytes ($max_bytes)"
+        })
+    }
+
+    let root = std.json.Cursor.new(raw)
+    let root_kind = match try root.kind() {
+        .Ok(k) => k
+        .Err(b) => {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "invalid JSON in package-lock.json: ${b.format_in(raw)}"
+            })
+        }
+    }
+    if !(root_kind is .Object) {
+        return .Err(redline_core.shared.Warning {
+            kind: .MalformedLockfile
+            path: rel_path.clone()
+            message: "package-lock.json root must be a JSON object"
+        })
+    }
+
+    let deps_by_purl: Map<str, redline_core.shared.Dependency> = Map.new()
+
+    // npm lockfile v2 / v3 `packages` map
+    if (try root.opt_field("packages")) is .Ok(.Some(pkgs_cur)) {
+        let pk: std.json.Kind = match try pkgs_cur.kind() {
+            .Ok(k) => k
+            .Err(_) => .Null
+        }
+        if !(pk is .Object) {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "package-lock.json 'packages' field must be an object"
+            })
+        }
+
+        // First pass: find root `""` entry to collect direct dependency names.
+        let direct_names: Set<str> = Set.new()
+        if (try pkgs_cur.opt_field("")) is .Ok(.Some(root_pkg)) {
+            if (try root_pkg.opt_field("dependencies")) is .Ok(.Some(d)) {
+                collect_object_keys_into(d, mut direct_names)
+            }
+            if (try root_pkg.opt_field("devDependencies")) is .Ok(.Some(dd)) {
+                collect_object_keys_into(dd, mut direct_names)
+            }
+            if (try root_pkg.opt_field("optionalDependencies")) is .Ok(.Some(od)) {
+                collect_object_keys_into(od, mut direct_names)
+            }
+        }
+
+        // Second pass: iterate `packages` entries and extract resolved dependencies.
+        let iter = pkgs_cur
+        loop {
+            let nf = match try iter.next_field() {
+                .Ok(opt) => opt
+                .Err(b) => {
+                    return .Err(redline_core.shared.Warning {
+                        kind: .MalformedLockfile
+                        path: rel_path.clone()
+                        message: "malformed packages entry: ${b.format_in(raw)}"
+                    })
+                }
+            }
+            let .Some(field) = nf else { break }
+            let key_s = match try field.key_str() {
+                .Ok(s) => s
+                .Err(_) => continue
+            }
+            let .Some(inferred_name) = package_name_from_lock_key(key_s) else {
+                continue
+            }
+            let pkg_obj = field.value
+            if !(((try pkg_obj.kind()).unwrap_or(.Null)) is .Object) {
+                continue
+            }
+            let explicit_name: str = match try pkg_obj.opt_str("name") {
+                .Ok(.Some(nm)) => nm
+                _ => inferred_name
+            }
+            let ver_opt: Option<str> = match try pkg_obj.opt_str("version") {
+                .Ok(vo) => vo
+                .Err(_) => .None
+            }
+            let .Some(version) = ver_opt else { continue }
+            if version.is_empty() { continue }
+            let license: str = match try pkg_obj.opt_str("license") {
+                .Ok(.Some(lic)) => lic
+                _ => ""
+            }
+
+            // Top-level `node_modules/<name>` whose `<name>` is in `direct_names` (or when `direct_names`
+            // was omitted in minimal lockfiles and there is only one `node_modules/` segment) is direct.
+            let is_top_node_module = key_s == "node_modules/$explicit_name"
+            let is_direct = if direct_names.len() > 0 {
+                is_top_node_module && direct_names.contains(explicit_name)
+            } else {
+                is_top_node_module
+            }
+
+            let (ns_opt, bare_name) = split_npm_scope(explicit_name)
+            let purl = redline_core.shared.format_purl("npm", ns_opt, bare_name, version)
+            let prev_direct = match deps_by_purl.get_view(purl) {
+                .Some(existing) => existing.direct
+                .None => false
+            }
+            deps_by_purl.insert(purl.clone(), redline_core.shared.Dependency {
+                ecosystem: "npm"
+                name: explicit_name
+                version
+                purl
+                direct: prev_direct || is_direct
+                license
+                lockfile_path: rel_path.clone()
+            })
+        }
+    } else if (try root.opt_field("dependencies")) is .Ok(.Some(v1_deps)) {
+        // Fallback for npm lockfileVersion 1 `dependencies` object
+        if ((try v1_deps.kind()).unwrap_or(.Null)) is .Object {
+            let iter = v1_deps
+            while (try iter.next_field()) is .Ok(.Some(f)) {
+                let .Ok(pkg_name) = try f.key_str() else { continue }
+                if !(((try f.value.kind()).unwrap_or(.Null)) is .Object) { continue }
+                let ver_opt: Option<str> = match try f.value.opt_str("version") {
+                    .Ok(vo) => vo
+                    .Err(_) => .None
+                }
+                let .Some(version) = ver_opt else { continue }
+                let (ns_opt, bare_name) = split_npm_scope(pkg_name)
+                let purl = redline_core.shared.format_purl("npm", ns_opt, bare_name, version)
+                deps_by_purl.insert(purl.clone(), redline_core.shared.Dependency {
+                    ecosystem: "npm"
+                    name: pkg_name
+                    version
+                    purl
+                    direct: true
+                    license: ""
+                    lockfile_path: rel_path.clone()
+                })
+            }
+        }
+    }
+
+    let list: Vec<redline_core.shared.Dependency> = []
+    for k in deps_by_purl.keys_view() {
+        if deps_by_purl.lookup(k) is .Some(d) {
+            list.push(d)
+        }
+    }
+    list.sort_by { a, b => redline_core.shared.Dependency.cmp_canonical(a, b) }
+    .Ok(list)
+}
+
+impl redline_core.shared.LockfileParser for NpmLockfileParser {
+    fn ecosystem(parser: Self) -> str {
+        let _ = parser
+        "npm"
+    }
+
+    fn matches_path(parser: Self, rel_path: str) -> bool {
+        let _ = parser
+        rel_path == "package-lock.json"
+            || rel_path.ends_with("/package-lock.json")
+            || rel_path == "npm-shrinkwrap.json"
+            || rel_path.ends_with("/npm-shrinkwrap.json")
+    }
+
+    fn parse_lockfile(
+        parser: Self,
+        rel_path: str,
+        raw: [u8],
+        max_bytes: u64,
+    ) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+        let _ = parser
+        parse_npm_package_lock(rel_path, raw, max_bytes)
+    }
+}

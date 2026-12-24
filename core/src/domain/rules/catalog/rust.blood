@@ -1,0 +1,389 @@
+/// Built-in Rust rule catalog (`rules/catalog/rust`, ADR-0026): 23 AST/Clippy-aligned rules +
+/// 5 taint rules = 28 built-in Rust rules under the reserved `rs/` prefix.
+namespace redline_core.domain.rules.catalog.rust
+
+priv fn meta(
+    id: str,
+    severity: redline_core.shared.Severity,
+    category: redline_core.shared.Category,
+    title: str,
+    effort: u32,
+) -> redline_core.shared.RuleMeta {
+    redline_core.shared.RuleMeta {
+        id: id.clone()
+        lang: .Rust
+        severity
+        category
+        title: title.clone()
+        effort_minutes: effort
+        is_custom: false
+    }
+}
+
+pub fn rust_builtin_catalog() -> Vec<redline_core.shared.RuleMeta> {
+    [
+        meta("rs/self-assignment", .Major, .Bug, "Disallow assigning a variable to itself (clippy::self_assignment)", 10),
+        meta("rs/identical-operands", .Major, .Bug, "Disallow identical operands on binary operators (clippy::eq_op)", 10),
+        meta("rs/else-if-without-else", .Minor, .CodeSmell, "End if / else if chains with an explicit else branch", 5),
+        meta("rs/match-on-bool", .Minor, .CodeSmell, "Prefer if / else over matching on true and false literals (clippy::match_bool)", 5),
+        meta("rs/never-loop", .Major, .Bug, "Disallow loops whose body unconditionally exits on the first iteration (clippy::never_loop)", 10),
+        meta("rs/reversed-empty-range", .Major, .Bug, "Disallow descending empty numeric ranges like 10..0 (clippy::reversed_empty_ranges)", 10),
+        meta("rs/let-and-return", .Minor, .CodeSmell, "Return expression directly instead of binding and immediately returning it", 5),
+        meta("rs/print-stdout", .Minor, .CodeSmell, "Prefer structured logging over println! / print! in non-test code (clippy::print_stdout)", 5),
+        meta("rs/wildcard-import", .Minor, .CodeSmell, "Avoid wildcard glob imports (clippy::wildcard_imports)", 5),
+        meta("rs/unreadable-literal", .Minor, .CodeSmell, "Separate long numeric literals (>= 6 digits) with underscores", 5),
+        meta("rs/approximate-constant", .Major, .Bug, "Use std::f64::consts::{PI, E} instead of hardcoded approximations", 10),
+        meta("rs/double-comparisons", .Minor, .CodeSmell, "Simplify redundant ordering comparisons", 5),
+        meta("rs/duplicate-if-condition", .Critical, .Bug, "Disallow duplicate conditions in if / else if chains", 10),
+        meta("rs/unreachable-code", .Major, .Bug, "Disallow unreachable statements after return, break, or continue", 10),
+        meta("rs/empty-block", .Minor, .CodeSmell, "Avoid empty control-flow blocks without an explanatory comment", 5),
+        meta("rs/todo-unimplemented-macro", .Minor, .CodeSmell, "Replace todo!() / unimplemented!() placeholders before release", 15),
+        meta("rs/mem-forget", .Major, .CodeSmell, "Avoid std::mem::forget; prefer ManuallyDrop to make ownership explicit", 15),
+        meta("rs/transmute-used", .Critical, .Vulnerability, "Audit std::mem::transmute usage for layout and lifetime soundness", 25),
+        meta("rs/null-pointer-from-zero", .Major, .Bug, "Use std::ptr::null() / null_mut() instead of casting 0 to a raw pointer", 10),
+        meta("rs/hardcoded-secret", .Blocker, .Vulnerability, "Disallow hardcoded passwords, tokens, or private keys", 30),
+        meta("rs/weak-crypto-hash", .Critical, .Vulnerability, "Disallow MD5 and SHA-1 cryptographic digests", 20),
+        meta("rs/insecure-tls-danger", .Blocker, .Vulnerability, "Disallow danger_accept_invalid_certs(true) on TLS clients", 20),
+        meta("rs/sql-format-macro", .Critical, .Vulnerability, "Disallow formatting SQL queries with format!()", 25),
+        // 5 built-in Rust taint rules
+        meta("rs/sql-injection", .Blocker, .Vulnerability, "SQL query built from untrusted Rust HTTP handler input", 30),
+        meta("rs/command-injection", .Blocker, .Vulnerability, "OS command built from untrusted Rust HTTP handler input", 30),
+        meta("rs/path-injection", .Critical, .Vulnerability, "Filesystem path built from untrusted Rust HTTP handler input", 25),
+        meta("rs/open-redirect", .Major, .Vulnerability, "HTTP redirect target built from untrusted Rust HTTP handler input", 20),
+        meta("rs/ssrf", .Critical, .Vulnerability, "Outbound HTTP request URL built from untrusted Rust HTTP handler input", 25),
+    ]
+}
+
+priv fn ascii_lower_rs(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+priv fn is_unseparated_6plus_digits(lit: str) -> bool {
+    if lit.contains("_") || lit.starts_with("0x") || lit.starts_with("0b") || lit.starts_with("0o") {
+        return false
+    }
+    let run: u64 = 0
+    for i in 0..lit.len() {
+        let b = lit.byte(i)
+        if b >= '0' && b <= '9' {
+            run += 1
+            if run >= 6 { return true }
+        } else {
+            run = 0
+        }
+    }
+    false
+}
+
+pub fn run_builtin_rust_rules(
+    ctx: redline_core.domain.rules.FileRuleContext,
+    arena: redline_core.domain.IrArena,
+    sem: redline_core.domain.SemanticModel,
+) -> Vec<redline_core.shared.Issue> {
+    let _ = sem
+    let issues: Vec<redline_core.shared.Issue> = []
+    let is_test_file = ctx.rel_path.contains("tests/") || ctx.rel_path.ends_with("_test.rs") || ctx.src.contains("#[cfg(test)]")
+
+    for raw_i in 0..arena.nodes.len() {
+        let nid = redline_core.domain.NodeId { idx: raw_i.to_u32() }
+        let node = arena.nodes[raw_i]
+        let ch = arena.children_of(nid)
+
+        // 1. `rs/self-assignment`
+        if (node.kind is .AssignExpr) && ch.len() == 2 && ctx.is_rule_enabled("rs/self-assignment") {
+            let op_s: str = match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "=" }
+            if op_s == "=" {
+                let ltxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+                let rtxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])
+                if !ltxt.is_empty() && ltxt == rtxt {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "rs/self-assignment", .Major, .Bug, 10,
+                        "Self-assignment of '$ltxt' has no effect.",
+                    ))
+                }
+            }
+        }
+
+        // 2. Binary expressions: `rs/identical-operands`, `rs/reversed-empty-range`, `rs/null-pointer-from-zero`, `rs/double-comparisons`
+        if (node.kind is .BinaryExpr) && ch.len() == 2 {
+            let op_s: str = match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "" }
+            let ltxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+            let rtxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])
+
+            if !is_test_file
+                && (op_s == "==" || op_s == "!=" || op_s == "<" || op_s == "<=" || op_s == ">" || op_s == ">=" || op_s == "&&" || op_s == "||" || op_s == "-" || op_s == "/")
+                && !ltxt.is_empty() && ltxt == rtxt && !ltxt.contains("(")
+                && ctx.is_rule_enabled("rs/identical-operands") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "rs/identical-operands", .Major, .Bug, 10,
+                    "Identical operand '$ltxt' on both sides of '$op_s'.",
+                ))
+            }
+
+            if (op_s == ".." || op_s == "..=") && ctx.is_rule_enabled("rs/reversed-empty-range") {
+                let lv: Option<u64> = try { std.num.parse_u64(ltxt)? }
+                let rv: Option<u64> = try { std.num.parse_u64(rtxt)? }
+                if lv is .Some(a) && rv is .Some(b) {
+                    if (op_s == ".." && a > b) || (op_s == "..=" && a > b) {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, nid, "rs/reversed-empty-range", .Major, .Bug, 10,
+                            "Descending range '$ltxt$op_s$rtxt' is always empty; use (.rev()) on an ascending range.",
+                        ))
+                    }
+                }
+            }
+
+            if op_s == "as" && ltxt == "0" && (rtxt.starts_with("*const") || rtxt.starts_with("*mut"))
+                && ctx.is_rule_enabled("rs/null-pointer-from-zero") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "rs/null-pointer-from-zero", .Major, .Bug, 10,
+                    "Use std::ptr::null() or std::ptr::null_mut() instead of casting 0.",
+                ))
+            }
+
+            if op_s == "||" && ctx.is_rule_enabled("rs/double-comparisons") {
+                if (ltxt.contains("==") && rtxt.contains("<")) || (ltxt.contains("==") && rtxt.contains(">")) {
+                    let lparts = ltxt.split("==")
+                    if lparts.len() == 2 && rtxt.starts_with(lparts[0].trim()) && rtxt.ends_with(lparts[1].trim()) {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, nid, "rs/double-comparisons", .Minor, .CodeSmell, 5,
+                            "Combine equality and ordering checks on the same operands into <= or >=.",
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 3. `ImportDecl`: `rs/wildcard-import` (skip `prelude::*` and `super::*` in tests per ADR-0026!)
+        if (node.kind is .ImportDecl) && ctx.is_rule_enabled("rs/wildcard-import") {
+            if arena.get_ext(nid) is .Some(ie) {
+                if ie.text.ends_with("::*") && !ie.text.contains("prelude::*") && !(is_test_file && ie.text.contains("super::*")) {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "rs/wildcard-import", .Minor, .CodeSmell, 5,
+                        "Avoid wildcard glob import 'use ${ie.text}'; import explicit symbols.",
+                    ))
+                }
+            }
+        }
+
+        // 4. `LiteralNumber`: `rs/unreadable-literal` & `rs/approximate-constant`
+        if node.kind is .LiteralNumber {
+            let lit = redline_core.domain.rules.node_source_text(ctx.src, arena, nid)
+            if is_unseparated_6plus_digits(lit) && ctx.is_rule_enabled("rs/unreadable-literal") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "rs/unreadable-literal", .Minor, .CodeSmell, 5,
+                    "Long numeric literal '$lit' lacks '_' digit separators.",
+                ))
+            }
+            if (lit.starts_with("3.1415") || lit == "3.14" || lit.starts_with("2.7182"))
+                && ctx.is_rule_enabled("rs/approximate-constant") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "rs/approximate-constant", .Major, .Bug, 10,
+                    "Approximate math constant '$lit'; use std::f64::consts::PI or E.",
+                ))
+            }
+        }
+
+        // 5. `MatchExpr`: `rs/match-on-bool`
+        if (node.kind is .MatchExpr) && ch.len() == 3 && ctx.is_rule_enabled("rs/match-on-bool") {
+            let a1 = match arena.get_ext(ch[1]) { .Some(e) => e.text.clone(), .None => "" }
+            let a2 = match arena.get_ext(ch[2]) { .Some(e) => e.text.clone(), .None => "" }
+            if (a1 == "true" && (a2 == "false" || a2 == "_")) || (a1 == "false" && (a2 == "true" || a2 == "_")) {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "rs/match-on-bool", .Minor, .CodeSmell, 5,
+                    "Use an 'if / else' expression instead of matching on boolean literals.",
+                ))
+            }
+        }
+
+        // 6. `LoopStmt` / `WhileStmt` / `ForStmt`: `rs/never-loop`
+        if (node.kind is .LoopStmt | .WhileStmt | .ForStmt) && !ch.is_empty() && ctx.is_rule_enabled("rs/never-loop") {
+            let body_id = ch[ch.len() - 1]
+            let b_stmts = arena.children_of(body_id)
+            if !b_stmts.is_empty() {
+                let last_s = b_stmts[b_stmts.len() - 1]
+                if arena.node(last_s) is .Some(lsn) && (lsn.kind is .ReturnStmt | .BreakStmt) {
+                    // Only flag if there is no `continue` or `if` branch in the loop body!
+                    let has_branch = false
+                    for s_id in b_stmts {
+                        if arena.node(s_id) is .Some(sn) && (sn.kind is .IfStmt | .MatchExpr | .ContinueStmt) {
+                            has_branch = true
+                        }
+                    }
+                    if !has_branch {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, nid, "rs/never-loop", .Major, .Bug, 10,
+                            "Loop unconditionally exits on its first iteration.",
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 7. `IfStmt`: `rs/duplicate-if-condition`, `rs/else-if-without-else`, `rs/empty-block`
+        if (node.kind is .IfStmt) && ch.len() >= 2 {
+            let c1 = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+            let then_stmts = arena.children_of(ch[1])
+            if then_stmts.is_empty() && ctx.is_rule_enabled("rs/empty-block") {
+                let btxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])
+                if !btxt.contains("//") && !btxt.contains("/*") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, ch[1], "rs/empty-block", .Minor, .CodeSmell, 5,
+                        "Empty 'if' block.",
+                    ))
+                }
+            }
+            if ch.len() == 3 {
+                let el_stmts = arena.children_of(ch[2])
+                if el_stmts.len() == 1 {
+                    if arena.node(el_stmts[0]) is .Some(inner_if) && (inner_if.kind is .IfStmt) {
+                        let inner_ch = arena.children_of(el_stmts[0])
+                        if !inner_ch.is_empty() {
+                            let c2 = redline_core.domain.rules.node_source_text(ctx.src, arena, inner_ch[0])
+                            if !c1.is_empty() && c1 == c2 && ctx.is_rule_enabled("rs/duplicate-if-condition") {
+                                issues.push(redline_core.domain.rules.make_node_issue(
+                                    ctx, arena, el_stmts[0], "rs/duplicate-if-condition", .Critical, .Bug, 10,
+                                    "Duplicate condition '$c2' in if / else if chain.",
+                                ))
+                            }
+                        }
+                        if inner_ch.len() == 2 && ctx.is_rule_enabled("rs/else-if-without-else") {
+                            issues.push(redline_core.domain.rules.make_node_issue(
+                                ctx, arena, el_stmts[0], "rs/else-if-without-else", .Minor, .CodeSmell, 5,
+                                "if / else if chain has no final else branch.",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. `Block`: `rs/unreachable-code` & `rs/let-and-return`
+        if node.kind is .Block {
+            let saw_term = false
+            for idx_s in 0..ch.len() {
+                let st_id = ch[idx_s]
+                if saw_term && ctx.is_rule_enabled("rs/unreachable-code") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, st_id, "rs/unreachable-code", .Major, .Bug, 10,
+                        "Unreachable statement after return, break, or continue.",
+                    ))
+                    break
+                }
+                if arena.node(st_id) is .Some(stn) && (stn.kind is .ReturnStmt | .BreakStmt | .ContinueStmt) {
+                    saw_term = true
+                }
+            }
+            if ch.len() >= 2 && ctx.is_rule_enabled("rs/let-and-return") {
+                let prev_id = ch[ch.len() - 2]
+                let last_id = ch[ch.len() - 1]
+                if arena.node(prev_id) is .Some(pn) && (pn.kind is .VarDecl)
+                    && arena.node(last_id) is .Some(ln) && (ln.kind is .ReturnStmt) {
+                    let vname = match arena.get_ext(prev_id) { .Some(e) => e.text.clone(), .None => "" }
+                    let lch = arena.children_of(last_id)
+                    if !vname.is_empty() && lch.len() == 1 {
+                        let ret_txt = redline_core.domain.rules.node_source_text(ctx.src, arena, lch[0])
+                        if ret_txt == vname {
+                            issues.push(redline_core.domain.rules.make_node_issue(
+                                ctx, arena, last_id, "rs/let-and-return", .Minor, .CodeSmell, 5,
+                                "Return the initializer directly instead of 'let $vname = ...; $vname'.",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 9. `VarDecl`: `rs/hardcoded-secret`
+        if (node.kind is .VarDecl) && !ch.is_empty() && ctx.is_rule_enabled("rs/hardcoded-secret") {
+            let vname = ascii_lower_rs(match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "" })
+            if (vname.contains("password") || vname.contains("secret") || vname.contains("api_key") || vname.contains("private_key"))
+                && !vname.contains("env") && !vname.contains("path") {
+                let rhs = ch[ch.len() - 1]
+                if arena.node(rhs) is .Some(rn) && (rn.kind is .LiteralString) {
+                    let lit = redline_core.domain.rules.node_source_text(ctx.src, arena, rhs)
+                    if lit.len() >= 6 && !lit.contains(" ") {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, nid, "rs/hardcoded-secret", .Blocker, .Vulnerability, 30,
+                            "Hardcoded credential in '$vname'.",
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 10. `CallExpr`: macros & security calls (`println!`, `todo!`, `mem::forget`, `transmute`, `Md5::new`, `danger_accept_invalid_certs`, `format!("SELECT ...")`)
+        if node.kind is .CallExpr {
+            let cname = redline_core.domain.rules.callee_full_name(ctx.src, arena, nid)
+
+            if !is_test_file && (cname == "println!" || cname == "print!" || cname == "dbg!")
+                && ctx.is_rule_enabled("rs/print-stdout") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "rs/print-stdout", .Minor, .CodeSmell, 5,
+                    "Avoid '$cname' in production library/server code; use tracing or log.",
+                ))
+            }
+
+            if (cname == "todo!" || cname == "unimplemented!") && ctx.is_rule_enabled("rs/todo-unimplemented-macro") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "rs/todo-unimplemented-macro", .Minor, .CodeSmell, 15,
+                    "Unfinished '$cname' panics at runtime.",
+                ))
+            }
+
+            if (cname == "mem::forget" || cname == "std::mem::forget" || cname == "core::mem::forget")
+                && ctx.is_rule_enabled("rs/mem-forget") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "rs/mem-forget", .Major, .CodeSmell, 15,
+                    "Prefer ManuallyDrop over std::mem::forget.",
+                ))
+            }
+
+            if (cname == "transmute" || cname == "mem::transmute" || cname == "std::mem::transmute" || cname == "core::mem::transmute")
+                && ctx.is_rule_enabled("rs/transmute-used") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "rs/transmute-used", .Critical, .Vulnerability, 25,
+                    "Unsafe transmute bypasses Rust type and lifetime safety.",
+                ))
+            }
+
+            if (cname == "Md5::new" || cname == "md5::compute" || cname == "Sha1::new")
+                && ctx.is_rule_enabled("rs/weak-crypto-hash") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "rs/weak-crypto-hash", .Critical, .Vulnerability, 20,
+                    "Weak digest '$cname'; prefer Sha256 or BLAKE3.",
+                ))
+            }
+
+            if cname.ends_with("danger_accept_invalid_certs") && ch.len() >= 2
+                && ctx.is_rule_enabled("rs/insecure-tls-danger") {
+                let arg0 = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])
+                if arg0 == "true" {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "rs/insecure-tls-danger", .Blocker, .Vulnerability, 20,
+                        "danger_accept_invalid_certs(true) disables TLS certificate validation.",
+                    ))
+                }
+            }
+
+            if cname == "format!" && ch.len() >= 3 && ctx.is_rule_enabled("rs/sql-format-macro") {
+                let fstr = ascii_lower_rs(redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1]))
+                if (fstr.contains("select ") && fstr.contains(" from "))
+                    || fstr.contains("insert into ")
+                    || fstr.contains("delete from ") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "rs/sql-format-macro", .Critical, .Vulnerability, 25,
+                        "Formatting SQL queries with format!() risks SQL injection; bind parameters via sqlx::query().bind().",
+                    ))
+                }
+            }
+        }
+    }
+
+    issues
+}

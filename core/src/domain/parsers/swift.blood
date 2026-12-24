@@ -1,0 +1,1016 @@
+/// Pure-Blood iterative Swift 5.10 / Swift 6 AST parser (`parsers/swift`, `docs/grammars/swift.md`).
+///
+/// Key Swift grammar constructs handled iteratively (zero recursion):
+/// - `import`, `@MainActor` / `@available(...)` attributes, modifiers (`public`, `private`,
+///   `fileprivate`, `internal`, `open`, `static`, `class`, `mutating`, `nonisolated`, `override`).
+/// - `struct` (`StructDecl`), `class` / `actor` (`ClassDecl`), `enum` (`EnumDecl`), `protocol`
+///   (`InterfaceDecl`), and `extension Target: Proto { ... }` (`ImplBlock`).
+/// - `func name(_ extLabel intName: String) async throws -> Ret { ... }`, `init` / `init?` / `deinit`,
+///   recording `intName` (internal parameter binding) in `Param` `LangExt`!
+/// - `guard let x = expr else { return }` (`IfStmt` tagged `"guard:x"` with binding child so
+///   `semantic/swift` hoists `x` into the *enclosing* scope!) vs `if let x = expr { ... }` (`IfStmt`
+///   tagged `"if_let:x"` binding `x` strictly inside the `then` block!).
+/// - `let` / `var`, `defer { ... }`, `do { ... } catch { ... }`, `switch` (`case` / `default:` tagged
+///   `"default"`), `for x in seq`, `while`, `repeat { ... } while cond`, trailing closures `{ req in ... }`.
+namespace redline_core.domain.parsers.swift
+
+pub struct SwiftParseOutcome {
+    pub arena: redline_core.domain.IrArena
+    pub tokens: Vec<redline_core.domain.LexToken>
+    pub warnings: Vec<redline_core.shared.Warning>
+    pub parse_errors: u32
+    pub incomplete: bool
+}
+
+priv fn tok_text(src: str, tok: redline_core.domain.LexToken) -> str {
+    let s = std.num.min<u64>(tok.start.to_u64(), src.len())
+    let e = std.num.max<u64>(s, std.num.min<u64>(tok.end.to_u64(), src.len()))
+    let sub: view str = src[s..e]
+    sub.to_owned()
+}
+
+priv fn is_trivia(k: redline_core.domain.LexKind) -> bool {
+    k is .LineComment | .BlockComment
+}
+
+priv fn next_non_trivia(tokens: [redline_core.domain.LexToken], from_idx: u64) -> u64 {
+    let i = from_idx
+    while i < tokens.len() && is_trivia(tokens[i].kind) { i += 1 }
+    i
+}
+
+priv fn find_matching_delim(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    open_idx: u64,
+    limit_idx: u64,
+    open_s: str,
+    close_s: str,
+    mut budget: redline_core.domain.AnalysisBudget,
+) -> Result<u64, redline_core.shared.Warning> {
+    let depth: u32 = 0
+    let i = open_idx
+    while i < limit_idx && !(tokens[i].kind is .Eof) {
+        if budget.tick() is .Some(w) { return .Err(w) }
+        let tk = tokens[i]
+        if !is_trivia(tk.kind) {
+            let t = tok_text(src, tk)
+            if t == open_s {
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                depth += 1
+            } else if t == close_s {
+                if depth > 0 {
+                    depth -= 1
+                    budget.leave_nesting()
+                    if depth == 0 { return .Ok(i + 1) }
+                }
+            }
+        }
+        i += 1
+    }
+    while depth > 0 {
+        depth -= 1
+        budget.leave_nesting()
+    }
+    .Ok(limit_idx)
+}
+
+priv fn find_swift_stmt_end(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    start_idx: u64,
+    limit_idx: u64,
+) -> u64 {
+    let i = start_idx
+    let d: u32 = 0
+    let prev_line: u32 = if start_idx < tokens.len() { tokens[start_idx].line } else { 1 }
+    let prev_can_end = false
+    while i < limit_idx && !(tokens[i].kind is .Eof) {
+        let tk = tokens[i]
+        if is_trivia(tk.kind) { i += 1; continue }
+        let t = tok_text(src, tk)
+        if d == 0 && prev_can_end && tk.line > prev_line && t != "." && t != "?." && t != "??" && t != "+" && t != "&&" && t != "||" && t != "{" {
+            return i
+        }
+        if d == 0 && (t == ";" || t == "}") { return i }
+        if (tk.kind is .Punct) && (t == "(" || t == "[" || t == "{") {
+            d += 1
+            prev_can_end = false
+        } else if (tk.kind is .Punct) && (t == ")" || t == "]" || t == "}") {
+            if d > 0 { d -= 1 }
+            prev_can_end = d == 0
+        } else {
+            prev_can_end = (tk.kind is .Ident | .Number | .StringLit | .TemplateLit) || t == "!" || t == "?"
+        }
+        prev_line = tk.line
+        i += 1
+    }
+    limit_idx
+}
+
+priv fn is_swift_modifier(w: str) -> bool {
+    w == "public" || w == "private" || w == "fileprivate" || w == "internal"
+        || w == "open" || w == "final" || w == "static" || w == "override"
+        || w == "mutating" || w == "nonmutating" || w == "convenience" || w == "required"
+        || w == "lazy" || w == "weak" || w == "unowned" || w == "nonisolated"
+        || w == "indirect" || w == "async"
+}
+
+/// Parses Swift parameter list `(for externalLabel internalName: Type = def, _ other: Int)`
+/// binding `internalName` (the last identifier before `:`) into `Param` `LangExt.text`!
+priv fn parse_swift_param_list(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    open_p: u64,
+    close_after: u64,
+    mut arena: redline_core.domain.IrArena,
+) -> redline_core.domain.NodeId {
+    let p_start = tokens[open_p].start
+    let p_end = if close_after > open_p { tokens[close_after - 1].end } else { p_start }
+    let params: Vec<redline_core.domain.NodeId> = []
+    let cur = next_non_trivia(tokens, open_p + 1)
+    let inner_end = if close_after > 0 { close_after - 1 } else { open_p }
+
+    while cur < inner_end {
+        let seg_s = cur
+        let d: u32 = 0
+        while cur < inner_end {
+            let tk = tokens[cur]
+            if !is_trivia(tk.kind) {
+                let t = tok_text(src, tk)
+                if d == 0 && t == "," { break }
+                if t == "(" || t == "[" || t == "{" || t == "<" { d += 1 }
+                else if (t == ")" || t == "]" || t == "}" || t == ">") && d > 0 { d -= 1 }
+            }
+            cur += 1
+        }
+        // In Swift `extLabel intName: Type`, `intName` is the LAST Ident before `:`!
+        let internal_name: str = ""
+        let ptype = std.bytes.Bytes.new()
+        let saw_colon = false
+        let si = seg_s
+        while si < cur {
+            let stk = tokens[si]
+            if !is_trivia(stk.kind) {
+                let sw = tok_text(src, stk)
+                if !saw_colon {
+                    if sw == ":" {
+                        saw_colon = true
+                    } else if (stk.kind is .Ident) && sw != "inout" && sw != "borrowing" && sw != "consuming" {
+                        internal_name = sw
+                    }
+                } else {
+                    if sw == "=" { break }
+                    if !sw.starts_with("@") { ptype.push_str(sw) }
+                }
+            }
+            si += 1
+        }
+        if !internal_name.is_empty() {
+            let pid = arena.alloc(.Param, tokens[seg_s].start, tokens[cur - 1].end, [])
+            arena.set_ext(pid, ptype.to_str() ?? "", internal_name, 1)
+            params.push(pid)
+        }
+        if cur < inner_end && tok_text(src, tokens[cur]) == "," {
+            cur = next_non_trivia(tokens, cur + 1)
+        } else {
+            cur += 1
+        }
+    }
+    arena.alloc(.ParamList, p_start, p_end, params.view_of())
+}
+
+@derive(Copy, Eq, Show)
+priv enum SwiftWrap {
+    PlainBlock
+    TypeBody { decl_kind: redline_core.shared.IrKind, start_byte: u32 }
+    FuncBody { fn_kind: redline_core.shared.IrKind, start_byte: u32, param_list: redline_core.domain.NodeId }
+    IfBody { start_byte: u32, cond_id: redline_core.domain.NodeId }
+    ElseBody { start_byte: u32, if_start: u32, cond_id: redline_core.domain.NodeId, then_block: redline_core.domain.NodeId }
+    GuardElseBody { start_byte: u32, cond_id: redline_core.domain.NodeId, bound_var: Option<redline_core.domain.NodeId> }
+    LoopBody { loop_kind: redline_core.shared.IrKind, start_byte: u32, hdr_opt: Option<redline_core.domain.NodeId> }
+    SwitchBody { start_byte: u32, subj_id: redline_core.domain.NodeId }
+    DoBody { start_byte: u32 }
+    CatchBody { start_byte: u32, do_start: u32, do_block: redline_core.domain.NodeId }
+    ClosureBody { start_byte: u32, attach_call: Option<redline_core.domain.NodeId> }
+}
+
+priv struct SwiftFrame {
+    pub wrap: SwiftWrap
+    pub name_text: str
+    pub extra_text: str
+    pub in_type: bool
+    pub cur_idx: u64
+    pub end_idx: u64
+    pub stmts: Vec<redline_core.domain.NodeId>
+    pub in_case: bool
+    pub case_is_default: bool
+    pub case_start: u32
+    pub case_label: str
+    pub case_stmts: Vec<redline_core.domain.NodeId>
+}
+
+priv fn flush_swift_case(mut frame: SwiftFrame, end_b: u32, mut arena: redline_core.domain.IrArena) {
+    if frame.in_case {
+        let cid = arena.alloc(.SwitchCase, frame.case_start, end_b, frame.case_stmts.view_of())
+        arena.set_ext(cid, if frame.case_is_default { "default" } else { "case" }, frame.case_label, 0)
+        frame.stmts.push(cid)
+        frame.case_stmts.clear()
+        frame.in_case = false
+    }
+}
+
+priv fn push_swift_stmt(mut frame: SwiftFrame, sid: redline_core.domain.NodeId) {
+    if frame.in_case {
+        frame.case_stmts.push(sid)
+    } else {
+        frame.stmts.push(sid)
+    }
+}
+
+priv fn parse_swift_frames(
+    src: str,
+    tokens: [redline_core.domain.LexToken],
+    limit_idx: u64,
+    mut arena: redline_core.domain.IrArena,
+    mut budget: redline_core.domain.AnalysisBudget,
+) -> Result<Vec<redline_core.domain.NodeId>, redline_core.shared.Warning> {
+    let stack: Vec<SwiftFrame> = [SwiftFrame {
+        wrap: .PlainBlock
+        name_text: ""
+        extra_text: ""
+        in_type: false
+        cur_idx: 0
+        end_idx: limit_idx
+        stmts: []
+        in_case: false
+        case_is_default: false
+        case_start: 0
+        case_label: ""
+        case_stmts: []
+    }]
+
+    while !stack.is_empty() {
+        if budget.tick() is .Some(w) { return .Err(w) }
+        let top = stack.len() - 1
+        let idx = next_non_trivia(tokens, stack[top].cur_idx)
+
+        if idx >= stack[top].end_idx || (idx < tokens.len() && (tokens[idx].kind is .Eof)) {
+            let close_b: u32 = if stack[top].end_idx > 0 && stack[top].end_idx <= tokens.len() {
+                tokens[stack[top].end_idx - 1].end
+            } else {
+                src.len().to_u32()
+            }
+            flush_swift_case(mut stack[top], close_b, mut arena)
+            if stack.len() == 1 {
+                return .Ok(stack[0].stmts.clone())
+            }
+            let done = match try stack.pop() {
+                .Ok(f) => f
+                .Err(_) => break
+            }
+            budget.leave_nesting()
+            let p_top = stack.len() - 1
+
+            match done.wrap {
+                .PlainBlock => {
+                    let bid = arena.alloc(.Block, 0, close_b, done.stmts.view_of())
+                    push_swift_stmt(mut stack[p_top], bid)
+                }
+                .TypeBody { decl_kind, start_byte } => {
+                    let did = arena.alloc(decl_kind, start_byte, close_b, done.stmts.view_of())
+                    arena.set_ext(did, "type", done.name_text, 0)
+                    push_swift_stmt(mut stack[p_top], did)
+                }
+                .FuncBody { fn_kind, start_byte, param_list } => {
+                    let bid = arena.alloc(.Block, start_byte, close_b, done.stmts.view_of())
+                    let fch: [redline_core.domain.NodeId; 2] = [param_list, bid]
+                    let fid = arena.alloc(fn_kind, start_byte, close_b, fch)
+                    arena.set_ext(fid, done.extra_text, done.name_text, 0)
+                    push_swift_stmt(mut stack[p_top], fid)
+                }
+                .IfBody { start_byte, cond_id } => {
+                    let then_b = arena.alloc(.Block, start_byte, close_b, done.stmts.view_of())
+                    let after_if = next_non_trivia(tokens, stack[p_top].cur_idx)
+                    if after_if < stack[p_top].end_idx && tok_text(src, tokens[after_if]) == "else" {
+                        let el_tok = tokens[after_if]
+                        let after_el = next_non_trivia(tokens, after_if + 1)
+                        if after_el < stack[p_top].end_idx && tok_text(src, tokens[after_el]) == "{" {
+                            let el_end = find_matching_delim(src, tokens, after_el, stack[p_top].end_idx, "{", "}", mut budget)?
+                            stack[p_top].cur_idx = el_end
+                            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                            stack.push(SwiftFrame {
+                                wrap: .ElseBody { start_byte: el_tok.start, if_start: start_byte, cond_id, then_block: then_b }
+                                name_text: done.name_text
+                                extra_text: ""
+                                in_type: stack[p_top].in_type
+                                cur_idx: after_el + 1
+                                end_idx: if el_end > 0 { el_end - 1 } else { after_el }
+                                stmts: []
+                                in_case: false
+                                case_is_default: false
+                                case_start: 0
+                                case_label: ""
+                                case_stmts: []
+                            })
+                            continue
+                        } else if after_el < stack[p_top].end_idx && tok_text(src, tokens[after_el]) == "if" {
+                            let sc = after_el
+                            let c_end = stack[p_top].end_idx
+                            while sc < stack[p_top].end_idx {
+                                if tok_text(src, tokens[sc]) == "{" {
+                                    let be = find_matching_delim(src, tokens, sc, stack[p_top].end_idx, "{", "}", mut budget)?
+                                    let nx = next_non_trivia(tokens, be)
+                                    if nx < stack[p_top].end_idx && tok_text(src, tokens[nx]) == "else" {
+                                        sc = nx + 1
+                                        continue
+                                    }
+                                    c_end = be
+                                    break
+                                }
+                                sc += 1
+                            }
+                            stack[p_top].cur_idx = c_end
+                            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                            stack.push(SwiftFrame {
+                                wrap: .ElseBody { start_byte: el_tok.start, if_start: start_byte, cond_id, then_block: then_b }
+                                name_text: done.name_text
+                                extra_text: ""
+                                in_type: stack[p_top].in_type
+                                cur_idx: after_el
+                                end_idx: c_end
+                                stmts: []
+                                in_case: false
+                                case_is_default: false
+                                case_start: 0
+                                case_label: ""
+                                case_stmts: []
+                            })
+                            continue
+                        }
+                    }
+                    let ich: [redline_core.domain.NodeId; 2] = [cond_id, then_b]
+                    let if_id = arena.alloc(.IfStmt, start_byte, close_b, ich)
+                    if !done.name_text.is_empty() {
+                        arena.set_ext(if_id, "if_let", done.name_text, 0)
+                    }
+                    push_swift_stmt(mut stack[p_top], if_id)
+                }
+                .ElseBody { start_byte, if_start, cond_id, then_block } => {
+                    let el_id = arena.alloc(.ElseClause, start_byte, close_b, done.stmts.view_of())
+                    let ich: [redline_core.domain.NodeId; 3] = [cond_id, then_block, el_id]
+                    let if_id = arena.alloc(.IfStmt, if_start, close_b, ich)
+                    if !done.name_text.is_empty() {
+                        arena.set_ext(if_id, "if_let", done.name_text, 0)
+                    }
+                    push_swift_stmt(mut stack[p_top], if_id)
+                }
+                .GuardElseBody { start_byte, cond_id, bound_var } => {
+                    let el_b = arena.alloc(.Block, start_byte, close_b, done.stmts.view_of())
+                    let ich: [redline_core.domain.NodeId; 2] = [cond_id, el_b]
+                    let gid = arena.alloc(.IfStmt, start_byte, close_b, ich)
+                    arena.set_ext(gid, "guard", done.name_text, 0)
+                    push_swift_stmt(mut stack[p_top], gid)
+                    // Emit `bound_var` (`VarDecl`) AFTER `guard` in the enclosing block so `taint/intra`
+                    // and `semantic/swift` bind `guard let x = ...` in the enclosing scope!
+                    if bound_var is .Some(vid) {
+                        push_swift_stmt(mut stack[p_top], vid)
+                    }
+                }
+                .LoopBody { loop_kind, start_byte, hdr_opt } => {
+                    let bid = arena.alloc(.Block, start_byte, close_b, done.stmts.view_of())
+                    let lch: Vec<redline_core.domain.NodeId> = []
+                    if hdr_opt is .Some(h) { lch.push(h) }
+                    lch.push(bid)
+                    let lid = arena.alloc(loop_kind, start_byte, close_b, lch.view_of())
+                    push_swift_stmt(mut stack[p_top], lid)
+                }
+                .SwitchBody { start_byte, subj_id } => {
+                    let sch: Vec<redline_core.domain.NodeId> = [subj_id]
+                    for cs in done.stmts { sch.push(cs) }
+                    let sid = arena.alloc(.SwitchStmt, start_byte, close_b, sch.view_of())
+                    push_swift_stmt(mut stack[p_top], sid)
+                }
+                .DoBody { start_byte } => {
+                    let db = arena.alloc(.Block, start_byte, close_b, done.stmts.view_of())
+                    let after_d = next_non_trivia(tokens, stack[p_top].cur_idx)
+                    if after_d < stack[p_top].end_idx && tok_text(src, tokens[after_d]) == "catch" {
+                        let c_tok = tokens[after_d]
+                        let cur_c = after_d + 1
+                        while cur_c < stack[p_top].end_idx && tok_text(src, tokens[cur_c]) != "{" { cur_c += 1 }
+                        if cur_c < stack[p_top].end_idx && tok_text(src, tokens[cur_c]) == "{" {
+                            let c_end = find_matching_delim(src, tokens, cur_c, stack[p_top].end_idx, "{", "}", mut budget)?
+                            stack[p_top].cur_idx = c_end
+                            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                            stack.push(SwiftFrame {
+                                wrap: .CatchBody { start_byte: c_tok.start, do_start: start_byte, do_block: db }
+                                name_text: ""
+                                extra_text: ""
+                                in_type: stack[p_top].in_type
+                                cur_idx: cur_c + 1
+                                end_idx: if c_end > 0 { c_end - 1 } else { cur_c }
+                                stmts: []
+                                in_case: false
+                                case_is_default: false
+                                case_start: 0
+                                case_label: ""
+                                case_stmts: []
+                            })
+                            continue
+                        }
+                    }
+                    let tch: [redline_core.domain.NodeId; 1] = [db]
+                    let tid = arena.alloc(.TryStmt, start_byte, close_b, tch)
+                    push_swift_stmt(mut stack[p_top], tid)
+                }
+                .CatchBody { start_byte, do_start, do_block } => {
+                    let cb = arena.alloc(.CatchClause, start_byte, close_b, done.stmts.view_of())
+                    let tch: [redline_core.domain.NodeId; 2] = [do_block, cb]
+                    let tid = arena.alloc(.TryStmt, do_start, close_b, tch)
+                    push_swift_stmt(mut stack[p_top], tid)
+                }
+                .ClosureBody { start_byte, attach_call } => {
+                    let bid = arena.alloc(.Block, start_byte, close_b, done.stmts.view_of())
+                    let cch: [redline_core.domain.NodeId; 1] = [bid]
+                    let cl_id = arena.alloc(.ClosureExpr, start_byte, close_b, cch)
+                    arena.set_ext(cl_id, "closure", done.name_text, 0)
+                    if attach_call is .Some(cid) {
+                        push_swift_stmt(mut stack[p_top], cid)
+                    }
+                    push_swift_stmt(mut stack[p_top], cl_id)
+                }
+            }
+            continue
+        }
+
+        let tok = tokens[idx]
+        let txt = tok_text(src, tok)
+
+        if (tok.kind is .Punct) && txt == ";" {
+            stack[top].cur_idx = idx + 1
+            continue
+        }
+
+        // Switch `case ...:` / `default:`
+        if (stack[top].wrap is .SwitchBody { .. }) && (tok.kind is .Ident) && (txt == "case" || txt == "default") {
+            flush_swift_case(mut stack[top], tok.start, mut arena)
+            let is_def = txt == "default"
+            let colon_i = idx + 1
+            let lbl_buf = std.bytes.Bytes.new()
+            while colon_i < stack[top].end_idx && tok_text(src, tokens[colon_i]) != ":" {
+                if !is_trivia(tokens[colon_i].kind) { lbl_buf.push_str(tok_text(src, tokens[colon_i])) }
+                colon_i += 1
+            }
+            stack[top].in_case = true
+            stack[top].case_is_default = is_def
+            stack[top].case_start = tok.start
+            stack[top].case_label = lbl_buf.to_str() ?? ""
+            stack[top].cur_idx = if colon_i < stack[top].end_idx { colon_i + 1 } else { colon_i }
+            continue
+        }
+
+        // Attributes `@MainActor`, `@available(...)`
+        if (tok.kind is .Operator) && txt == "@" {
+            let n1 = next_non_trivia(tokens, idx + 1)
+            let aname = if n1 < stack[top].end_idx { tok_text(src, tokens[n1]) } else { "" }
+            let n2 = next_non_trivia(tokens, n1 + 1)
+            let after_a = if n2 < stack[top].end_idx && tok_text(src, tokens[n2]) == "(" {
+                find_matching_delim(src, tokens, n2, stack[top].end_idx, "(", ")", mut budget)?
+            } else {
+                n1 + 1
+            }
+            let aid = arena.alloc(.Attribute, tok.start, tokens[if after_a > idx { after_a - 1 } else { idx }].end, [])
+            arena.set_ext(aid, "attribute", aname, 0)
+            push_swift_stmt(mut stack[top], aid)
+            stack[top].cur_idx = after_a
+            continue
+        }
+
+        // `import Module`
+        if (tok.kind is .Ident) && txt == "import" {
+            let send = find_swift_stmt_end(src, tokens, idx + 1, stack[top].end_idx)
+            let ibuf = std.bytes.Bytes.new()
+            let ii = idx + 1
+            while ii < send {
+                if !is_trivia(tokens[ii].kind) { ibuf.push_str(tok_text(src, tokens[ii])) }
+                ii += 1
+            }
+            let iid = arena.alloc(.ImportDecl, tok.start, tokens[if send > idx { send - 1 } else { idx }].end, [])
+            arena.set_ext(iid, "import", ibuf.to_str() ?? "", 0)
+            push_swift_stmt(mut stack[top], iid)
+            stack[top].cur_idx = if send > idx { send } else { idx + 1 }
+            continue
+        }
+
+        // Modifiers
+        if (tok.kind is .Ident) && is_swift_modifier(txt) {
+            stack[top].cur_idx = idx + 1
+            continue
+        }
+
+        // `struct` / `class` / `actor` / `enum` / `protocol` / `extension`
+        if (tok.kind is .Ident) && (txt == "struct" || txt == "class" || txt == "actor" || txt == "enum" || txt == "protocol" || txt == "extension") {
+            let n1 = next_non_trivia(tokens, idx + 1)
+            if txt == "class" && n1 < stack[top].end_idx && tok_text(src, tokens[n1]) == "func" {
+                stack[top].cur_idx = n1
+                continue
+            }
+            let tname = if n1 < stack[top].end_idx { tok_text(src, tokens[n1]) } else { txt }
+            let cur_t = n1 + 1
+            while cur_t < stack[top].end_idx && tok_text(src, tokens[cur_t]) != "{" { cur_t += 1 }
+            let dk: redline_core.shared.IrKind = if txt == "struct" {
+                .StructDecl
+            } else if txt == "enum" {
+                .EnumDecl
+            } else if txt == "protocol" {
+                .InterfaceDecl
+            } else if txt == "extension" {
+                .ImplBlock
+            } else {
+                .ClassDecl
+            }
+            if cur_t < stack[top].end_idx && tok_text(src, tokens[cur_t]) == "{" {
+                let b_end = find_matching_delim(src, tokens, cur_t, stack[top].end_idx, "{", "}", mut budget)?
+                stack[top].cur_idx = b_end
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                stack.push(SwiftFrame {
+                    wrap: .TypeBody { decl_kind: dk, start_byte: tok.start }
+                    name_text: tname
+                    extra_text: txt
+                    in_type: true
+                    cur_idx: cur_t + 1
+                    end_idx: if b_end > 0 { b_end - 1 } else { cur_t }
+                    stmts: []
+                    in_case: false
+                    case_is_default: false
+                    case_start: 0
+                    case_label: ""
+                    case_stmts: []
+                })
+                continue
+            }
+        }
+
+        // `func` / `init` / `deinit` / `subscript`
+        if (tok.kind is .Ident) && (txt == "func" || txt == "init" || txt == "deinit" || txt == "subscript") {
+            let cur_f = next_non_trivia(tokens, idx + 1)
+            let fname: str = if txt == "func" && cur_f < stack[top].end_idx {
+                let fn_s = tok_text(src, tokens[cur_f])
+                cur_f = next_non_trivia(tokens, cur_f + 1)
+                fn_s
+            } else {
+                if txt == "init" && cur_f < stack[top].end_idx && (tok_text(src, tokens[cur_f]) == "?" || tok_text(src, tokens[cur_f]) == "!") {
+                    cur_f = next_non_trivia(tokens, cur_f + 1)
+                }
+                txt
+            }
+            if cur_f < stack[top].end_idx && tok_text(src, tokens[cur_f]) == "<" {
+                cur_f = next_non_trivia(tokens, find_matching_delim(src, tokens, cur_f, stack[top].end_idx, "<", ">", mut budget)?)
+            }
+            let plist = if cur_f < stack[top].end_idx && tok_text(src, tokens[cur_f]) == "(" {
+                let ap = find_matching_delim(src, tokens, cur_f, stack[top].end_idx, "(", ")", mut budget)?
+                let pl = parse_swift_param_list(src, tokens, cur_f, ap, mut arena)
+                cur_f = next_non_trivia(tokens, ap)
+                pl
+            } else {
+                arena.alloc(.ParamList, tok.start, tok.end, [])
+            }
+            while cur_f < stack[top].end_idx && tok_text(src, tokens[cur_f]) != "{" {
+                if tokens[cur_f].line > tok.line + 1 && stack[top].in_type && tok_text(src, tokens[cur_f]) == "func" {
+                    break
+                }
+                cur_f += 1
+            }
+            let fk: redline_core.shared.IrKind = if stack[top].in_type { .MethodDecl } else { .FunctionDecl }
+            if cur_f < stack[top].end_idx && tok_text(src, tokens[cur_f]) == "{" {
+                let b_end = find_matching_delim(src, tokens, cur_f, stack[top].end_idx, "{", "}", mut budget)?
+                stack[top].cur_idx = b_end
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                stack.push(SwiftFrame {
+                    wrap: .FuncBody { fn_kind: fk, start_byte: tok.start, param_list: plist }
+                    name_text: fname
+                    extra_text: ""
+                    in_type: stack[top].in_type
+                    cur_idx: cur_f + 1
+                    end_idx: if b_end > 0 { b_end - 1 } else { cur_f }
+                    stmts: []
+                    in_case: false
+                    case_is_default: false
+                    case_start: 0
+                    case_label: ""
+                    case_stmts: []
+                })
+                continue
+            } else {
+                let fch: [redline_core.domain.NodeId; 1] = [plist]
+                let fid = arena.alloc(fk, tok.start, tok.end, fch)
+                arena.set_ext(fid, "", fname, 0)
+                push_swift_stmt(mut stack[top], fid)
+                stack[top].cur_idx = cur_f
+                continue
+            }
+        }
+
+        // `guard [let name = expr | cond] else { ... }`
+        if (tok.kind is .Ident) && txt == "guard" {
+            let else_i = idx + 1
+            let d: u32 = 0
+            while else_i < stack[top].end_idx {
+                let etk = tokens[else_i]
+                if !is_trivia(etk.kind) {
+                    let et = tok_text(src, etk)
+                    if d == 0 && et == "else" { break }
+                    if et == "(" || et == "[" || et == "{" { d += 1 }
+                    else if (et == ")" || et == "]" || et == "}") && d > 0 { d -= 1 }
+                }
+                else_i += 1
+            }
+            let c0 = next_non_trivia(tokens, idx + 1)
+            let bound_vname: str = ""
+            let bound_var_opt: Option<redline_core.domain.NodeId> = .None
+            let cond_id: redline_core.domain.NodeId = if c0 < else_i && (tok_text(src, tokens[c0]) == "let" || tok_text(src, tokens[c0]) == "var") {
+                let kw = tok_text(src, tokens[c0])
+                let vn_i = next_non_trivia(tokens, c0 + 1)
+                bound_vname = if vn_i < else_i { tok_text(src, tokens[vn_i]) } else { "" }
+                let eq_i = vn_i + 1
+                while eq_i < else_i && tok_text(src, tokens[eq_i]) != "=" { eq_i += 1 }
+                let (rhs_id, _) = if eq_i + 1 < else_i {
+                    redline_core.domain.parse_pratt_expr(src, tokens, eq_i + 1, mut arena, mut budget)?
+                } else {
+                    (arena.alloc(.Ident, tok.start, tok.end, []), eq_i)
+                }
+                if !bound_vname.is_empty() {
+                    let pid = arena.alloc(.Param, tokens[vn_i].start, tokens[vn_i].end, [])
+                    arena.set_ext(pid, kw, bound_vname, 1)
+                    let vch: [redline_core.domain.NodeId; 2] = [pid, rhs_id]
+                    let vid = arena.alloc(.VarDecl, tokens[c0].start, tokens[else_i - 1].end, vch)
+                    arena.set_ext(vid, "guard_$kw", bound_vname, 1)
+                    bound_var_opt = .Some(vid)
+                }
+                rhs_id
+            } else if c0 < else_i {
+                let (cid, _) = redline_core.domain.parse_pratt_expr(src, tokens, c0, mut arena, mut budget)?
+                cid
+            } else {
+                arena.alloc(.LiteralBool, tok.start, tok.end, [])
+            }
+
+            let br_i = next_non_trivia(tokens, else_i + 1)
+            if br_i < stack[top].end_idx && tok_text(src, tokens[br_i]) == "{" {
+                let b_end = find_matching_delim(src, tokens, br_i, stack[top].end_idx, "{", "}", mut budget)?
+                stack[top].cur_idx = b_end
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                stack.push(SwiftFrame {
+                    wrap: .GuardElseBody { start_byte: tok.start, cond_id, bound_var: bound_var_opt }
+                    name_text: bound_vname
+                    extra_text: ""
+                    in_type: stack[top].in_type
+                    cur_idx: br_i + 1
+                    end_idx: if b_end > 0 { b_end - 1 } else { br_i }
+                    stmts: []
+                    in_case: false
+                    case_is_default: false
+                    case_start: 0
+                    case_label: ""
+                    case_stmts: []
+                })
+                continue
+            }
+        }
+
+        // `if [let x = expr | cond] { ... }`
+        if (tok.kind is .Ident) && txt == "if" {
+            let br_i = idx + 1
+            let d: u32 = 0
+            while br_i < stack[top].end_idx {
+                let btk = tokens[br_i]
+                if !is_trivia(btk.kind) {
+                    let bt = tok_text(src, btk)
+                    if d == 0 && bt == "{" { break }
+                    if bt == "(" || bt == "[" { d += 1 }
+                    else if (bt == ")" || bt == "]") && d > 0 { d -= 1 }
+                }
+                br_i += 1
+            }
+            let c0 = next_non_trivia(tokens, idx + 1)
+            let if_let_name: str = ""
+            let init_stmts: Vec<redline_core.domain.NodeId> = []
+            let cond_id: redline_core.domain.NodeId = if c0 < br_i && (tok_text(src, tokens[c0]) == "let" || tok_text(src, tokens[c0]) == "var") {
+                let kw = tok_text(src, tokens[c0])
+                let vn_i = next_non_trivia(tokens, c0 + 1)
+                if_let_name = if vn_i < br_i { tok_text(src, tokens[vn_i]) } else { "" }
+                let eq_i = vn_i + 1
+                while eq_i < br_i && tok_text(src, tokens[eq_i]) != "=" { eq_i += 1 }
+                let (rhs_id, _) = if eq_i + 1 < br_i {
+                    redline_core.domain.parse_pratt_expr(src, tokens, eq_i + 1, mut arena, mut budget)?
+                } else {
+                    (arena.alloc(.Ident, tok.start, tok.end, []), eq_i)
+                }
+                if !if_let_name.is_empty() {
+                    let pid = arena.alloc(.Param, tokens[vn_i].start, tokens[vn_i].end, [])
+                    arena.set_ext(pid, kw, if_let_name, 1)
+                    let vch: [redline_core.domain.NodeId; 2] = [pid, rhs_id]
+                    let vid = arena.alloc(.VarDecl, tokens[c0].start, tokens[br_i - 1].end, vch)
+                    arena.set_ext(vid, "if_$kw", if_let_name, 1)
+                    // Placed INSIDE `IfBody.stmts` so `x` is scoped strictly to the `then` block!
+                    init_stmts.push(vid)
+                }
+                rhs_id
+            } else if c0 < br_i {
+                let (cid, _) = redline_core.domain.parse_pratt_expr(src, tokens, c0, mut arena, mut budget)?
+                cid
+            } else {
+                arena.alloc(.LiteralBool, tok.start, tok.end, [])
+            }
+
+            if br_i < stack[top].end_idx && tok_text(src, tokens[br_i]) == "{" {
+                let b_end = find_matching_delim(src, tokens, br_i, stack[top].end_idx, "{", "}", mut budget)?
+                stack[top].cur_idx = b_end
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                stack.push(SwiftFrame {
+                    wrap: .IfBody { start_byte: tok.start, cond_id }
+                    name_text: if_let_name
+                    extra_text: ""
+                    in_type: stack[top].in_type
+                    cur_idx: br_i + 1
+                    end_idx: if b_end > 0 { b_end - 1 } else { br_i }
+                    stmts: init_stmts
+                    in_case: false
+                    case_is_default: false
+                    case_start: 0
+                    case_label: ""
+                    case_stmts: []
+                })
+                continue
+            }
+        }
+
+        // `let` / `var`
+        if (tok.kind is .Ident) && (txt == "let" || txt == "var") {
+            let send = find_swift_stmt_end(src, tokens, idx + 1, stack[top].end_idx)
+            let n1 = next_non_trivia(tokens, idx + 1)
+            let vch: Vec<redline_core.domain.NodeId> = []
+            let vname: str = ""
+            if n1 < send && (tokens[n1].kind is .Ident) {
+                vname = tok_text(src, tokens[n1])
+                let pid = arena.alloc(.Param, tokens[n1].start, tokens[n1].end, [])
+                arena.set_ext(pid, txt, vname, 1)
+                vch.push(pid)
+            }
+            let eq_i = n1
+            while eq_i < send && tok_text(src, tokens[eq_i]) != "=" { eq_i += 1 }
+            if eq_i < send && eq_i + 1 < send {
+                let (rhs_id, _) = redline_core.domain.parse_pratt_expr(src, tokens, eq_i + 1, mut arena, mut budget)?
+                vch.push(rhs_id)
+            }
+            let vid = arena.alloc(.VarDecl, tok.start, tokens[if send > idx { send - 1 } else { idx }].end, vch.view_of())
+            arena.set_ext(vid, txt, vname, 1)
+            push_swift_stmt(mut stack[top], vid)
+            stack[top].cur_idx = if send > idx { send } else { idx + 1 }
+            continue
+        }
+
+        // `switch expr { ... }`
+        if (tok.kind is .Ident) && txt == "switch" {
+            let br_i = idx + 1
+            while br_i < stack[top].end_idx && tok_text(src, tokens[br_i]) != "{" { br_i += 1 }
+            let c0 = next_non_trivia(tokens, idx + 1)
+            let (sid, _) = if c0 < br_i {
+                redline_core.domain.parse_pratt_expr(src, tokens, c0, mut arena, mut budget)?
+            } else {
+                (arena.alloc(.Ident, tok.start, tok.end, []), c0)
+            }
+            if br_i < stack[top].end_idx && tok_text(src, tokens[br_i]) == "{" {
+                let b_end = find_matching_delim(src, tokens, br_i, stack[top].end_idx, "{", "}", mut budget)?
+                stack[top].cur_idx = b_end
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                stack.push(SwiftFrame {
+                    wrap: .SwitchBody { start_byte: tok.start, subj_id: sid }
+                    name_text: ""
+                    extra_text: ""
+                    in_type: stack[top].in_type
+                    cur_idx: br_i + 1
+                    end_idx: if b_end > 0 { b_end - 1 } else { br_i }
+                    stmts: []
+                    in_case: false
+                    case_is_default: false
+                    case_start: 0
+                    case_label: ""
+                    case_stmts: []
+                })
+                continue
+            }
+        }
+
+        // `for x in seq { ... }` / `while cond { ... }` / `repeat { ... } while cond`
+        if (tok.kind is .Ident) && (txt == "for" || txt == "while" || txt == "repeat") {
+            let br_i = idx + 1
+            while br_i < stack[top].end_idx && tok_text(src, tokens[br_i]) != "{" { br_i += 1 }
+            let lk: redline_core.shared.IrKind = if txt == "for" {
+                .ForStmt
+            } else if txt == "repeat" {
+                .DoWhileStmt
+            } else {
+                .WhileStmt
+            }
+            if br_i < stack[top].end_idx && tok_text(src, tokens[br_i]) == "{" {
+                let b_end = find_matching_delim(src, tokens, br_i, stack[top].end_idx, "{", "}", mut budget)?
+                let next_c = if txt == "repeat" {
+                    let nw = next_non_trivia(tokens, b_end)
+                    if nw < stack[top].end_idx && tok_text(src, tokens[nw]) == "while" {
+                        find_swift_stmt_end(src, tokens, nw + 1, stack[top].end_idx)
+                    } else {
+                        b_end
+                    }
+                } else {
+                    b_end
+                }
+                stack[top].cur_idx = next_c
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                stack.push(SwiftFrame {
+                    wrap: .LoopBody { loop_kind: lk, start_byte: tok.start, hdr_opt: .None }
+                    name_text: ""
+                    extra_text: ""
+                    in_type: stack[top].in_type
+                    cur_idx: br_i + 1
+                    end_idx: if b_end > 0 { b_end - 1 } else { br_i }
+                    stmts: []
+                    in_case: false
+                    case_is_default: false
+                    case_start: 0
+                    case_label: ""
+                    case_stmts: []
+                })
+                continue
+            }
+        }
+
+        // `do { ... } [catch { ... }]` / `defer { ... }`
+        if (tok.kind is .Ident) && (txt == "do" || txt == "defer") {
+            let br_i = next_non_trivia(tokens, idx + 1)
+            if br_i < stack[top].end_idx && tok_text(src, tokens[br_i]) == "{" {
+                let b_end = find_matching_delim(src, tokens, br_i, stack[top].end_idx, "{", "}", mut budget)?
+                stack[top].cur_idx = b_end
+                if budget.enter_nesting() is .Some(w) { return .Err(w) }
+                stack.push(SwiftFrame {
+                    wrap: if txt == "do" { .DoBody { start_byte: tok.start } } else { .PlainBlock }
+                    name_text: txt
+                    extra_text: ""
+                    in_type: stack[top].in_type
+                    cur_idx: br_i + 1
+                    end_idx: if b_end > 0 { b_end - 1 } else { br_i }
+                    stmts: []
+                    in_case: false
+                    case_is_default: false
+                    case_start: 0
+                    case_label: ""
+                    case_stmts: []
+                })
+                continue
+            }
+        }
+
+        // `return` / `throw` / `break` / `continue`
+        if (tok.kind is .Ident) && (txt == "return" || txt == "throw" || txt == "break" || txt == "continue") {
+            let send = find_swift_stmt_end(src, tokens, idx + 1, stack[top].end_idx)
+            let rch: Vec<redline_core.domain.NodeId> = []
+            let arg_s = next_non_trivia(tokens, idx + 1)
+            if (txt == "return" || txt == "throw") && arg_s < send && tokens[arg_s].line == tok.line {
+                let (re, _) = redline_core.domain.parse_pratt_expr(src, tokens, arg_s, mut arena, mut budget)?
+                rch.push(re)
+            }
+            let rk: redline_core.shared.IrKind = if txt == "return" {
+                .ReturnStmt
+            } else if txt == "throw" {
+                .ThrowStmt
+            } else if txt == "break" {
+                .BreakStmt
+            } else {
+                .ContinueStmt
+            }
+            let rid = arena.alloc(rk, tok.start, tokens[if send > idx { send - 1 } else { idx }].end, rch.view_of())
+            push_swift_stmt(mut stack[top], rid)
+            stack[top].cur_idx = if send > idx { send } else { idx + 1 }
+            continue
+        }
+
+        // Standalone `{ ... }` block
+        if (tok.kind is .Punct) && txt == "{" {
+            let b_end = find_matching_delim(src, tokens, idx, stack[top].end_idx, "{", "}", mut budget)?
+            stack[top].cur_idx = b_end
+            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+            stack.push(SwiftFrame {
+                wrap: .PlainBlock
+                name_text: ""
+                extra_text: ""
+                in_type: stack[top].in_type
+                cur_idx: idx + 1
+                end_idx: if b_end > 0 { b_end - 1 } else { idx }
+                stmts: []
+                in_case: false
+                case_is_default: false
+                case_start: 0
+                case_label: ""
+                case_stmts: []
+            })
+            continue
+        }
+
+        let send = find_swift_stmt_end(src, tokens, idx, stack[top].end_idx)
+        let (expr_id, after_e) = redline_core.domain.parse_pratt_expr(src, tokens, idx, mut arena, mut budget)?
+        // Trailing closure `items.filter { req in ... }`
+        let nx = next_non_trivia(tokens, after_e)
+        if nx < stack[top].end_idx && tok_text(src, tokens[nx]) == "{" && tokens[nx].line == tokens[if after_e > idx { after_e - 1 } else { idx }].line {
+            let l_end = find_matching_delim(src, tokens, nx, stack[top].end_idx, "{", "}", mut budget)?
+            let body_start = nx + 1
+            let c_params = std.bytes.Bytes.new()
+            let in_scan = nx + 1
+            while in_scan + 1 < l_end && tokens[in_scan].line == tokens[nx].line {
+                if tok_text(src, tokens[in_scan]) == "in" {
+                    let pi = nx + 1
+                    while pi < in_scan {
+                        if !is_trivia(tokens[pi].kind) { c_params.push_str(tok_text(src, tokens[pi])) }
+                        pi += 1
+                    }
+                    body_start = in_scan + 1
+                    break
+                }
+                in_scan += 1
+            }
+            stack[top].cur_idx = l_end
+            if budget.enter_nesting() is .Some(w) { return .Err(w) }
+            stack.push(SwiftFrame {
+                wrap: .ClosureBody { start_byte: tokens[nx].start, attach_call: .Some(expr_id) }
+                name_text: c_params.to_str() ?? ""
+                extra_text: ""
+                in_type: stack[top].in_type
+                cur_idx: body_start
+                end_idx: if l_end > 0 { l_end - 1 } else { nx }
+                stmts: []
+                in_case: false
+                case_is_default: false
+                case_start: 0
+                case_label: ""
+                case_stmts: []
+            })
+            continue
+        }
+
+        push_swift_stmt(mut stack[top], expr_id)
+        stack[top].cur_idx = if send > after_e { send } else if after_e > idx { after_e } else { idx + 1 }
+    }
+
+    .Ok([])
+}
+
+pub fn parse_swift_source(
+    rel_path: str,
+    src: str,
+    guards: redline_core.domain.ResourceGuards,
+) -> SwiftParseOutcome {
+    let tokens = redline_core.domain.tokenize_source(
+        src,
+        redline_core.domain.LexerOptions.for_lang(.Swift),
+    )
+    let arena = redline_core.domain.IrArena.new(.Swift)
+    let budget = redline_core.domain.AnalysisBudget.new(rel_path, guards)
+    let warnings: Vec<redline_core.shared.Warning> = []
+    let limit = if !tokens.is_empty() && (tokens[tokens.len() - 1].kind is .Eof) {
+        tokens.len() - 1
+    } else {
+        tokens.len()
+    }
+
+    match parse_swift_frames(src, tokens.view_of(), limit, mut arena, mut budget) {
+        .Ok(stmts) => {
+            let root = arena.alloc(.SourceFile, 0, src.len().to_u32(), stmts.view_of())
+            arena.set_root(root)
+            let errs: u32 = 0
+            for n in arena.nodes {
+                if n.kind is .ErrorNode { errs += 1 }
+            }
+            for t in tokens {
+                if t.kind is .Invalid { errs += 1 }
+            }
+            SwiftParseOutcome {
+                arena
+                tokens
+                warnings
+                parse_errors: errs
+                incomplete: false
+            }
+        }
+        .Err(w) => {
+            warnings.push(w)
+            let root = arena.alloc(.SourceFile, 0, src.len().to_u32(), [])
+            arena.set_root(root)
+            SwiftParseOutcome {
+                arena
+                tokens
+                warnings
+                parse_errors: 1
+                incomplete: true
+            }
+        }
+    }
+}

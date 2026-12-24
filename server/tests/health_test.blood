@@ -1,0 +1,54 @@
+/// In-process `http.Call.Loopback` tests for `/healthz`, `/readyz` (200 vs 503), and safe OSV ZIP import.
+namespace redline_server
+
+priv fn response_text(resp: http.Response) -> str fails { std.Malformed } {
+    match resp.body {
+        .Text(s) => s.clone()
+        .Bytes(bs) => std.text.from_utf8_slice(bs.view_of())?
+        .Empty | .SizedEmpty(_) => ""
+    }
+}
+
+test "/healthz returns 200 and /readyz returns 503 when DB is down" {
+    provide { ReadinessProbe.Unhealthy, ServerHttpApp, http.Call.Loopback } {
+        let health = http.call(.Get, "/healthz")
+        assert health.status == 200
+        let hp = std.json.decode<HealthPayload>(response_text(health)?)?
+        assert hp.status == "ok"
+        assert hp.version == redline_core.REDLINE_VERSION
+
+        let ready = http.call(.Get, "/readyz")
+        assert ready.status == 503
+        let rp = std.json.decode<HealthPayload>(response_text(ready)?)?
+        assert rp.status == "db_unavailable"
+    }
+}
+
+test "/readyz returns 200 when DB readiness probe succeeds" {
+    provide { ReadinessProbe.Healthy, ServerHttpApp, http.Call.Loopback } {
+        let ready = http.call(.Get, "/readyz")
+        assert ready.status == 200
+        let rp = std.json.decode<HealthPayload>(response_text(ready)?)?
+        assert rp.status == "ready"
+    }
+}
+
+test "advisories import validator accepts clean OSV zip and rejects zip-slip ../ path" {
+    let ok_zip = zip.Archive.new()
+    ok_zip.put(
+        "OSV-2026-1000.json",
+        r#"{"id":"OSV-2026-1000","summary":"Test","affected":[{"package":{"ecosystem":"npm","name":"demo"},"ranges":[{"events":[{"introduced":"0"},{"fixed":"1.0.1"}]}]}]}"#,
+        .Deflated,
+    )?
+    let ok_bytes = zip.Archive.to_bytes(ok_zip)
+    let ok_parsed = parse_advisory_zip_bytes(ok_bytes.view_of())
+    assert ok_parsed.is_ok()
+    if ok_parsed is .Ok(items) {
+        assert items.len() == 1
+    }
+
+    let bad_zip = zip.Archive.new()
+    bad_zip.put("../etc/passwd.json", "{}", .Stored)?
+    let bad_bytes = zip.Archive.to_bytes(bad_zip)
+    assert parse_advisory_zip_bytes(bad_bytes.view_of()).is_err()
+}

@@ -1,0 +1,40 @@
+{
+	admin off
+}
+
+{$REDLINE_DOMAIN:localhost} {
+	tls internal
+	encode gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	}
+
+	# Aligned slightly above the 16 MiB redline-server compressed upload cap so
+	# oversized uploads up to 20 MiB receive structured JSON 413 errors from redline-server.
+	request_body {
+		max_size 20MB
+	}
+
+	handle /healthz {
+		reverse_proxy redline-server:9000
+	}
+
+	handle /readyz {
+		reverse_proxy redline-server:9000
+	}
+
+	handle /api/* {
+		reverse_proxy redline-server:9000
+	}
+
+	handle {
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+}

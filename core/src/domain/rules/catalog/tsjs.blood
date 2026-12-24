@@ -1,0 +1,531 @@
+/// Built-in TypeScript & JavaScript rule catalog (`rules/catalog/tsjs`): 30 AST + semantic rules
+/// (plus 7 intra/cross-file taint rules in `taint/intra.blood` = 37 built-in TS/JS rules).
+/// Prefixes `ts/` and `js/` are strictly reserved for built-in rules.
+namespace redline_core.domain.rules.catalog.tsjs
+
+priv fn meta(
+    id: str,
+    lang: redline_core.shared.Lang,
+    severity: redline_core.shared.Severity,
+    category: redline_core.shared.Category,
+    title: str,
+    effort: u32,
+) -> redline_core.shared.RuleMeta {
+    redline_core.shared.RuleMeta {
+        id: id.clone()
+        lang
+        severity
+        category
+        title: title.clone()
+        effort_minutes: effort
+        is_custom: false
+    }
+}
+
+/// Returns the canonical built-in TS/JS rule metadata catalog (37 rules including taint rules).
+pub fn tsjs_builtin_catalog() -> Vec<redline_core.shared.RuleMeta> {
+    [
+        meta("js/no-eval", .JS, .Blocker, .Vulnerability, "Disallow eval()", 20),
+        meta("js/implied-eval", .JS, .Critical, .Vulnerability, "Disallow string arguments to setTimeout/setInterval", 20),
+        meta("js/function-constructor", .JS, .Critical, .Vulnerability, "Disallow new Function() dynamic code execution", 20),
+        meta("js/no-debugger", .JS, .Major, .Bug, "Disallow debugger statements", 5),
+        meta("js/no-with", .JS, .Major, .Bug, "Disallow with statements", 15),
+        meta("js/eqeqeq", .JS, .Minor, .CodeSmell, "Require === and !== instead of == and !=", 5),
+        meta("js/no-var", .JS, .Minor, .CodeSmell, "Require let or const instead of var", 5),
+        meta("js/no-empty-catch", .JS, .Major, .CodeSmell, "Disallow empty catch blocks", 10),
+        meta("js/no-self-compare", .JS, .Major, .Bug, "Disallow comparing an expression against itself", 10),
+        meta("js/no-duplicate-case", .JS, .Critical, .Bug, "Disallow duplicate switch case labels", 10),
+        meta("js/no-unreachable", .JS, .Major, .Bug, "Disallow unreachable statements after return/throw/break/continue", 10),
+        meta("js/no-constant-condition", .JS, .Major, .Bug, "Disallow constant boolean literal conditions in if/while", 10),
+        meta("js/hardcoded-secret", .JS, .Blocker, .Vulnerability, "Disallow hardcoded passwords, API keys, or tokens", 30),
+        meta("js/no-console-secret", .JS, .Critical, .Vulnerability, "Disallow logging secrets, tokens, or passwords to console", 15),
+        meta("js/weak-crypto-hash", .JS, .Critical, .Vulnerability, "Disallow MD5 and SHA-1 cryptographic digests", 20),
+        meta("js/insecure-random", .JS, .Major, .Vulnerability, "Disallow Math.random() for tokens, secrets, or nonces", 15),
+        meta("js/jwt-none-alg", .JS, .Blocker, .Vulnerability, "Disallow JWT 'none' algorithm", 20),
+        meta("js/tls-reject-unauthorized", .JS, .Blocker, .Vulnerability, "Disallow rejectUnauthorized: false in TLS options", 20),
+        meta("js/cors-wildcard", .JS, .Major, .Vulnerability, "Disallow wildcard Access-Control-Allow-Origin '*'", 15),
+        meta("js/cookie-no-httponly", .JS, .Major, .Vulnerability, "Require httpOnly: true when setting session cookies", 15),
+        meta("js/dangerously-set-inner-html", .JS, .Critical, .Vulnerability, "Audit JSX dangerouslySetInnerHTML usage", 20),
+        meta("js/dom-innerhtml-write", .JS, .Critical, .Vulnerability, "Disallow direct assignment to .innerHTML or .outerHTML", 20),
+        meta("js/document-write", .JS, .Major, .Vulnerability, "Disallow document.write / document.writeln", 15),
+        meta("js/shell-true-spawn", .JS, .Critical, .Vulnerability, "Disallow shell: true in child_process spawn/execFile", 20),
+        meta("js/prototype-pollution", .JS, .Critical, .Vulnerability, "Disallow assignment to __proto__ or constructor.prototype", 25),
+        meta("js/no-shadowed-restricted", .JS, .Major, .Bug, "Disallow declaring or shadowing arguments/undefined/eval", 10),
+        meta("js/unused-local-var", .JS, .Minor, .CodeSmell, "Remove unused local variables", 5),
+        meta("ts/no-any-type", .TS, .Minor, .CodeSmell, "Avoid explicit 'any' type annotations in TypeScript", 10),
+        meta("ts/no-ts-ignore-bare", .TS, .Minor, .CodeSmell, "Require an explanation comment on @ts-ignore", 5),
+        meta("ts/async-without-await", .TS, .Minor, .CodeSmell, "Disallow async functions containing no await expression", 10),
+        // 7 built-in taint rules (emitted by `taint/intra.blood` & Phase 7 `taint/cross_file.blood`):
+        meta("js/sql-injection", .JS, .Blocker, .Vulnerability, "SQL query built from untrusted user input", 30),
+        meta("js/command-injection", .JS, .Blocker, .Vulnerability, "OS command built from untrusted user input", 30),
+        meta("js/path-injection", .JS, .Critical, .Vulnerability, "Filesystem path built from untrusted user input", 25),
+        meta("js/xss", .JS, .Critical, .Vulnerability, "Cross-site scripting from untrusted user input", 25),
+        meta("js/ssrf", .JS, .Critical, .Vulnerability, "Server-side request URL built from untrusted user input", 25),
+        meta("js/open-redirect", .JS, .Major, .Vulnerability, "HTTP redirect target built from untrusted user input", 20),
+        meta("js/code-injection", .JS, .Blocker, .Vulnerability, "Dynamic code evaluated from untrusted user input", 30),
+    ]
+}
+
+priv fn contains_sensitive_word(name_lower: str) -> bool {
+    name_lower.contains("password")
+        || name_lower.contains("passwd")
+        || name_lower.contains("secret")
+        || name_lower.contains("api_key")
+        || name_lower.contains("apikey")
+        || name_lower.contains("private_key")
+        || name_lower.contains("access_token")
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        b.push_byte(if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch })
+    }
+    b.to_str() ?? ""
+}
+
+priv fn strip_quotes(lit: str) -> str {
+    if lit.len() >= 2 {
+        let first = lit.byte(0)
+        let last = lit.byte(lit.len() - 1)
+        if (first == '"' || first == '\'' || first == '`') && first == last {
+            let inner: view str = lit[1..lit.len() - 1]
+            return inner.to_owned()
+        }
+    }
+    lit.clone()
+}
+
+priv fn subtree_contains_await(arena: redline_core.domain.IrArena, fn_id: redline_core.domain.NodeId) -> bool {
+    let stack: Vec<redline_core.domain.NodeId> = arena.children_of(fn_id)
+    while (try stack.pop()).ok() is .Some(curr) {
+        let .Some(n) = arena.node(curr) else { continue }
+        // Do not cross into nested function declarations/closures (`await` inside a nested closure doesn't await outer fn).
+        if n.kind is .FunctionDecl | .MethodDecl | .ClosureExpr {
+            continue
+        }
+        if n.kind is .UnaryExpr {
+            if arena.get_ext(curr) is .Some(ext) && ext.tag == "op" && ext.text == "await" {
+                return true
+            }
+        }
+        if n.kind is .ForStmt {
+            // `for await (...)` still counts if body or header awaits
+        }
+        for ch in arena.children_of(curr) {
+            stack.push(ch)
+        }
+    }
+    false
+}
+
+/// Runs all 30 built-in AST + semantic TS/JS rules on `(arena, sem)` in a bounded linear pass.
+pub fn run_builtin_tsjs_rules(
+    ctx: redline_core.domain.rules.FileRuleContext,
+    arena: redline_core.domain.IrArena,
+    sem: redline_core.domain.SemanticModel,
+) -> Vec<redline_core.shared.Issue> {
+    let issues: Vec<redline_core.shared.Issue> = []
+    let is_ts = ctx.lang is .TS
+
+    for raw_idx in 0..arena.nodes.len() {
+        let nid = redline_core.domain.NodeId { idx: raw_idx.to_u32() }
+        let node = arena.nodes[raw_idx]
+
+        // 1. `js/no-debugger` & `js/no-with`
+        if (node.kind is .Ident) && ctx.is_rule_enabled("js/no-debugger") {
+            if arena.get_ext(nid) is .Some(ext) && ext.tag == "keyword_stmt" && ext.text == "debugger" {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "js/no-debugger", .Major, .Bug, 5,
+                    "Remove this 'debugger' statement before shipping.",
+                ))
+            }
+        }
+        if (node.kind is .Block) && ctx.is_rule_enabled("js/no-with") {
+            if arena.get_ext(nid) is .Some(ext) && ext.tag == "keyword_stmt" && ext.text == "with" {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "js/no-with", .Major, .Bug, 15,
+                    "Avoid 'with' statements; they make lexical scope bindings ambiguous.",
+                ))
+            }
+        }
+
+        // 2. `js/no-var` & `js/hardcoded-secret` & `js/insecure-random`
+        if node.kind is .VarDecl {
+            let vtag: str = match arena.get_ext(nid) { .Some(e) => e.tag.clone(), .None => "" }
+            let vname: str = match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "" }
+            let vlow = to_ascii_lower(vname)
+
+            if vtag == "var" && ctx.is_rule_enabled("js/no-var") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "js/no-var", .Minor, .CodeSmell, 5,
+                    "Replace 'var' with block-scoped 'let' or 'const'.",
+                ))
+            }
+
+            let ch = arena.children_of(nid)
+            if !ch.is_empty() && contains_sensitive_word(vlow) {
+                let init_id = ch[ch.len() - 1]
+                if arena.node(init_id) is .Some(in_node) {
+                    if (in_node.kind is .LiteralString) && ctx.is_rule_enabled("js/hardcoded-secret") {
+                        let val = strip_quotes(redline_core.domain.rules.node_source_text(ctx.src, arena, init_id))
+                        if val.len() >= 8 && !val.starts_with("$") && !val.contains("example") && !val.contains("REDACTED") {
+                            issues.push(redline_core.domain.rules.make_node_issue(
+                                ctx, arena, nid, "js/hardcoded-secret", .Blocker, .Vulnerability, 30,
+                                "Hardcoded secret or credential assigned to '$vname'; load from a secret file or vault.",
+                            ))
+                        }
+                    }
+                    if (in_node.kind is .CallExpr) && ctx.is_rule_enabled("js/insecure-random") {
+                        let cname = redline_core.domain.rules.callee_full_name(ctx.src, arena, init_id)
+                        if cname == "Math.random" {
+                            issues.push(redline_core.domain.rules.make_node_issue(
+                                ctx, arena, init_id, "js/insecure-random", .Major, .Vulnerability, 15,
+                                "Do not use Math.random() to generate '$vname'; use crypto.randomBytes or crypto.getRandomValues.",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. `CallExpr` rules (`js/no-eval`, `js/implied-eval`, `js/function-constructor`,
+        //    `js/weak-crypto-hash`, `js/no-console-secret`, `js/document-write`, `js/cors-wildcard`,
+        //    `js/jwt-none-alg`, `js/tls-reject-unauthorized`, `js/cookie-no-httponly`, `js/shell-true-spawn`)
+        if node.kind is .CallExpr {
+            let cname = redline_core.domain.rules.callee_full_name(ctx.src, arena, nid)
+            let ch = arena.children_of(nid)
+            let is_new = match arena.get_ext(nid) {
+                .Some(ext) => ext.tag == "op" && ext.text == "new"
+                .None => false
+            }
+
+            if (cname == "eval" || cname == "window.eval" || cname == "globalThis.eval") && ctx.is_rule_enabled("js/no-eval") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "js/no-eval", .Blocker, .Vulnerability, 20,
+                    "Avoid eval(); evaluating dynamic strings enables arbitrary code execution.",
+                ))
+            }
+
+            if ((is_new && cname.starts_with("Function(")) || cname == "Function") && ctx.is_rule_enabled("js/function-constructor") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "js/function-constructor", .Critical, .Vulnerability, 20,
+                    "Avoid Function() constructor; it compiles strings like eval().",
+                ))
+            }
+
+            if (cname == "setTimeout" || cname == "setInterval" || cname == "window.setTimeout" || cname == "window.setInterval")
+                && ch.len() >= 2 && ctx.is_rule_enabled("js/implied-eval") {
+                if arena.node(ch[1]) is .Some(a1) && (a1.kind is .LiteralString | .TemplateString) {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/implied-eval", .Critical, .Vulnerability, 20,
+                        "Pass a function callback to '$cname' instead of a code string.",
+                    ))
+                }
+            }
+
+            if (cname == "crypto.createHash" || cname == "createHash") && ch.len() >= 2 && ctx.is_rule_enabled("js/weak-crypto-hash") {
+                let alg = to_ascii_lower(strip_quotes(redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])))
+                if alg == "md5" || alg == "sha1" || alg == "sha-1" {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/weak-crypto-hash", .Critical, .Vulnerability, 20,
+                        "Weak hash algorithm '$alg'; use SHA-256 or stronger.",
+                    ))
+                }
+            }
+
+            if (cname == "console.log" || cname == "console.info" || cname == "console.debug" || cname == "console.error")
+                && ch.len() >= 2 && ctx.is_rule_enabled("js/no-console-secret") {
+                for a_idx in 1..ch.len() {
+                    if arena.node(ch[a_idx]) is .Some(an) && (an.kind is .Ident | .MemberExpr) {
+                        let atxt = to_ascii_lower(redline_core.domain.rules.node_source_text(ctx.src, arena, ch[a_idx]))
+                        if contains_sensitive_word(atxt) {
+                            issues.push(redline_core.domain.rules.make_node_issue(
+                                ctx, arena, nid, "js/no-console-secret", .Critical, .Vulnerability, 15,
+                                "Avoid logging sensitive credential or token '$atxt' to console output.",
+                            ))
+                            break
+                        }
+                    }
+                }
+            }
+
+            if (cname == "document.write" || cname == "document.writeln") && ctx.is_rule_enabled("js/document-write") {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "js/document-write", .Major, .Vulnerability, 15,
+                    "Avoid document.write(); manipulate DOM text nodes safely instead.",
+                ))
+            }
+
+            if (cname.ends_with(".setHeader") || cname.ends_with(".header")) && ch.len() >= 3 && ctx.is_rule_enabled("js/cors-wildcard") {
+                let hname = to_ascii_lower(strip_quotes(redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])))
+                let hval = strip_quotes(redline_core.domain.rules.node_source_text(ctx.src, arena, ch[2]))
+                if hname == "access-control-allow-origin" && hval == "*" {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/cors-wildcard", .Major, .Vulnerability, 15,
+                        "Avoid wildcard Access-Control-Allow-Origin '*'; restrict to trusted origins.",
+                    ))
+                }
+            }
+
+            if (cname == "jwt.sign" || cname == "jwt.verify") && ch.len() >= 3 && ctx.is_rule_enabled("js/jwt-none-alg") {
+                let full_call = to_ascii_lower(redline_core.domain.rules.node_source_text(ctx.src, arena, nid))
+                if full_call.contains("\"none\"") || full_call.contains("'none'") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/jwt-none-alg", .Blocker, .Vulnerability, 20,
+                        "Never allow the unsecured JWT 'none' algorithm.",
+                    ))
+                }
+            }
+
+            if cname.ends_with(".cookie") && ch.len() >= 3 && ctx.is_rule_enabled("js/cookie-no-httponly") {
+                let opts_txt = to_ascii_lower(redline_core.domain.rules.node_source_text(ctx.src, arena, ch[ch.len() - 1]))
+                if opts_txt.starts_with("{") && (!opts_txt.contains("httponly") || opts_txt.contains("httponly:false") || opts_txt.contains("httponly: false")) {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/cookie-no-httponly", .Major, .Vulnerability, 15,
+                        "Set 'httpOnly: true' when issuing cookies to protect against XSS token theft.",
+                    ))
+                }
+            }
+
+            if (cname == "spawn" || cname == "spawnSync" || cname == "execFile" || cname.ends_with(".spawn") || cname.ends_with(".spawnSync"))
+                && ch.len() >= 3 && ctx.is_rule_enabled("js/shell-true-spawn") {
+                let opts_txt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[ch.len() - 1])
+                if opts_txt.contains("shell: true") || opts_txt.contains("shell:true") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/shell-true-spawn", .Critical, .Vulnerability, 20,
+                        "Avoid 'shell: true' in process spawning; pass argument arrays directly.",
+                    ))
+                }
+            }
+        }
+
+        // 4. Object literal option checks (`rejectUnauthorized: false`)
+        if (node.kind is .Block) && ctx.is_rule_enabled("js/tls-reject-unauthorized") {
+            if arena.get_ext(nid) is .Some(ext) && ext.tag == "object_literal" {
+                let raw_obj = redline_core.domain.rules.node_source_text(ctx.src, arena, nid)
+                if raw_obj.contains("rejectUnauthorized: false") || raw_obj.contains("rejectUnauthorized:false") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/tls-reject-unauthorized", .Blocker, .Vulnerability, 20,
+                        "Do not disable TLS certificate verification with 'rejectUnauthorized: false'.",
+                    ))
+                }
+            }
+        }
+
+        // 5. `BinaryExpr` (`js/eqeqeq` and `js/no-self-compare`)
+        if node.kind is .BinaryExpr {
+            let op_s: str = match arena.get_ext(nid) { .Some(e) => e.text.clone(), .None => "" }
+            let ch = arena.children_of(nid)
+            if (op_s == "==" || op_s == "!=") && ch.len() == 2 && ctx.is_rule_enabled("js/eqeqeq") {
+                let r_txt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])
+                if r_txt != "null" {
+                    let strict_op: str = if op_s == "==" { "===" } else { "!==" }
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/eqeqeq", .Minor, .CodeSmell, 5,
+                        "Use strict '$strict_op' instead of type-coercing '$op_s'.",
+                    ))
+                }
+            }
+            if (op_s == "==" || op_s == "===" || op_s == "!=" || op_s == "!==" || op_s == "<" || op_s == "<=" || op_s == ">" || op_s == ">=")
+                && ch.len() == 2 && ctx.is_rule_enabled("js/no-self-compare") {
+                let l_txt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+                let r_txt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[1])
+                if !l_txt.is_empty() && l_txt == r_txt && !l_txt.contains("(") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/no-self-compare", .Major, .Bug, 10,
+                        "Comparing '$l_txt' against itself is redundant or indicates a typo.",
+                    ))
+                }
+            }
+        }
+
+        // 6. `AssignExpr` (`js/dom-innerhtml-write` & `js/prototype-pollution`)
+        if node.kind is .AssignExpr {
+            let ch = arena.children_of(nid)
+            if ch.len() == 2 {
+                let lhs_txt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+                if (lhs_txt.ends_with(".innerHTML") || lhs_txt.ends_with(".outerHTML")) && ctx.is_rule_enabled("js/dom-innerhtml-write") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/dom-innerhtml-write", .Critical, .Vulnerability, 20,
+                        "Direct assignment to '$lhs_txt' risks DOM XSS; use '.textContent' or sanitize first.",
+                    ))
+                }
+                if (lhs_txt.contains("__proto__") || lhs_txt.contains("constructor.prototype")) && ctx.is_rule_enabled("js/prototype-pollution") {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/prototype-pollution", .Critical, .Vulnerability, 25,
+                        "Mutating '$lhs_txt' risks Object.prototype pollution.",
+                    ))
+                }
+            }
+        }
+
+        // 7. `CatchClause` (`js/no-empty-catch`)
+        if (node.kind is .CatchClause) && ctx.is_rule_enabled("js/no-empty-catch") {
+            let ch = arena.children_of(nid)
+            if !ch.is_empty() {
+                let blk_id = ch[ch.len() - 1]
+                let blk_children = arena.children_of(blk_id)
+                let has_stmt_or_comment: bool = for bc in blk_children {
+                    if arena.node(bc) is .Some(_) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !has_stmt_or_comment {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "js/no-empty-catch", .Major, .CodeSmell, 10,
+                        "Empty catch block silently swallows errors; handle or document why it is ignored.",
+                    ))
+                }
+            }
+        }
+
+        // 8. `IfStmt` / `WhileStmt` (`js/no-constant-condition`)
+        if (node.kind is .IfStmt | .WhileStmt) && ctx.is_rule_enabled("js/no-constant-condition") {
+            let ch = arena.children_of(nid)
+            if !ch.is_empty() {
+                if arena.node(ch[0]) is .Some(cn) && (cn.kind is .LiteralBool) {
+                    let btxt = redline_core.domain.rules.node_source_text(ctx.src, arena, ch[0])
+                    // Allow idiomatic `while (true)` infinite loops, flag `if (true)`, `if (false)`, `while (false)`
+                    if !((node.kind is .WhileStmt) && btxt == "true") {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, ch[0], "js/no-constant-condition", .Major, .Bug, 10,
+                            "Constant condition '$btxt' makes one branch permanently dead.",
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 9. `SwitchStmt` (`js/no-duplicate-case`)
+        if (node.kind is .SwitchStmt) && ctx.is_rule_enabled("js/no-duplicate-case") {
+            let seen_cases: Set<str> = Set.new()
+            for ch in arena.children_of(nid) {
+                if arena.node(ch) is .Some(cn) && (cn.kind is .SwitchCase) {
+                    if arena.get_ext(ch) is .Some(cext) && cext.tag == "case" {
+                        if seen_cases.contains(cext.text) {
+                            issues.push(redline_core.domain.rules.make_node_issue(
+                                ctx, arena, ch, "js/no-duplicate-case", .Critical, .Bug, 10,
+                                "Duplicate switch case label '${cext.text}' is unreachable.",
+                            ))
+                        } else {
+                            let _ = seen_cases.insert(cext.text.clone())
+                        }
+                    }
+                }
+            }
+        }
+
+        // 10. `Block` / `SourceFile` (`js/no-unreachable` after return/throw/break/continue)
+        if (node.kind is .Block | .SourceFile | .SwitchCase) && ctx.is_rule_enabled("js/no-unreachable") {
+            let is_lit = match arena.get_ext(nid) {
+                .Some(ext) => ext.tag == "object_literal" || ext.tag == "array_literal"
+                .None => false
+            }
+            if !is_lit {
+                let terminated = false
+                for ch in arena.children_of(nid) {
+                    let .Some(cn) = arena.node(ch) else { continue }
+                    if cn.kind is .Comment { continue }
+                    if terminated && !(cn.kind is .FunctionDecl) {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, ch, "js/no-unreachable", .Major, .Bug, 10,
+                            "Unreachable statement after unconditional control-flow exit.",
+                        ))
+                        break
+                    }
+                    if cn.kind is .ReturnStmt | .ThrowStmt | .BreakStmt | .ContinueStmt {
+                        terminated = true
+                    }
+                }
+            }
+        }
+
+        // 11. JSX `Attribute` (`js/dangerously-set-inner-html`)
+        if (node.kind is .Attribute) && ctx.is_rule_enabled("js/dangerously-set-inner-html") {
+            if arena.get_ext(nid) is .Some(ext) && ext.tag == "attr" && ext.text == "dangerouslySetInnerHTML" {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, nid, "js/dangerously-set-inner-html", .Critical, .Vulnerability, 20,
+                    "JSX 'dangerouslySetInnerHTML' bypasses automatic HTML escaping; verify sanitization.",
+                ))
+            }
+        }
+
+        // 12. TypeScript-specific rules (`ts/no-any-type`, `ts/no-ts-ignore-bare`, `ts/async-without-await`)
+        if is_ts {
+            if (node.kind is .TypeAnnotation) && ctx.is_rule_enabled("ts/no-any-type") {
+                if arena.get_ext(nid) is .Some(ext) && ext.tag == "type" && ext.text == "any" {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "ts/no-any-type", .Minor, .CodeSmell, 10,
+                        "Avoid explicit 'any'; use 'unknown' or a concrete interface/type.",
+                    ))
+                }
+            }
+            if (node.kind is .Comment) && ctx.is_rule_enabled("ts/no-ts-ignore-bare") {
+                let ctxt = redline_core.domain.rules.node_source_text(ctx.src, arena, nid)
+                if (try ctxt.find("@ts-ignore")) is .Ok(pos) {
+                    let tail_v: view str = ctxt[pos + 10..ctxt.len()]
+                    let tail = tail_v.trim()
+                    let clean_tail: view str = if tail.ends_with("*/") { tail[0..tail.len() - 2] } else { tail }
+                    if clean_tail.trim().len() < 3 {
+                        issues.push(redline_core.domain.rules.make_node_issue(
+                            ctx, arena, nid, "ts/no-ts-ignore-bare", .Minor, .CodeSmell, 5,
+                            "Prefer '@ts-expect-error' or add an explanation after '@ts-ignore'.",
+                        ))
+                    }
+                }
+            }
+            if (node.kind is .FunctionDecl | .MethodDecl) && ctx.is_rule_enabled("ts/async-without-await") {
+                let is_async_fn = match arena.get_ext(nid) {
+                    .Some(ext) => ext.tag == "async_fn" || ext.tag == "async_method"
+                    .None => false
+                }
+                if is_async_fn && !subtree_contains_await(arena, nid) {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, nid, "ts/async-without-await", .Minor, .CodeSmell, 10,
+                        "Async function contains no 'await' expression.",
+                    ))
+                }
+            }
+        }
+    }
+
+    // 13. Semantic binder rules (`js/no-shadowed-restricted` & `js/unused-local-var`)
+    let read_counts: Map<u32, u64> = Map.new()
+    for r in sem.references {
+        if !r.is_write {
+            if r.target is .Some(sym_id) {
+                let prev = read_counts.lookup(sym_id.idx) ?? 0
+                read_counts.insert(sym_id.idx, prev + 1)
+            }
+        }
+    }
+
+    for sym in sem.symbols {
+        if ctx.is_rule_enabled("js/no-shadowed-restricted") {
+            if sym.name == "undefined" || sym.name == "arguments" || sym.name == "eval" || sym.name == "NaN" {
+                issues.push(redline_core.domain.rules.make_node_issue(
+                    ctx, arena, sym.decl_node, "js/no-shadowed-restricted", .Major, .Bug, 10,
+                    "Do not declare or shadow restricted identifier '${sym.name}'.",
+                ))
+            }
+        }
+        if ctx.is_rule_enabled("js/unused-local-var") {
+            let is_local = (sym.kind is .Var | .Const) && sym.scope.idx != 0 && !sym.is_exported
+            if is_local && !sym.name.starts_with("_") {
+                let reads = read_counts.lookup(sym.id.idx) ?? 0
+                if reads == 0 {
+                    issues.push(redline_core.domain.rules.make_node_issue(
+                        ctx, arena, sym.decl_node, "js/unused-local-var", .Minor, .CodeSmell, 5,
+                        "Local variable '${sym.name}' is declared but never read.",
+                    ))
+                }
+            }
+        }
+    }
+
+    issues
+}

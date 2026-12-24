@@ -1,0 +1,112 @@
+/// Pure-Blood Gradle `gradle.lockfile` `LockfileParser` (`deps/gradle`).
+/// - Parses Gradle dependency lock lines `<group>:<artifact>:<version>=<configurations>` (ignoring
+///   `#` comments and trailing `empty=...` metadata lines).
+/// - Emits canonical Maven Package URLs (`pkg:maven/<group>/<artifact>@<version>`) with ecosystem
+///   `"gradle"` (normalized to Maven/Gradle OSV advisories in `redline_server` with `"unchecked"`
+///   fallback on non-SemVer dynamic version ranges).
+namespace redline_core.domain.deps
+
+@derive(Copy)
+pub struct GradleLockfileParser {}
+
+pub fn GradleLockfileParser.new() -> GradleLockfileParser {
+    GradleLockfileParser {}
+}
+
+pub fn parse_gradle_lockfile(
+    rel_path: str,
+    raw: [u8],
+    max_bytes: u64,
+) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+    if raw.len() > max_bytes {
+        return .Err(redline_core.shared.Warning {
+            kind: .MalformedLockfile
+            path: rel_path.clone()
+            message: "gradle.lockfile (${raw.len()} bytes) exceeds max_bytes ($max_bytes)"
+        })
+    }
+    let text = match try std.text.from_utf8_slice(raw) {
+        .Ok(t) => t
+        .Err(_) => {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "gradle.lockfile contains invalid UTF-8"
+            })
+        }
+    }
+
+    let deps_by_purl: Map<str, redline_core.shared.Dependency> = Map.new()
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("empty=") {
+            continue
+        }
+        let .Ok(eq_pos) = try line.find("=") else {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "malformed gradle.lockfile line '$line' (expected 'group:artifact:version=configs')"
+            })
+        }
+        let coord_v: view str = line[0..eq_pos]
+        let configs_v: view str = line[eq_pos + 1..line.len()]
+        let coord = coord_v.trim()
+        let configs = configs_v.trim()
+
+        let parts = coord.split(":")
+        if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() || parts[2].is_empty() {
+            return .Err(redline_core.shared.Warning {
+                kind: .MalformedLockfile
+                path: rel_path.clone()
+                message: "invalid Maven coordinate '$coord' in gradle.lockfile"
+            })
+        }
+        let group = parts[0].clone()
+        let artifact = parts[1].clone()
+        let version = parts[2].clone()
+        let full_name = "$group:$artifact"
+        let purl = redline_core.shared.format_purl("maven", .Some(group), artifact, version)
+        let is_direct = configs.contains("compileClasspath") || configs.contains("implementation")
+
+        deps_by_purl.insert(purl.clone(), redline_core.shared.Dependency {
+            ecosystem: "gradle"
+            name: full_name
+            version
+            purl
+            direct: is_direct
+            license: ""
+            lockfile_path: rel_path.clone()
+        })
+    }
+
+    let list: Vec<redline_core.shared.Dependency> = []
+    for k in deps_by_purl.keys_view() {
+        if deps_by_purl.lookup(k) is .Some(d) { list.push(d) }
+    }
+    list.sort_by { a, b => redline_core.shared.Dependency.cmp_canonical(a, b) }
+    .Ok(list)
+}
+
+impl redline_core.shared.LockfileParser for GradleLockfileParser {
+    fn ecosystem(parser: Self) -> str {
+        let _ = parser
+        "gradle"
+    }
+
+    fn matches_path(parser: Self, rel_path: str) -> bool {
+        let _ = parser
+        rel_path == "gradle.lockfile" || rel_path.ends_with("/gradle.lockfile")
+    }
+
+    fn parse_lockfile(
+        parser: Self,
+        rel_path: str,
+        raw: [u8],
+        max_bytes: u64,
+    ) -> Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning> {
+        let _ = parser
+        parse_gradle_lockfile(rel_path, raw, max_bytes)
+    }
+}

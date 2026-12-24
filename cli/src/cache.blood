@@ -1,0 +1,349 @@
+/// Opt-in content-addressed per-file analysis cache (`cli/src/cache.blood`, ADR-0030).
+///
+/// Key properties:
+/// 1. **Full 7-tuple SHA-256 cache key:**
+///    `(content_sha256, root_relative_path, lang, normalized_config_json_sha256, custom_rule_files_sha256, redline_version, entry_format_version)`.
+///    Prevents path collisions across identical files (`src/a.ts` vs `pkg/b.ts`) and invalidates
+///    automatically on config, custom-rule, or scanner version changes.
+/// 2. **Facts + packed duplication tokens only (never `is_new`):**
+///    `is_new` is stripped to `false` before persisting and recomputed from git diff after lookup.
+/// 3. **Never caches incomplete / errored files:**
+///    Files with `incomplete == true`, `parse_errors > 0`, or any `Warning` (timeout, semantic
+///    budget, worker crash, nesting cap) are skipped so transient resource misses never poison cache.
+/// 4. **Atomic `.tok`-before-`.json` persistence, `.gitignore` (`*`) self-exclusion, and post-scan pruning.**
+namespace redline_cli.cache
+
+pub const CACHE_ENTRY_FORMAT_VERSION: u32 = 1
+pub const DEFAULT_RELATIVE_CACHE_DIR: str = ".redline/cache"
+pub const MAX_CACHE_JSON_BYTES: u64 = 16_777_216
+pub const MAX_CACHE_TOK_BYTES: u64 = 33_554_432
+
+@derive(Eq, Show, std.Json)
+pub struct CachedFileFacts {
+    pub entry_format_version: u32
+    pub redline_version: str
+    pub rel_path: str
+    pub lang: redline_core.shared.Lang
+    pub sha256: str
+    pub metrics: redline_core.shared.FileMetrics
+    pub issues: Vec<redline_core.shared.Issue>
+    pub coverable_lines: Vec<u32>
+    pub fn_summaries: Vec<redline_core.domain.taint.FunctionTaintSummary>
+    pub taint_facts: redline_core.domain.taint.FileTaintFacts
+}
+
+pub struct ScanCache {
+    pub dir: str
+    pub config_json_sha256: str
+    pub custom_rules_sha256: str
+    pub used_keys: Set<str>
+    pub hits: u64
+    pub misses: u64
+}
+
+priv fn sha_update_lp(mut sha: std.crypto.Sha256, field: [u8]) {
+    let len_le: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut len_le, 0, field.len())
+    sha.update(len_le)
+    sha.update(field)
+}
+
+/// Computes the deterministic 64-hex SHA-256 key over all 7 required cache dimensions.
+pub fn compute_cache_entry_key(
+    content_sha256: str,
+    root_relative_path: str,
+    lang: redline_core.shared.Lang,
+    config_json_sha256: str,
+    custom_rules_sha256: str,
+) -> str {
+    let sha = std.crypto.Sha256.new()
+    sha_update_lp(mut sha, "redline-cache-key-v1")
+    sha_update_lp(mut sha, content_sha256)
+    sha_update_lp(mut sha, root_relative_path)
+    sha_update_lp(mut sha, lang.slug())
+    sha_update_lp(mut sha, config_json_sha256)
+    sha_update_lp(mut sha, custom_rules_sha256)
+    sha_update_lp(mut sha, redline_core.REDLINE_VERSION)
+    sha_update_lp(mut sha, "$CACHE_ENTRY_FORMAT_VERSION")
+    std.enc.hex_32(sha.finish())
+}
+
+/// Returns `true` iff `resp` completed cleanly with zero parse errors and zero warnings.
+pub fn should_cache_worker_response(resp: redline_core.app.WorkerResponse) -> bool {
+    !resp.incomplete && resp.parse_errors == 0 && resp.warnings.is_empty()
+}
+
+/// Encodes `dup_tokens` into a compact binary `.tok` payload:
+/// `"RTOK"` (4B) | `version: u32 LE` (4B) | `count: u64 LE` (8B) | `count * (line: u32, end_line: u32, hash: u64)` (16B each).
+pub fn encode_dup_tokens_binary(tokens: [redline_core.domain.DupToken]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(16 + tokens.len() * 16)
+    buf.push_str("RTOK")
+    let u32_le: [u8; 4] = [0; 4]
+    let u64_le: [u8; 8] = [0; 8]
+    std.bytes.store_u32_le_slice(mut u32_le, 0, CACHE_ENTRY_FORMAT_VERSION)
+    for b in u32_le { buf.push_byte(b) }
+    std.bytes.store_u64_le_slice(mut u64_le, 0, tokens.len())
+    for b in u64_le { buf.push_byte(b) }
+    for tk in tokens {
+        std.bytes.store_u32_le_slice(mut u32_le, 0, tk.line)
+        for b in u32_le { buf.push_byte(b) }
+        std.bytes.store_u32_le_slice(mut u32_le, 0, tk.end_line)
+        for b in u32_le { buf.push_byte(b) }
+        std.bytes.store_u64_le_slice(mut u64_le, 0, tk.hash)
+        for b in u64_le { buf.push_byte(b) }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn read_u32_le_at(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le_at(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1].to_u64() << 8)
+        | (b[off + 2].to_u64() << 16)
+        | (b[off + 3].to_u64() << 24)
+        | (b[off + 4].to_u64() << 32)
+        | (b[off + 5].to_u64() << 40)
+        | (b[off + 6].to_u64() << 48)
+        | (b[off + 7].to_u64() << 56)
+}
+
+/// Decodes and validates a binary `.tok` payload, returning `.None` on any corruption or version mismatch.
+pub fn decode_dup_tokens_binary(raw: [u8]) -> Option<Vec<redline_core.domain.DupToken>> {
+    if raw.len() < 16 { return .None }
+    if raw[0] != 'R' || raw[1] != 'T' || raw[2] != 'O' || raw[3] != 'K' {
+        return .None
+    }
+    let ver = read_u32_le_at(raw, 4)
+    if ver != CACHE_ENTRY_FORMAT_VERSION {
+        return .None
+    }
+    let count = read_u64_le_at(raw, 8)
+    if count > 2_000_000 || 16 + count * 16 != raw.len() {
+        return .None
+    }
+    let out: Vec<redline_core.domain.DupToken> = Vec.with_capacity(count)
+    let off: u64 = 16
+    for _ in 0..count {
+        let ln = read_u32_le_at(raw, off)
+        let eln = read_u32_le_at(raw, off + 4)
+        let h = read_u64_le_at(raw, off + 8)
+        out.push(redline_core.domain.DupToken { line: ln, end_line: eln, hash: h })
+        off += 16
+    }
+    .Some(out)
+}
+
+pub fn ScanCache.empty_inactive() -> ScanCache {
+    ScanCache {
+        dir: ""
+        config_json_sha256: ""
+        custom_rules_sha256: ""
+        used_keys: Set.new()
+        hits: 0
+        misses: 0
+    }
+}
+
+/// Initializes the cache directory on disk, writing `.gitignore` (`*\n`) inside it for self-exclusion.
+pub fn ScanCache.open(
+    target_root: str,
+    raw_cache_dir: str,
+    cfg: redline_core.domain.ScanConfig,
+    custom_rules_toml: str,
+) -> Result<ScanCache, str> needs { std.sys.Fs } {
+    let trimmed = raw_cache_dir.trim()
+    let eff_arg = if trimmed.is_empty() { DEFAULT_RELATIVE_CACHE_DIR } else { trimmed }
+    let resolved_dir = if eff_arg.starts_with("/") {
+        eff_arg.clone()
+    } else {
+        std.path.join(target_root, eff_arg)
+    }
+    if (try std.sys.Fs.make_dir_all(resolved_dir)).is_err() {
+        return .Err("cannot create scan cache directory '$resolved_dir'")
+    }
+    let gi_path = std.path.join(resolved_dir, ".gitignore")
+    let _ = try std.sys.Fs.write_atomic(gi_path, "*\n")
+
+    let cfg_sha = redline_core.shared.sha256_hex(std.json.encode(cfg))
+    let rules_sha = redline_core.shared.sha256_hex(custom_rules_toml)
+
+    .Ok(ScanCache {
+        dir: resolved_dir
+        config_json_sha256: cfg_sha
+        custom_rules_sha256: rules_sha
+        used_keys: Set.new()
+        hits: 0
+        misses: 0
+    })
+}
+
+/// Attempts to load a cached `WorkerResponse` for `(rel_path, lang, content_sha256)`.
+/// Any missing, corrupt, symlinked, or mismatched entry degrades cleanly to a cache miss (`.None`).
+pub fn ScanCache.lookup(
+    mut cache: ScanCache,
+    rel_path: str,
+    lang: redline_core.shared.Lang,
+    content_sha256: str,
+) -> Option<redline_core.app.WorkerResponse> needs { std.sys.Fs } {
+    let key = compute_cache_entry_key(
+        content_sha256,
+        rel_path,
+        lang,
+        cache.config_json_sha256,
+        cache.custom_rules_sha256,
+    )
+    let json_path = std.path.join(cache.dir, "$key.json")
+    let tok_path = std.path.join(cache.dir, "$key.tok")
+
+    let .Ok(json_bytes) = try std.sys.Fs.read_regular_bounded_nofollow(json_path, MAX_CACHE_JSON_BYTES) else {
+        cache.misses += 1
+        return .None
+    }
+    let .Ok(tok_bytes) = try std.sys.Fs.read_regular_bounded_nofollow(tok_path, MAX_CACHE_TOK_BYTES) else {
+        cache.misses += 1
+        return .None
+    }
+    let .Ok(json_str) = try json_bytes.to_str() else {
+        cache.misses += 1
+        return .None
+    }
+    let tok_vec = std.bytes.Bytes.into_vec(move tok_bytes)
+    let .Some(dup_tokens) = decode_dup_tokens_binary(tok_vec.view_of()) else {
+        cache.misses += 1
+        return .None
+    }
+    let .Ok(entry) = try std.json.decode<CachedFileFacts>(json_str) else {
+        cache.misses += 1
+        return .None
+    }
+    if entry.entry_format_version != CACHE_ENTRY_FORMAT_VERSION
+        || entry.redline_version != redline_core.REDLINE_VERSION
+        || entry.rel_path != rel_path
+        || entry.lang != lang
+        || entry.sha256 != content_sha256 {
+        cache.misses += 1
+        return .None
+    }
+
+    let clean_issues: Vec<redline_core.shared.Issue> = Vec.with_capacity(entry.issues.len())
+    for iss in move entry.issues {
+        let copy_i = iss
+        copy_i.is_new = false
+        clean_issues.push(copy_i)
+    }
+
+    let _ = cache.used_keys.insert(key)
+    cache.hits += 1
+    .Some(redline_core.app.WorkerResponse {
+        schema_version: redline_core.app.WORKER_DTO_SCHEMA_VERSION
+        rel_path: entry.rel_path
+        lang: entry.lang
+        sha256: entry.sha256
+        incomplete: false
+        parse_errors: 0
+        metrics: entry.metrics
+        issues: clean_issues
+        warnings: []
+        dup_tokens
+        coverable_lines: entry.coverable_lines
+        fn_summaries: entry.fn_summaries
+        taint_facts: entry.taint_facts
+    })
+}
+
+/// Atomically stores `resp` into `cache.dir`, writing `KEY.tok` via temp-file rename BEFORE `KEY.json`.
+/// Refuses to store incomplete, timed-out, worker-crashed, or parse-error responses.
+pub fn ScanCache.store(
+    mut cache: ScanCache,
+    resp: redline_core.app.WorkerResponse,
+) needs { std.sys.Fs } {
+    if !should_cache_worker_response(resp) {
+        return
+    }
+    let key = compute_cache_entry_key(
+        resp.sha256,
+        resp.rel_path,
+        resp.lang,
+        cache.config_json_sha256,
+        cache.custom_rules_sha256,
+    )
+    let _ = cache.used_keys.insert(key.clone())
+
+    let stripped_issues: Vec<redline_core.shared.Issue> = Vec.with_capacity(resp.issues.len())
+    for iss in resp.issues {
+        let copy_i = iss.clone()
+        copy_i.is_new = false
+        stripped_issues.push(copy_i)
+    }
+
+    let facts = CachedFileFacts {
+        entry_format_version: CACHE_ENTRY_FORMAT_VERSION
+        redline_version: redline_core.REDLINE_VERSION
+        rel_path: resp.rel_path.clone()
+        lang: resp.lang
+        sha256: resp.sha256.clone()
+        metrics: resp.metrics
+        issues: stripped_issues
+        coverable_lines: resp.coverable_lines.clone()
+        fn_summaries: resp.fn_summaries.clone()
+        taint_facts: resp.taint_facts.clone()
+    }
+
+    let tok_raw = encode_dup_tokens_binary(resp.dup_tokens.view_of())
+    let tok_tmp = std.path.join(cache.dir, "$key.tok.tmp")
+    let tok_final = std.path.join(cache.dir, "$key.tok")
+    let json_final = std.path.join(cache.dir, "$key.json")
+
+    // Write `.tok` atomically via temp file + rename FIRST, then write `.json` atomically!
+    if (try std.sys.Fs.write(tok_tmp, tok_raw)).is_ok() {
+        if (try std.sys.Fs.rename(tok_tmp, tok_final)).is_ok() {
+            let encoded_json = std.json.encode(facts)
+            let _ = try std.sys.Fs.write_atomic(json_final, encoded_json)
+        } else {
+            let _ = try std.sys.Fs.remove(tok_tmp)
+        }
+    }
+}
+
+/// Removes any `.json`, `.tok`, or leftover `.tmp` files in `cache.dir` that were not touched
+/// during the current scan (`ADR-0030` post-scan pruning).
+pub fn ScanCache.prune_unused(cache: ScanCache) -> u64 needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(cache.dir) else {
+        return 0
+    }
+    let removed: u64 = 0
+    for ent in entries {
+        if !(ent.kind is .File) { continue }
+        if ent.name == ".gitignore" { continue }
+        let full_p = std.path.join(cache.dir, ent.name)
+        if ent.name.ends_with(".tmp") {
+            if (try std.sys.Fs.remove(full_p)).is_ok() {
+                removed += 1
+            }
+            continue
+        }
+        let stem_opt: Option<str> = if ent.name.ends_with(".json") && ent.name.len() > 5 {
+            let sv: view str = ent.name[0..ent.name.len() - 5]
+            .Some(sv.to_owned())
+        } else if ent.name.ends_with(".tok") && ent.name.len() > 4 {
+            let sv: view str = ent.name[0..ent.name.len() - 4]
+            .Some(sv.to_owned())
+        } else {
+            .None
+        }
+        if stem_opt is .Some(stem) {
+            if !cache.used_keys.contains(stem) {
+                if (try std.sys.Fs.remove(full_p)).is_ok() {
+                    removed += 1
+                }
+            }
+        }
+    }
+    removed
+}

@@ -1,0 +1,266 @@
+/// Strict TOML-only declarative custom rule loader & validator (`rules/declarative`).
+///
+/// Security invariants (Validation Session 1 & Red-Team Finding #12):
+/// 1. Custom declarative rules are strictly TOML 1.0 (`Spec.V1_0`) — zero YAML parser, zero
+///    anchor/alias bombs, duplicate keys and nesting > 64 rejected automatically by `pkg/toml`.
+/// 2. Hard byte cap (`MAX_CUSTOM_RULE_TOML_BYTES = 524_288`) and rule count cap (`MAX_CUSTOM_RULES = 512`).
+/// 3. Reserved built-in prefixes (`ts/`, `js/`, `go/`, `rs/`, `kt/`, `dart/`, `swift/`, `common/`)
+///    are strictly rejected on custom rules.
+/// 4. Optional `regex` filters compile exclusively through Blood's non-backtracking linear-time
+///    `pkg/regex` (`regex.Matcher.compile`), rejecting backreferences/lookbehind (`regex.Refused`)
+///    and eliminating ReDoS CPU exhaustion by construction.
+namespace redline_core.domain.rules
+
+pub const MAX_CUSTOM_RULE_TOML_BYTES: u64 = 524_288
+pub const MAX_CUSTOM_RULES: u64 = 512
+
+@derive(Eq, Show)
+pub enum DeclarativeRuleError {
+    OversizedFile { actual: u64, max: u64 }
+    TooManyRules { actual: u64, max: u64 }
+    TomlParse { message: str }
+    UnknownField { key: str }
+    MissingField { key: str }
+    InvalidValue { key: str, message: str }
+    ReservedRulePrefix { id: str }
+    DuplicateRuleId { id: str }
+    InvalidRegex { id: str, message: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PatternKind {
+    CallCallee
+    MemberWrite
+    IdentMatch
+    BinarySelfCompare
+    RegexOnSourceLine
+}
+
+pub struct DeclarativeRule {
+    pub meta: redline_core.shared.RuleMeta
+    pub message: str
+    pub pattern_kind: PatternKind
+    pub target_name: str
+    pub arg_metavar: Option<str>
+    pub regex_pattern: Option<str>
+    pub regex_matcher: Option<regex.Matcher>
+}
+
+pub fn is_reserved_builtin_prefix(rule_id: str) -> bool {
+    rule_id.starts_with("ts/")
+        || rule_id.starts_with("js/")
+        || rule_id.starts_with("go/")
+        || rule_id.starts_with("rs/")
+        || rule_id.starts_with("kt/")
+        || rule_id.starts_with("dart/")
+        || rule_id.starts_with("swift/")
+        || rule_id.starts_with("common/")
+}
+
+priv fn key_in_list(k: str, allowed: [str]) -> bool {
+    for a in allowed {
+        if a == k { return true }
+    }
+    false
+}
+
+/// Parses an AST call/member/self-compare pattern such as `eval($X)`, `crypto.createHash($ALG)`,
+/// `$EL.innerHTML = $VAL`, or `$A == $A` into `(PatternKind, target_name, arg_metavar)`.
+priv fn parse_pattern_shape(pat: str) -> (PatternKind, str, Option<str>) fails { DeclarativeRuleError } {
+    let trimmed = pat.trim()
+    if trimmed.is_empty() {
+        fail DeclarativeRuleError.InvalidValue { key: "pattern", message: "pattern must not be empty" }
+    }
+    // `$A == $A` or `$X === $X`
+    if (try trimmed.find("==")) is .Ok(eq_pos) {
+        let op_str: str = if eq_pos + 2 < trimmed.len() && trimmed.byte(eq_pos + 2) == '=' {
+            "==="
+        } else {
+            "=="
+        }
+        let lhs_v: view str = trimmed[0..eq_pos]
+        let rhs_v: view str = trimmed[eq_pos + op_str.len()..trimmed.len()]
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+        if lhs.starts_with("$") && lhs == rhs {
+            return (.BinarySelfCompare, op_str, .Some(lhs))
+        }
+    }
+    // `$OBJ.prop = $VAL`
+    if (try trimmed.find("=")) is .Ok(assign_pos) {
+        let lhs_v: view str = trimmed[0..assign_pos]
+        let rhs_v: view str = trimmed[assign_pos + 1..trimmed.len()]
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+        if (try lhs.find(".")) is .Ok(dot_pos) {
+            let prop_v: view str = lhs[dot_pos + 1..lhs.len()]
+            let prop = prop_v.trim()
+            if !prop.is_empty() {
+                let mv: Option<str> = if rhs.starts_with("$") { .Some(rhs) } else { .None }
+                return (.MemberWrite, prop, mv)
+            }
+        }
+    }
+    // `callee($ARG)` or `obj.method($ARG)`
+    if (try trimmed.find("(")) is .Ok(open_p) && trimmed.ends_with(")") && open_p > 0 {
+        let callee_v: view str = trimmed[0..open_p]
+        let inner_v: view str = trimmed[open_p + 1..trimmed.len() - 1]
+        let callee = callee_v.trim()
+        let inner = inner_v.trim()
+        let mv: Option<str> = if inner.starts_with("$") { .Some(inner) } else if !inner.is_empty() { .Some(inner) } else { .None }
+        return (.CallCallee, callee, mv)
+    }
+    (.IdentMatch, trimmed, .None)
+}
+
+/// Validates and compiles a custom declarative TOML rule document into `Vec<DeclarativeRule>`.
+pub fn parse_declarative_rules_toml(toml_text: str) -> Vec<DeclarativeRule> fails { DeclarativeRuleError } {
+    if toml_text.len() > MAX_CUSTOM_RULE_TOML_BYTES {
+        fail DeclarativeRuleError.OversizedFile {
+            actual: toml_text.len()
+            max: MAX_CUSTOM_RULE_TOML_BYTES
+        }
+    }
+
+    let doc = try {
+        toml.parse_with(toml_text, .V1_0)?
+    } catch {
+        toml.Error { line, col, msg, .. } => {
+            fail DeclarativeRuleError.TomlParse { message: "line $line:$col: $msg" }
+        }
+    }
+
+    let .Table(top_entries) = doc else {
+        fail DeclarativeRuleError.InvalidValue { key: "<root>", message: "expected TOML table" }
+    }
+    let top_allowed: [str; 1] = ["rules"]
+    for entry in top_entries {
+        if !key_in_list(entry.key, top_allowed) {
+            fail DeclarativeRuleError.UnknownField { key: entry.key.clone() }
+        }
+    }
+
+    let .Some(rule_items) = doc.get_array("rules") else {
+        fail DeclarativeRuleError.MissingField { key: "rules" }
+    }
+    if rule_items.len() > MAX_CUSTOM_RULES {
+        fail DeclarativeRuleError.TooManyRules {
+            actual: rule_items.len()
+            max: MAX_CUSTOM_RULES
+        }
+    }
+
+    let allowed_fields: [str; 9] = [
+        "id",
+        "lang",
+        "severity",
+        "category",
+        "title",
+        "message",
+        "effort_minutes",
+        "pattern",
+        "regex",
+    ]
+    let seen_ids: Set<str> = Set.new()
+    let compiled: Vec<DeclarativeRule> = Vec.with_capacity(rule_items.len())
+
+    for item in rule_items {
+        let .Table(entries) = item else {
+            fail DeclarativeRuleError.InvalidValue { key: "rules[]", message: "expected rule table" }
+        }
+        for e in entries {
+            if !key_in_list(e.key, allowed_fields) {
+                fail DeclarativeRuleError.UnknownField { key: "rules.${e.key}" }
+            }
+        }
+
+        let .Some(id) = item.get_str("id") else {
+            fail DeclarativeRuleError.MissingField { key: "rules.id" }
+        }
+        if id.is_empty() || !id.contains("/") {
+            fail DeclarativeRuleError.InvalidValue { key: "rules.id", message: "rule id must look like '<namespace>/<slug>'" }
+        }
+        if is_reserved_builtin_prefix(id) {
+            fail DeclarativeRuleError.ReservedRulePrefix { id }
+        }
+        if seen_ids.contains(id) {
+            fail DeclarativeRuleError.DuplicateRuleId { id }
+        }
+        let _ = seen_ids.insert(id.clone())
+
+        let .Some(lang_str) = item.get_str("lang") else {
+            fail DeclarativeRuleError.MissingField { key: "rules.lang" }
+        }
+        let .Some(lang) = redline_core.shared.Lang.from_slug(lang_str) else {
+            fail DeclarativeRuleError.InvalidValue { key: "rules.lang", message: "unsupported language '$lang_str'" }
+        }
+
+        let .Some(sev_str) = item.get_str("severity") else {
+            fail DeclarativeRuleError.MissingField { key: "rules.severity" }
+        }
+        let .Some(severity) = redline_core.shared.Severity.from_str(sev_str) else {
+            fail DeclarativeRuleError.InvalidValue { key: "rules.severity", message: "invalid severity '$sev_str'" }
+        }
+
+        let cat_str = item.get_str("category") ?? "code_smell"
+        let .Some(category) = redline_core.shared.Category.from_str(cat_str) else {
+            fail DeclarativeRuleError.InvalidValue { key: "rules.category", message: "invalid category '$cat_str'" }
+        }
+
+        let .Some(message) = item.get_str("message") else {
+            fail DeclarativeRuleError.MissingField { key: "rules.message" }
+        }
+        let title = item.get_str("title") ?? message.clone()
+        let effort_i = item.get_int("effort_minutes") ?? 10
+        if effort_i < 0 || effort_i > 10_000 {
+            fail DeclarativeRuleError.InvalidValue { key: "rules.effort_minutes", message: "must be in 0..=10000" }
+        }
+
+        let pat_opt = item.get_str("pattern")
+        let rx_opt = item.get_str("regex")
+        if pat_opt.is_none() && rx_opt.is_none() {
+            fail DeclarativeRuleError.MissingField { key: "rules.pattern (or rules.regex)" }
+        }
+
+        let compiled_rx: Option<regex.Matcher> = match rx_opt {
+            .Some(rx_pat) => {
+                // First parse pattern info and explicitly reject lookaround/backtracking extensions;
+                // `regex.Matcher.compile` builds Blood's linear-time non-backtracking DFA/PikeVM.
+                let m = try {
+                    regex.Matcher.compile(rx_pat, regex.CompileOptions {})?
+                } catch {
+                    regex.Refused { why, .. } => {
+                        fail DeclarativeRuleError.InvalidRegex { id: id.clone(), message: "$why" }
+                    }
+                }
+                .Some(m)
+            }
+            .None => .None
+        }
+
+        let (p_kind, target_name, arg_mv): (PatternKind, str, Option<str>) = match pat_opt {
+            .Some(pat_s) => parse_pattern_shape(pat_s)?
+            .None => (.RegexOnSourceLine, "", .None)
+        }
+
+        compiled.push(DeclarativeRule {
+            meta: redline_core.shared.RuleMeta {
+                id
+                lang
+                severity
+                category
+                title
+                effort_minutes: effort_i.to_u32()
+                is_custom: true
+            }
+            message
+            pattern_kind: p_kind
+            target_name
+            arg_metavar: arg_mv
+            regex_pattern: rx_opt
+            regex_matcher: compiled_rx
+        })
+    }
+
+    compiled
+}

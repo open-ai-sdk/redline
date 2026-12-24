@@ -1,0 +1,186 @@
+/// SARIF 2.1.0 deterministic report exporter (`report/sarif`, OASIS Static Analysis Results
+/// Interchange Format v2.1.0). Emits `partialFingerprints` (`redlineFingerprint/v1`) and multi-hop
+/// `codeFlows` carrying per-hop `TaintStep.file_path` so cross-file taint flows render in GitHub
+/// Code Scanning and IDE SARIF viewers.
+namespace redline_cli.report
+
+@derive(Eq, Show, std.Json)
+pub struct SarifMessage {
+    pub text: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifArtifactLocation {
+    pub uri: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SarifRegion {
+    pub startLine: u32
+    pub startColumn: u32
+    pub endLine: u32
+    pub endColumn: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifPhysicalLocation {
+    pub artifactLocation: SarifArtifactLocation
+    pub r#region: SarifRegion
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifLocation {
+    pub physicalLocation: SarifPhysicalLocation
+    pub message: Option<SarifMessage>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifThreadFlowLocation {
+    pub location: SarifLocation
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifThreadFlow {
+    pub locations: Vec<SarifThreadFlowLocation>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifCodeFlow {
+    pub threadFlows: Vec<SarifThreadFlow>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifRuleDescriptor {
+    pub id: str
+    pub shortDescription: SarifMessage
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifDriver {
+    pub name: str
+    pub version: str
+    pub informationUri: str
+    pub rules: Vec<SarifRuleDescriptor>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifTool {
+    pub driver: SarifDriver
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifResult {
+    pub ruleId: str
+    pub level: str
+    pub message: SarifMessage
+    pub locations: Vec<SarifLocation>
+    pub partialFingerprints: Map<str, str>
+    pub codeFlows: Vec<SarifCodeFlow>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifRun {
+    pub tool: SarifTool
+    pub results: Vec<SarifResult>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SarifLog {
+    pub version: str
+    pub runs: Vec<SarifRun>
+}
+
+priv fn sarif_level_for(sev: redline_core.shared.Severity) -> str {
+    match sev {
+        .Blocker | .Critical => "error"
+        .Major | .Minor => "warning"
+        .Info => "note"
+    }
+}
+
+pub fn render_sarif_report(report: redline_core.shared.Report) -> str {
+    let copy_rep = report.clone()
+    copy_rep.canonicalize()
+
+    let seen_rules: Set<str> = Set.new()
+    let driver_rules: Vec<SarifRuleDescriptor> = []
+    let results: Vec<SarifResult> = Vec.with_capacity(copy_rep.issues.len())
+
+    for iss in copy_rep.issues {
+        if !seen_rules.contains(iss.rule_id) {
+            let _ = seen_rules.insert(iss.rule_id.clone())
+            driver_rules.push(SarifRuleDescriptor {
+                id: iss.rule_id.clone()
+                shortDescription: SarifMessage { text: iss.rule_id.clone() }
+            })
+        }
+
+        let fps: Map<str, str> = Map.new()
+        fps.insert("redlineFingerprint/v1", iss.fingerprint.clone())
+
+        let code_flows: Vec<SarifCodeFlow> = []
+        if !iss.taint_steps.is_empty() {
+            let tf_locs: Vec<SarifThreadFlowLocation> = Vec.with_capacity(iss.taint_steps.len())
+            for step in iss.taint_steps {
+                tf_locs.push(SarifThreadFlowLocation {
+                    location: SarifLocation {
+                        physicalLocation: SarifPhysicalLocation {
+                            artifactLocation: SarifArtifactLocation { uri: step.file_path.clone() }
+                            r#region: SarifRegion {
+                                startLine: step.line
+                                startColumn: step.col
+                                endLine: step.end_line
+                                endColumn: step.end_col
+                            }
+                        }
+                        message: .Some(SarifMessage { text: "[${step.kind}] ${step.message}" })
+                    }
+                })
+            }
+            code_flows.push(SarifCodeFlow {
+                threadFlows: [SarifThreadFlow { locations: tf_locs }]
+            })
+        }
+
+        results.push(SarifResult {
+            ruleId: iss.rule_id.clone()
+            level: sarif_level_for(iss.severity)
+            message: SarifMessage { text: iss.message.clone() }
+            locations: [SarifLocation {
+                physicalLocation: SarifPhysicalLocation {
+                    artifactLocation: SarifArtifactLocation { uri: iss.path.clone() }
+                    r#region: SarifRegion {
+                        startLine: iss.line
+                        startColumn: iss.col
+                        endLine: iss.end_line
+                        endColumn: iss.end_col
+                    }
+                }
+                message: .None
+            }]
+            partialFingerprints: fps
+            codeFlows: code_flows
+        })
+    }
+
+    driver_rules.sort_by { a, b => a.id.cmp(b.id) }
+
+    let sarif = SarifLog {
+        version: "2.1.0"
+        runs: [SarifRun {
+            tool: SarifTool {
+                driver: SarifDriver {
+                    name: "redline"
+                    version: copy_rep.redline_version
+                    informationUri: "https://github.com/redline-scanner/redline"
+                    rules: driver_rules
+                }
+            }
+            results
+        }]
+    }
+
+    let raw = std.json.encode(sarif)
+    let pretty = (try std.json.format_pretty(raw)).unwrap_or(raw)
+    "$pretty\n"
+}

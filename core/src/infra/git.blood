@@ -1,0 +1,477 @@
+/// Hardened git-object-only new-code reader (`infra/git`).
+///
+/// Security invariants:
+/// 1. Strict `<ref>` validation: rejects empty strings, leading `-` (`--upload-pack`, `-foo`),
+///    control characters, whitespace, `..`? (wait: git commit ranges aren't valid single refs here;
+///    we pass a single `<base_ref>` to `git merge-base --end-of-options HEAD <base_ref>`!),
+///    `@{`, `\`, `:`, `?`, `*`, `[`, and `.lock` suffixes.
+/// 2. Rejects symlinked `.git` entries and `.git` pointer files (`gitdir: ...`) that resolve
+///    outside the scanned repository root.
+/// 3. Runs git with sanitized environment (`GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`,
+///    `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `LC_ALL=C`) and explicit command-line
+///    overrides (`-c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.allow=never`),
+///    so malicious repository `fsmonitor`, `clean`/`smudge` filters, `textconv`, or `diff.external`
+///    NEVER execute.
+/// 4. Uses object reads ONLY:
+///    - `rev-parse --show-toplevel` & `rev-parse --show-prefix` (supports monorepo sub-packages!)
+///    - `merge-base --end-of-options HEAD <base_ref>`
+///    - `ls-tree -r -l -z --full-tree <merge_base>` filtered strictly to regular modes `100644`
+///      and `100755` (ignoring `120000` symlink blobs and `160000` gitlinks) and size `<= max_file_bytes`
+///    - streaming size-capped `cat-file --batch` with concurrent stdout/stderr draining and
+///      `git_timeout_secs` watchdog.
+namespace redline_core.infra
+
+pub const DEFAULT_GIT_TIMEOUT_SECS: u64 = 15
+pub const MAX_LS_TREE_BYTES: u64 = 33_554_432
+pub const MAX_TOTAL_BATCH_BLOB_BYTES: u64 = 134_217_728
+
+pub struct GitBaseSnapshot {
+    pub merge_base_sha: str
+    pub repo_prefix: str
+    pub base_files: Map<str, str>
+    pub tree_paths: Set<str>
+}
+
+/// Validates `<ref>` before passing it to `git merge-base --end-of-options HEAD <ref>`.
+pub fn validate_git_ref(git_ref: str) -> Result<(), str> {
+    if git_ref.is_empty() || git_ref.len() > 255 {
+        return .Err("invalid --new-code ref: must be 1..=255 bytes")
+    }
+    if git_ref.starts_with("-") {
+        return .Err("invalid --new-code ref '$git_ref': must not start with '-'")
+    }
+    if git_ref.starts_with(".") || git_ref.ends_with(".") || git_ref.ends_with("/") || git_ref.ends_with(".lock") {
+        return .Err("invalid --new-code ref '$git_ref': malformed ref boundary")
+    }
+    if git_ref.contains("..") || git_ref.contains("//") || git_ref.contains("@{") {
+        return .Err("invalid --new-code ref '$git_ref': forbidden ref sequence")
+    }
+    for i in 0..git_ref.len() {
+        let b = git_ref.byte(i)
+        if b <= 0x20 || b >= 0x7f || b == '\\' || b == ':' || b == '?' || b == '*' || b == '[' || b == '^' && i == 0 {
+            return .Err("invalid --new-code ref: contains control, whitespace, or metacharacter byte")
+        }
+    }
+    .Ok(())
+}
+
+priv fn is_hex_oid(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Inspects `.git` in `dir` (and parent directories up to filesystem root) BEFORE invoking `git`,
+/// refusing symlinked `.git` entries and `.git` pointer files (`gitdir: ...`) escaping outside `dir`.
+pub fn verify_safe_dot_git(scan_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let cur = std.path.normalize(scan_dir)
+    let hops: u64 = 0
+    while hops < 64 {
+        hops += 1
+        let dot_git = std.path.join(cur, ".git")
+        if (try std.sys.Fs.lstat(dot_git)) is .Ok(st) {
+            if st.kind is .Symlink {
+                return .Err("refusing symlinked .git entry at '$dot_git'")
+            }
+            if st.kind is .File {
+                let bytes = match try std.sys.Fs.read_regular_bounded_nofollow(dot_git, 4096) {
+                    .Ok(b) => b
+                    .Err(_) => return .Err("refusing unreadable or oversized .git pointer file at '$dot_git'")
+                }
+                let text = (try bytes.to_str()).unwrap_or("").trim()
+                if !text.starts_with("gitdir:") {
+                    return .Err("malformed .git pointer file at '$dot_git'")
+                }
+                let raw_target_v: view str = text[7..text.len()]
+                let target = raw_target_v.trim()
+                if target.is_empty() || target.starts_with("/") || target.contains("\\") {
+                    return .Err("refusing .git pointer file targeting absolute path outside repository root")
+                }
+                for seg in target.split("/") {
+                    if seg == ".." {
+                        return .Err("refusing .git pointer file with '..' traversal outside repository root")
+                    }
+                }
+                return .Ok(())
+            }
+            if st.kind is .Dir {
+                return .Ok(())
+            }
+            return .Err("refusing non-directory .git entry at '$dot_git'")
+        }
+        let next_parent = match try std.path.parent(cur) {
+            .Ok(p) => p
+            .Err(_) => break
+        }
+        if next_parent == cur || next_parent.is_empty() {
+            break
+        }
+        cur = next_parent
+    }
+    .Ok(())
+}
+
+priv fn build_hardened_git_cmd(
+    cwd: str,
+    timeout_secs: u64,
+    sub_args: [str],
+) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, cwd)
+    let t_secs = if timeout_secs == 0 { DEFAULT_GIT_TIMEOUT_SECS } else { timeout_secs }
+    std.sys.timeout(mut cmd, t_secs * 1_000_000_000)
+
+    // Disable fsmonitor, hooks, and network protocols at the git CLI driver level.
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    for a in sub_args {
+        std.sys.arg(mut cmd, a)
+    }
+
+    let path_val = std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
+    cmd.env = .Some([
+        "PATH=$path_val",
+        "GIT_OPTIONAL_LOCKS=0",
+        "GIT_TERMINAL_PROMPT=0",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "LC_ALL=C",
+    ])
+    cmd
+}
+
+priv fn run_git_text(
+    cwd: str,
+    timeout_secs: u64,
+    sub_args: [str],
+    max_bytes: u64,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let cmd = build_hardened_git_cmd(cwd, timeout_secs, sub_args)
+    let out = match try std.sys.run_bytes(cmd, max_bytes) {
+        .Ok(o) => o
+        .Err(err) => return .Err("failed executing git: ${err.path}")
+    }
+    if out.timed_out {
+        return .Err("git command timed out after ${timeout_secs}s")
+    }
+    if out.truncated {
+        return .Err("git command output exceeded ${max_bytes} byte cap")
+    }
+    if out.status != std.sys.Exit.Code(0) {
+        let err_msg = (std.text.from_utf8(out.stderr) ?? "").trim()
+        return .Err("git command failed: $err_msg")
+    }
+    match try std.text.from_utf8(out.stdout) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("git output contained non-UTF-8 bytes")
+    }
+}
+
+priv fn try_parse_dec_u64(s: str) -> Option<u64> {
+    let v: Option<u64> = try { std.num.parse_u64(s)? }
+    v
+}
+
+priv struct TreeBlobEntry {
+    pub rel_path: str
+    pub oid: str
+    pub size: u64
+}
+
+/// Parses `git ls-tree -r -l -z --full-tree <merge_base>` NUL-delimited records:
+/// `<mode> <type> <oid> <size>\t<full_tree_path>\0`, filtering strictly to regular file modes
+/// `100644` and `100755`, mapping `<full_tree_path>` under `repo_prefix` (`rev-parse --show-prefix`),
+/// and retaining only blobs needed by `wanted_paths` with `size <= max_file_bytes`.
+priv fn parse_ls_tree_z(
+    raw: [u8],
+    repo_prefix: str,
+    wanted_paths: Set<str>,
+    max_file_bytes: u64,
+) -> (Vec<TreeBlobEntry>, Set<str>) {
+    let wanted_blobs: Vec<TreeBlobEntry> = []
+    let all_tree_paths: Set<str> = Set.new()
+    let n = raw.len()
+    let start: u64 = 0
+
+    while start < n {
+        let nul = start
+        while nul < n && raw[nul] != 0 {
+            nul += 1
+        }
+        if nul > start {
+            if (try std.text.from_utf8_slice(raw[start..nul])) is .Ok(rec) {
+                if (try rec.find("\t")) is .Ok(tab_pos) {
+                    let meta_v: view str = rec[0..tab_pos]
+                    let full_p_v: view str = rec[tab_pos + 1..rec.len()]
+                    let meta_s = meta_v.to_owned()
+                    let full_path = full_p_v.to_owned()
+
+                    // Meta tokens: `<mode> <type> <oid> <padded_size>`
+                    let tokens: Vec<str> = []
+                    for part in meta_s.split(" ") {
+                        let t = part.trim()
+                        if !t.is_empty() { tokens.push(t) }
+                    }
+                    if tokens.len() >= 4 {
+                        let mode = tokens[0].clone()
+                        let obj_type = tokens[1].clone()
+                        let oid = tokens[2].clone()
+                        let size_opt = try_parse_dec_u64(tokens[3])
+                        // Strictly accept regular files (`100644`, `100755`), NEVER `120000` symlinks or `160000` submodules!
+                        if (mode == "100644" || mode == "100755") && obj_type == "blob" && is_hex_oid(oid) {
+                            let mapped_opt: Option<str> = if repo_prefix.is_empty() {
+                                .Some(full_path)
+                            } else if full_path.starts_with(repo_prefix) {
+                                let sub_v: view str = full_path[repo_prefix.len()..full_path.len()]
+                                .Some(sub_v.to_owned())
+                            } else {
+                                .None
+                            }
+                            if mapped_opt is .Some(rel_p) && !rel_p.is_empty() {
+                                let _ = all_tree_paths.insert(rel_p.clone())
+                                if wanted_paths.contains(rel_p) {
+                                    if size_opt is .Some(sz) && sz <= max_file_bytes {
+                                        wanted_blobs.push(TreeBlobEntry {
+                                            rel_path: rel_p
+                                            oid
+                                            size: sz
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        start = nul + 1
+    }
+
+    (wanted_blobs, all_tree_paths)
+}
+
+/// Streams `<oid>\n` requests into `git cat-file --batch`, draining `stdout` and `stderr`
+/// concurrently under a monotonic `timeout_secs` watchdog and enforcing per-blob and total caps.
+priv fn fetch_blobs_cat_file_batch(
+    cwd: str,
+    timeout_secs: u64,
+    entries: [TreeBlobEntry],
+    max_file_bytes: u64,
+) -> Result<Map<str, str>, str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let result: Map<str, str> = Map.new()
+    if entries.is_empty() {
+        return .Ok(result)
+    }
+
+    // Deduplicate OIDs before querying `cat-file --batch`
+    let unique_oids: Vec<str> = []
+    let seen_oids: Set<str> = Set.new()
+    let total_expected: u64 = 0
+    for e in entries {
+        if !seen_oids.contains(e.oid) {
+            total_expected += e.size + 128
+            if total_expected > MAX_TOTAL_BATCH_BLOB_BYTES {
+                break
+            }
+            let _ = seen_oids.insert(e.oid.clone())
+            unique_oids.push(e.oid.clone())
+        }
+    }
+
+    let stdin_buf = std.bytes.Bytes.with_capacity(unique_oids.len() * 42)
+    for oid in unique_oids {
+        stdin_buf.push_str(oid)
+        stdin_buf.push_byte('\n')
+    }
+
+    let args: [str; 2] = ["cat-file", "--batch"]
+    let cmd = build_hardened_git_cmd(cwd, timeout_secs, args)
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    }) {
+        .Ok(c) => c
+        .Err(err) => return .Err("failed spawning git cat-file --batch: ${err.path}")
+    }
+
+    let t_secs = if timeout_secs == 0 { DEFAULT_GIT_TIMEOUT_SECS } else { timeout_secs }
+    let deadline_ns = std.sys.Clock.now() + (t_secs * 1_000_000_000)
+
+    // Write OID list and close stdin so `cat-file --batch` flushes and exits cleanly.
+    let write_res = try child.write_all(stdin_buf.view_of())
+    child.close_stdin()
+    if write_res.is_err() {
+        child.abort()
+        return .Err("failed writing blob OIDs to git cat-file --batch")
+    }
+
+    let stdout_acc = std.bytes.Bytes.new()
+    let stderr_acc = std.bytes.Bytes.new()
+    let timed_out = false
+    let overflowed = false
+
+    loop {
+        let now = std.sys.Clock.now()
+        if now > deadline_ns {
+            timed_out = true
+            break
+        }
+        let n_out = (try child.read_stdout_within(mut stdout_acc, 20_000_000)).unwrap_or(0)
+        let n_err = (try child.read_stderr_some(mut stderr_acc)).unwrap_or(0)
+        if stdout_acc.len() > MAX_TOTAL_BATCH_BLOB_BYTES {
+            overflowed = true
+            break
+        }
+        if n_out == 0 && n_err == 0 {
+            if (try child.try_wait()) is .Ok(.Some(_)) {
+                // Drain any final buffered bytes after process exit
+                while ((try child.read_stdout_some(mut stdout_acc)).unwrap_or(0)) > 0 {
+                    if stdout_acc.len() > MAX_TOTAL_BATCH_BLOB_BYTES {
+                        overflowed = true
+                        break
+                    }
+                }
+                let _ = (try child.read_stderr_some(mut stderr_acc)).unwrap_or(0)
+                break
+            }
+        }
+    }
+
+    if timed_out || overflowed {
+        child.abort()
+        if timed_out {
+            return .Err("git cat-file --batch timed out after ${t_secs}s")
+        }
+        return .Err("git cat-file --batch output exceeded total byte budget")
+    }
+
+    let exit_status = match try child.close_exit() {
+        .Ok(ex) => ex
+        .Err(_) => return .Err("failed waiting for git cat-file --batch")
+    }
+    if exit_status != std.sys.Exit.Code(0) {
+        let err_txt = (try stderr_acc.to_str()).unwrap_or("")
+        return .Err("git cat-file --batch failed: ${err_txt.trim()}")
+    }
+
+    // Parse `<oid> blob <size>\n<size bytes>\n` frames from `stdout_acc`.
+    let raw = stdout_acc.view_of()
+    let oid_contents: Map<str, str> = Map.new()
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let nl = pos
+        while nl < raw.len() && raw[nl] != '\n' {
+            nl += 1
+        }
+        if nl >= raw.len() { break }
+        let hdr = (try std.text.from_utf8_slice(raw[pos..nl])).unwrap_or("")
+        pos = nl + 1
+        let parts = hdr.split(" ")
+        if parts.len() >= 3 && parts[1] == "blob" {
+            let oid = parts[0].trim()
+            let sz = try_parse_dec_u64(parts[2].trim()) ?? 0
+            if pos + sz <= raw.len() {
+                if sz <= max_file_bytes {
+                    if (try std.text.from_utf8_slice(raw[pos..pos + sz])) is .Ok(content_str) {
+                        oid_contents.insert(oid, content_str)
+                    }
+                }
+                pos += sz
+                if pos < raw.len() && raw[pos] == '\n' {
+                    pos += 1
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    for e in entries {
+        if oid_contents.lookup(e.oid) is .Some(txt) {
+            result.insert(e.rel_path.clone(), txt)
+        }
+    }
+    .Ok(result)
+}
+
+/// Reads merge-base file contents for `wanted_rel_paths` under `scan_target_dir` using git object
+/// reads exclusively.
+pub fn load_git_base_snapshot(
+    scan_target_dir: str,
+    base_ref: str,
+    wanted_rel_paths: [str],
+    max_file_bytes: u64,
+    git_timeout_secs: u64,
+) -> Result<GitBaseSnapshot, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    validate_git_ref(base_ref)?
+
+    // Resolve directory if `scan_target_dir` is a single file path
+    let st = match try std.sys.Fs.lstat(scan_target_dir) {
+        .Ok(s) => s
+        .Err(e) => return .Err("cannot stat scan path '${e.path}'")
+    }
+    let work_dir: str = if st.kind is .Dir {
+        scan_target_dir.clone()
+    } else {
+        (try std.path.parent(scan_target_dir)).unwrap_or(".")
+    }
+
+    verify_safe_dot_git(work_dir)?
+
+    let prefix_args: [str; 2] = ["rev-parse", "--show-prefix"]
+    let raw_prefix = run_git_text(work_dir, git_timeout_secs, prefix_args, 65_536)?
+    let repo_prefix = raw_prefix.trim()
+
+    let mb_args: [str; 4] = ["merge-base", "--end-of-options", "HEAD", base_ref.clone()]
+    let raw_mb = run_git_text(work_dir, git_timeout_secs, mb_args, 4096)?
+    let merge_base_sha = raw_mb.trim()
+    if !is_hex_oid(merge_base_sha) {
+        return .Err("git merge-base returned unexpected object id '$merge_base_sha'")
+    }
+
+    let ls_args: [str; 6] = ["ls-tree", "-r", "-l", "-z", "--full-tree", merge_base_sha.clone()]
+    let ls_cmd = build_hardened_git_cmd(work_dir, git_timeout_secs, ls_args)
+    let ls_out = match try std.sys.run_bytes(ls_cmd, MAX_LS_TREE_BYTES) {
+        .Ok(o) => o
+        .Err(e) => return .Err("git ls-tree failed: ${e.path}")
+    }
+    if ls_out.timed_out || ls_out.truncated || ls_out.status != std.sys.Exit.Code(0) {
+        return .Err("git ls-tree failed or exceeded limits")
+    }
+
+    let wanted_set: Set<str> = Set.new()
+    for p in wanted_rel_paths {
+        let _ = wanted_set.insert(p.clone())
+    }
+
+    let (blob_entries, tree_paths) = parse_ls_tree_z(
+        ls_out.stdout.view_of(),
+        repo_prefix,
+        wanted_set,
+        max_file_bytes,
+    )
+    let base_files = fetch_blobs_cat_file_batch(
+        work_dir,
+        git_timeout_secs,
+        blob_entries.view_of(),
+        max_file_bytes,
+    )?
+
+    .Ok(GitBaseSnapshot {
+        merge_base_sha
+        repo_prefix
+        base_files
+        tree_paths
+    })
+}

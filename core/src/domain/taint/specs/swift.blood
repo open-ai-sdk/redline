@@ -1,0 +1,57 @@
+/// Swift intra/cross-file taint specification (`taint/specs/swift`):
+/// Vapor (`Request`), `URLSession`, `FileManager`, `Process`, and SQLite/SQLKit sinks.
+namespace redline_core.domain.taint.specs
+
+pub fn match_swift_source(expr_txt: str) -> Option<str> {
+    let t = expr_txt.trim()
+    if t.starts_with("req.query[")
+        || t.starts_with("req.parameters.get(")
+        || t.starts_with("req.headers.first(")
+        || t.contains("req.content[") {
+        return .Some("Swift Vapor request input `$t`")
+    }
+    .None
+}
+
+pub fn is_swift_sanitizer(callee: str, sink: Option<redline_core.domain.taint.SinkKind>) -> bool {
+    let c = callee.trim()
+    if c == "Int" || c == "UInt" || c == "Double" || c == "UUID" {
+        return true
+    }
+    if c.ends_with(".addingPercentEncoding") {
+        return match sink {
+            .Some(.Xss) | .Some(.Redirect) | .Some(.Ssrf) | .None => true
+            _ => false
+        }
+    }
+    if c.ends_with(".lastPathComponent") {
+        return match sink {
+            .Some(.Path) | .None => true
+            _ => false
+        }
+    }
+    false
+}
+
+pub fn match_swift_sink(callee: str) -> Option<(redline_core.domain.taint.SinkKind, u64)> {
+    let c = callee.trim()
+    if c == "db.raw" || c == "sqlite3_exec" || c == "sqlite3_prepare_v2" || c == "conn.query" {
+        if c == "sqlite3_exec" || c == "sqlite3_prepare_v2" {
+            return .Some((.Sql, 1))
+        }
+        return .Some((.Sql, 0))
+    }
+    if c == "Process.launchedProcess" {
+        return .Some((.Command, 0))
+    }
+    if c == "FileManager.default.contents" || c == "FileHandle" {
+        return .Some((.Path, 0))
+    }
+    if c == "req.redirect" {
+        return .Some((.Redirect, 0))
+    }
+    if c == "req.client.get" || c == "URLSession.shared.data" {
+        return .Some((.Ssrf, 0))
+    }
+    .None
+}

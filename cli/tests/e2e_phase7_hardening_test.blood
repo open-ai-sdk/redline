@@ -1,0 +1,575 @@
+/// Phase 7 end-to-end hardening verification suite (`cli/tests/e2e_phase7_hardening_test.blood`):
+/// 1. 3-file cross-file taint (`handler.<ext>` -> `service.<ext>` -> `repo.<ext>`) across ALL 6
+///    languages (`TS`, `Go`, `Rust`, `Kotlin`, `Dart`, `Swift`) with multi-file `TaintStep[]`
+///    (`file_path` + bounded `SourceSnippet`) verified in JSON and SARIF 2.1.0 `codeFlows`.
+/// 2. Mutually recursive (`ping <-> pong`) and diamond (`entry -> fast_or_slow -> sink`) call graphs
+///    terminating cleanly with deterministic shortest-witness-path selection.
+/// 3. Worker frame protocol & isolated `redline __worker` subprocess pool:
+///    - `0xFFFF_FFFF` frame header rejected before allocation
+///    - Crash injection on file #2 of 10 with `--jobs 1` (`worker_crashes = 1`, `Partial` gate,
+///      remaining 9 files analyzed completely)
+///    - Startup-failure circuit breaker (`MAX_CONSECUTIVE_WORKER_FAILURES = 3`)
+///    - `--sandbox require` fail-closed exit code `2`
+///    - `--no-isolation` vs `--jobs 1` vs `--jobs 4` byte-identical JSON & SARIF reports!
+/// 4. Content-addressed `--cache` hardening:
+///    - Cold vs Warm vs Uncached byte-identical JSON & SARIF reports
+///    - Zero path collision across identical files (`src/a.ts` vs `pkg/b.ts`)
+///    - Custom `--rules` TOML edit invalidation
+///    - Incomplete / oversized file exclusion (`should_cache_worker_response == false`)
+///    - Post-scan pruning of deleted files & `.gitignore` (`*`) self-exclusion.
+namespace redline_cli
+
+priv fn count_distinct_step_files(steps: [redline_core.shared.TaintStep]) -> u64 {
+    let seen: Set<str> = Set.new()
+    for st in steps {
+        assert !st.file_path.is_empty()
+        assert !st.snippet.lines.is_empty()
+        let _ = seen.insert(st.file_path.clone())
+    }
+    seen.len()
+}
+
+priv fn run_cross_file_six_languages_suite(root: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { std.sys.IoError } {
+    // 1. TypeScript 3-file chain: `ts/handler.ts` -> `ts/service.ts` -> `ts/repo.ts`
+    std.sys.Fs.make_dir_all("$root/ts")?
+    std.sys.write_text("$root/ts/repo.ts", """
+export function saveOrderTs(db: any, sql: string) {
+  return db.query(sql);
+}
+""")?
+    std.sys.write_text("$root/ts/service.ts", """
+import { saveOrderTs } from './repo';
+export function processOrderTs(db: any, userId: string) {
+  const q = "SELECT * FROM orders WHERE id = " + userId;
+  return saveOrderTs(db, q);
+}
+""")?
+    std.sys.write_text("$root/ts/handler.ts", """
+import { processOrderTs } from './service';
+export function handleTs(req: any, db: any) {
+  const uid = req.query.id;
+  return processOrderTs(db, uid);
+}
+""")?
+
+    // 2. Go 3-file chain across packages: `go/cmd/handler.go` -> `go/internal/service/svc.go` -> `go/internal/repo/db.go`
+    std.sys.Fs.make_dir_all("$root/go/cmd")?
+    std.sys.Fs.make_dir_all("$root/go/internal/service")?
+    std.sys.Fs.make_dir_all("$root/go/internal/repo")?
+    std.sys.write_text("$root/go/internal/repo/db.go", """
+package repo
+
+import "database/sql"
+
+func ExecOrderGo(db *sql.DB, query string) {
+    db.Query(query)
+}
+""")?
+    std.sys.write_text("$root/go/internal/service/svc.go", """
+package service
+
+import (
+    "database/sql"
+    "acme/go/internal/repo"
+)
+
+func ForwardOrderGo(db *sql.DB, rawId string) {
+    sqlStr := "SELECT * FROM orders WHERE id = " + rawId
+    repo.ExecOrderGo(db, sqlStr)
+}
+""")?
+    std.sys.write_text("$root/go/cmd/handler.go", """
+package main
+
+import (
+    "database/sql"
+    "net/http"
+    "acme/go/internal/service"
+)
+
+func HandleGo(w http.ResponseWriter, r *http.Request, db *sql.DB) {
+    id := r.URL.Query().Get("id")
+    service.ForwardOrderGo(db, id)
+}
+""")?
+
+    // 3. Rust 3-file chain: `rs/src/handler.rs` -> `rs/src/service.rs` -> `rs/src/repo.rs`
+    std.sys.Fs.make_dir_all("$root/rs/src")?
+    std.sys.write_text("$root/rs/src/repo.rs", """
+pub fn exec_sql_rs(sql: &str) {
+    sqlx::query(sql);
+}
+""")?
+    std.sys.write_text("$root/rs/src/service.rs", """
+use crate::repo::exec_sql_rs;
+
+pub fn forward_order_rs(uid: &str) {
+    exec_sql_rs(uid);
+}
+""")?
+    std.sys.write_text("$root/rs/src/handler.rs", """
+use crate::service::forward_order_rs;
+
+pub fn handle_rs(req: HttpRequest) {
+    let raw = req.query_string();
+    forward_order_rs(raw);
+}
+""")?
+
+    // 4. Kotlin 3-file chain across packages: `kt/Handler.kt` -> `kt/Service.kt` -> `kt/Repo.kt`
+    std.sys.Fs.make_dir_all("$root/kt")?
+    std.sys.write_text("$root/kt/Repo.kt", """
+package com.acme.repo
+
+fun runNativeKt(stmt: Statement, sql: String) {
+    stmt.executeQuery(sql)
+}
+""")?
+    std.sys.write_text("$root/kt/Service.kt", """
+package com.acme.service
+
+import com.acme.repo.runNativeKt
+
+fun forwardKt(stmt: Statement, uid: String) {
+    val q = "SELECT * FROM users WHERE id = $$uid"
+    runNativeKt(stmt, q)
+}
+""")?
+    std.sys.write_text("$root/kt/Handler.kt", """
+package com.acme.web
+
+import com.acme.service.forwardKt
+
+fun handleKt(request: HttpServletRequest, stmt: Statement) {
+    val id = request.getParameter("id")
+    forwardKt(stmt, id)
+}
+""")?
+
+    // 5. Dart 3-file chain with prefixed & relative imports: `dart/handler.dart` -> `dart/service.dart` -> `dart/repo.dart`
+    std.sys.Fs.make_dir_all("$root/dart")?
+    std.sys.write_text("$root/dart/repo.dart", """
+Future<void> execOrderDart(Database db, String sql) async {
+  db.rawQuery(sql);
+}
+""")?
+    std.sys.write_text("$root/dart/service.dart", """
+import 'repo.dart' as repo;
+
+Future<void> forwardOrderDart(Database db, String uid) async {
+  final q = "SELECT * FROM orders WHERE id = $$uid";
+  repo.execOrderDart(db, q);
+}
+""")?
+    std.sys.write_text("$root/dart/handler.dart", """
+import 'service.dart';
+
+Future<void> handleDart(Request request, Database db) async {
+  final id = request.url.queryParameters['id'];
+  forwardOrderDart(db, id);
+}
+""")?
+
+    // 6. Swift 3-file module chain: `Sources/App/Handler.swift` -> `Sources/App/Service.swift` -> `Sources/App/Repo.swift`
+    std.sys.Fs.make_dir_all("$root/Sources/App")?
+    std.sys.write_text("$root/Sources/App/Repo.swift", r#"
+func runRawSwift(db: Database, sql: String) {
+    db.raw(sql)
+}
+"#)?
+    std.sys.write_text("$root/Sources/App/Service.swift", r#"
+func forwardSwift(db: Database, userId: String) {
+    let q = "SELECT * FROM orders WHERE id = \(userId)"
+    runRawSwift(db: db, sql: q)
+}
+"#)?
+    std.sys.write_text("$root/Sources/App/Handler.swift", r#"
+func handleSwift(req: Request, db: Database) {
+    guard let untrusted = req.parameters.get("id") else {
+        return
+    }
+    forwardSwift(db: db, userId: untrusted)
+}
+"#)?
+
+    let scan_out = match redline_core.app.run_scan(redline_core.app.ScanRunOptions.for_target(root)) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+
+    let expected_rules: [str; 6] = [
+        "js/sql-injection",
+        "go/sql-injection",
+        "rs/sql-injection",
+        "kt/sql-injection",
+        "dart/sql-injection",
+        "swift/sql-injection",
+    ]
+
+    for want_rule in expected_rules {
+        let found_3file = false
+        for iss in scan_out.report.issues {
+            if iss.rule_id == want_rule {
+                if count_distinct_step_files(iss.taint_steps.view_of()) >= 3 {
+                    found_3file = true
+                }
+            }
+        }
+        assert found_3file
+    }
+
+    // Verify SARIF 2.1.0 renders cross-file `codeFlows` with distinct `artifactLocation` URIs!
+    let sarif = redline_cli.report.render_sarif_report(scan_out.report)
+    assert sarif.contains("\"codeFlows\"")
+    assert sarif.contains("ts/handler.ts")
+    assert sarif.contains("ts/service.ts")
+    assert sarif.contains("ts/repo.ts")
+    assert sarif.contains("Sources/App/Repo.swift")
+}
+
+test "3-file cross-file taint (handler -> service -> repo) resolves across all 6 languages with multi-file snippets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("redline-xfile-6-")?
+        let ok: Option<()> = try run_cross_file_six_languages_suite(tmp.path())
+        tmp.close()?
+        assert ok.is_some()
+    }
+}
+
+priv fn run_diamond_and_recursion_suite(root: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/src")?
+    // Mutually recursive pair `ping.ts` <-> `pong.ts` + diamond `short.ts` (1 hop) vs `long1.ts -> long2.ts` (2 hops) -> `sink.ts`
+    std.sys.write_text("$root/src/sink.ts", """
+export function execSink(db: any, q: string) {
+  return db.query(q);
+}
+""")?
+    std.sys.write_text("$root/src/ping.ts", """
+import { pong } from './pong';
+import { execSink } from './sink';
+export function ping(db: any, x: string) {
+  pong(db, x);
+  return execSink(db, x);
+}
+""")?
+    std.sys.write_text("$root/src/pong.ts", """
+import { ping } from './ping';
+export function pong(db: any, y: string) {
+  return ping(db, y);
+}
+""")?
+    std.sys.write_text("$root/src/short_branch.ts", """
+import { execSink } from './sink';
+export function viaShort(db: any, s: string) {
+  return execSink(db, s);
+}
+""")?
+    std.sys.write_text("$root/src/long_mid.ts", """
+import { execSink } from './sink';
+export function viaLongLeaf(db: any, s: string) {
+  return execSink(db, s);
+}
+""")?
+    std.sys.write_text("$root/src/long_branch.ts", """
+import { viaLongLeaf } from './long_mid';
+export function viaLong(db: any, s: string) {
+  return viaLongLeaf(db, s);
+}
+""")?
+    std.sys.write_text("$root/src/diamond.ts", """
+import { viaShort } from './short_branch';
+import { viaLong } from './long_branch';
+export function diamondRouter(db: any, s: string) {
+  viaLong(db, s);
+  viaShort(db, s);
+}
+""")?
+    std.sys.write_text("$root/src/entry.ts", """
+import { ping } from './ping';
+import { diamondRouter } from './diamond';
+export function handleEntry(req: any, db: any) {
+  const id = req.query.id;
+  ping(db, id);
+  diamondRouter(db, id);
+}
+""")?
+
+    let r1 = match redline_core.app.run_scan(redline_core.app.ScanRunOptions.for_target(root)) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    let r2 = match redline_core.app.run_scan(redline_core.app.ScanRunOptions.for_target(root)) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+
+    let j1 = redline_cli.report.render_json_report(r1.report)
+    let j2 = redline_cli.report.render_json_report(r2.report)
+    assert j1 == j2
+    let sql_issues: u64 = 0
+    let saw_short = false
+    let saw_long_mid = false
+    for iss in r1.report.issues {
+        if iss.rule_id == "js/sql-injection" {
+            sql_issues += 1
+            for st in iss.taint_steps {
+                if st.file_path.ends_with("short_branch.ts") { saw_short = true }
+                if st.file_path.ends_with("long_mid.ts") { saw_long_mid = true }
+            }
+        }
+    }
+    assert sql_issues == 2
+    // Shortest-witness-path tie-breaking MUST pick `short_branch.ts` (not `long_branch.ts` -> `long_mid.ts`) for `diamondRouter`!
+    assert saw_short
+    assert !saw_long_mid
+}
+
+test "mutually recursive and diamond call graphs terminate deterministically with shortest witness path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("redline-diamond-")?
+        let ok: Option<()> = try run_diamond_and_recursion_suite(tmp.path())
+        tmp.close()?
+        assert ok.is_some()
+    }
+}
+
+priv fn run_cache_hardening_suite(root: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+} fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("$root/src")?
+    std.sys.Fs.make_dir_all("$root/pkg")?
+
+    // Two byte-identical files at different paths (`src/a.ts` vs `pkg/b.ts`) + cross-file taint + oversized file!
+    let identical_code = """
+export function sharedClone(x: number, y: number) {
+  const a = x + y * 2;
+  const b = a - x + y * 3;
+  return a + b;
+}
+"""
+    std.sys.write_text("$root/src/a.ts", identical_code)?
+    std.sys.write_text("$root/pkg/b.ts", identical_code)?
+    std.sys.write_text("$root/src/repo.ts", "export function runQ(db: any, s: string) { return db.query(s); }\n")?
+    std.sys.write_text("$root/src/handler.ts", "import { runQ } from './repo';\nexport function h(req: any, db: any) { return runQ(db, req.query.id); }\n")?
+
+    // Uncached baseline JSON & SARIF
+    let uncached_j = run_cli_args(["scan", root.clone(), "--no-isolation", "--format", "json"])
+    let uncached_s = run_cli_args(["scan", root.clone(), "--no-isolation", "--format", "sarif"])
+
+    // Cold `--cache` JSON & SARIF
+    let cold_j = run_cli_args(["scan", root.clone(), "--no-isolation", "--cache", "--format", "json"])
+    // Warm `--cache` JSON & SARIF
+    let warm_j = run_cli_args(["scan", root.clone(), "--no-isolation", "--cache", "--format", "json"])
+    let warm_s = run_cli_args(["scan", root.clone(), "--no-isolation", "--cache", "--format", "sarif"])
+
+    assert uncached_j.stdout == cold_j.stdout
+    assert cold_j.stdout == warm_j.stdout
+    assert uncached_s.stdout == warm_s.stdout
+
+    // Verify `.redline/cache/.gitignore` exists and contains `*`, and 4 distinct `.json` + 4 `.tok` files exist (no path collision between `src/a.ts` and `pkg/b.ts`!)
+    let cache_dir = "$root/.redline/cache"
+    let gi_txt = std.sys.Fs.read_text("$cache_dir/.gitignore")?
+    assert gi_txt.trim() == "*"
+
+    let entries1 = std.sys.Fs.list(cache_dir)?
+    let json_count1: u64 = 0
+    let tok_count1: u64 = 0
+    for e in entries1 {
+        if e.name.ends_with(".json") { json_count1 += 1 }
+        if e.name.ends_with(".tok") { tok_count1 += 1 }
+    }
+    assert json_count1 == 4
+    assert tok_count1 == 4
+
+    // Add an oversized incomplete file (`max_file_bytes = 2048`) -> MUST NOT be stored in cache!
+    std.sys.write_text("$root/redline.toml", "[scan]\nmax_file_bytes = 2048\n")?
+    let big = std.bytes.Bytes.with_capacity(2600)
+    for _ in 0..2600u64 { big.push_byte(' ') }
+    std.sys.write_text("$root/src/oversized.ts", big.to_str() ?? "")?
+    let partial_res = run_cli_args(["scan", root.clone(), "--no-isolation", "--cache", "--format", "json"])
+    assert partial_res.stdout.contains("\"incomplete_files\": 1")
+    let entries2 = std.sys.Fs.list(cache_dir)?
+    let json_count2: u64 = 0
+    for e in entries2 {
+        if e.name.ends_with(".json") { json_count2 += 1 }
+    }
+    // Still only 4 cached clean files (`oversized.ts` excluded + previous config's 4 entries pruned!)
+    assert json_count2 == 4
+
+    // Custom TOML rule edit invalidates cache and emits the new custom rule finding!
+    std.sys.Fs.remove("$root/src/oversized.ts")?
+    std.sys.write_text("$root/rules.toml", """
+[[rules]]
+id = "acme/no-shared-clone"
+lang = "ts"
+severity = "minor"
+category = "code_smell"
+message = "sharedClone flagged by custom rule"
+regex = "sharedClone"
+""")?
+    let rule_res = run_cli_args(["scan", root.clone(), "--no-isolation", "--cache", "--rules", "$root/rules.toml", "--format", "json"])
+    assert rule_res.stdout.contains("acme/no-shared-clone")
+
+    // Delete `pkg/b.ts` -> post-scan pruning reduces cache entries from 4 to 3!
+    std.sys.Fs.remove("$root/pkg/b.ts")?
+    let _ = run_cli_args(["scan", root.clone(), "--no-isolation", "--cache", "--rules", "$root/rules.toml", "--format", "json"])
+    let entries3 = std.sys.Fs.list(cache_dir)?
+    let json_count3: u64 = 0
+    for e in entries3 {
+        if e.name.ends_with(".json") { json_count3 += 1 }
+    }
+    assert json_count3 == 3
+}
+
+test "content-addressed scan cache preserves cold/warm byte-identity, prevents path collisions, excludes incomplete files, and prunes stale entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("redline-cache-")?
+        let ok: Option<()> = try run_cache_hardening_suite(tmp.path())
+        tmp.close()?
+        assert ok.is_some()
+    }
+}
+
+priv fn run_worker_pool_isolation_suite(root: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+} fails { std.sys.IoError } {
+    // 1. Unit-verify `0xFFFF_FFFF` frame header rejection in O(1) memory before allocation
+    let bogus_hdr: [u8; 12] = ['R', 'L', 'W', '1', 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]
+    let hdr_res = redline_cli.worker.decode_worker_frame_header(bogus_hdr)
+    assert hdr_res.is_err()
+
+    let bad_magic: [u8; 12] = ['B', 'A', 'D', '!', 1, 0, 0, 0, 10, 0, 0, 0]
+    assert redline_cli.worker.decode_worker_frame_header(bad_magic).is_err()
+
+    // 2. `--sandbox require` fails closed with `EXIT_ERROR` (`2`)
+    std.sys.Fs.make_dir_all("$root/src")?
+    for idx in 1..=10u64 {
+        let pad = if idx < 10 { "0$idx" } else { "$idx" }
+        std.sys.write_text("$root/src/f$pad.ts", """
+export function runFile$pad(req: any, db: any) {
+  const v = eval("1 + $idx");
+  return v;
+}
+""")?
+    }
+    let sb_req = run_cli_args(["scan", root.clone(), "--sandbox", "require"])
+    assert sb_req.code == redline_core.domain.EXIT_ERROR
+    assert sb_req.stderr.contains("--sandbox require")
+
+    // 3. Build or locate real `redline` CLI binary to test live `redline __worker` subprocess pool!
+    let bin_path = "$root/redline-bin"
+    let build_cmd = std.sys.command("blood")
+    std.sys.arg(mut build_cmd, "build")
+    std.sys.arg(mut build_cmd, "redline_cli.main")
+    std.sys.arg(mut build_cmd, "-o")
+    std.sys.arg(mut build_cmd, bin_path.clone())
+    let build_out = std.sys.Process.run_status(build_cmd)?
+    assert build_out.status == std.sys.Exit.Code(0)
+
+    // 3a. `--no-isolation` vs `--jobs 1` vs `--jobs 4` (`redline __worker`) byte-identical JSON & SARIF!
+    let cmd_inproc = std.sys.command(bin_path.clone())
+    std.sys.arg(mut cmd_inproc, "scan")
+    std.sys.arg(mut cmd_inproc, root.clone())
+    std.sys.arg(mut cmd_inproc, "--no-isolation")
+    std.sys.arg(mut cmd_inproc, "--format")
+    std.sys.arg(mut cmd_inproc, "json")
+    let out_inproc = std.sys.Process.run_status(cmd_inproc)?
+
+    let cmd_j1 = std.sys.command(bin_path.clone())
+    std.sys.arg(mut cmd_j1, "scan")
+    std.sys.arg(mut cmd_j1, root.clone())
+    std.sys.arg(mut cmd_j1, "--jobs")
+    std.sys.arg(mut cmd_j1, "1")
+    std.sys.arg(mut cmd_j1, "--format")
+    std.sys.arg(mut cmd_j1, "json")
+    let out_j1 = std.sys.Process.run_status(cmd_j1)?
+
+    let cmd_j4 = std.sys.command(bin_path.clone())
+    std.sys.arg(mut cmd_j4, "scan")
+    std.sys.arg(mut cmd_j4, root.clone())
+    std.sys.arg(mut cmd_j4, "--jobs")
+    std.sys.arg(mut cmd_j4, "4")
+    std.sys.arg(mut cmd_j4, "--format")
+    std.sys.arg(mut cmd_j4, "json")
+    let out_j4 = std.sys.Process.run_status(cmd_j4)?
+
+    assert out_inproc.stdout == out_j1.stdout
+    assert out_j1.stdout == out_j4.stdout
+    assert out_j4.stdout.contains("\"files_scanned\": 10")
+
+    // 3b. Crash injection on file #2 of 10 (`f02.ts`) with `--jobs 1`:
+    //     worker dies on `f02.ts`, parent logs warning (`worker_crashes = 1`),
+    //     respawns worker, and completes the remaining 9 files!
+    let cmd_crash = std.sys.command(bin_path.clone())
+    std.sys.arg(mut cmd_crash, "scan")
+    std.sys.arg(mut cmd_crash, root.clone())
+    std.sys.arg(mut cmd_crash, "--jobs")
+    std.sys.arg(mut cmd_crash, "1")
+    std.sys.arg(mut cmd_crash, "--format")
+    std.sys.arg(mut cmd_crash, "json")
+    cmd_crash.env = .Some([
+        "PATH=/usr/bin:/bin",
+        "REDLINE_WORKER_EXE=$bin_path",
+        "REDLINE_TEST_WORKER_FAULT_KIND=crash",
+        "REDLINE_TEST_WORKER_FAULT_ON_PATH=f02.ts",
+    ])
+    let out_crash = std.sys.Process.run_status(cmd_crash)?
+    assert out_crash.stdout.contains("\"worker_crashes\": 1")
+    assert out_crash.stdout.contains("\"incomplete_files\": 1")
+    assert out_crash.stdout.contains("\"files_scanned\": 9")
+
+    // 3c. Bogus `0xFFFF_FFFF` frame length sent by worker (`bad_frame_len`) rejected without OOM!
+    let cmd_badlen = std.sys.command(bin_path.clone())
+    std.sys.arg(mut cmd_badlen, "scan")
+    std.sys.arg(mut cmd_badlen, root.clone())
+    std.sys.arg(mut cmd_badlen, "--jobs")
+    std.sys.arg(mut cmd_badlen, "1")
+    std.sys.arg(mut cmd_badlen, "--format")
+    std.sys.arg(mut cmd_badlen, "json")
+    cmd_badlen.env = .Some([
+        "PATH=/usr/bin:/bin",
+        "REDLINE_WORKER_EXE=$bin_path",
+        "REDLINE_TEST_WORKER_FAULT_KIND=bad_frame_len",
+        "REDLINE_TEST_WORKER_FAULT_ON_PATH=f03.ts",
+    ])
+    let out_badlen = std.sys.Process.run_status(cmd_badlen)?
+    assert out_badlen.stdout.contains("MAX_WORKER_FRAME_BYTES")
+    assert out_badlen.stdout.contains("\"files_scanned\": 9")
+
+    // 3d. Repeated worker startup failure trips circuit breaker after 3 consecutive crashes (stops spawning storm!)
+    let cmd_cb = std.sys.command(bin_path.clone())
+    std.sys.arg(mut cmd_cb, "scan")
+    std.sys.arg(mut cmd_cb, root.clone())
+    std.sys.arg(mut cmd_cb, "--jobs")
+    std.sys.arg(mut cmd_cb, "1")
+    std.sys.arg(mut cmd_cb, "--format")
+    std.sys.arg(mut cmd_cb, "json")
+    cmd_cb.env = .Some([
+        "PATH=/usr/bin:/bin",
+        "REDLINE_WORKER_EXE=$bin_path",
+        "REDLINE_TEST_WORKER_FAULT_KIND=startup_fail",
+    ])
+    let out_cb = std.sys.Process.run_status(cmd_cb)?
+    assert out_cb.status == std.sys.Exit.Code(0)
+    assert out_cb.stdout.contains("\"worker_crashes\": 3")
+    assert out_cb.stdout.contains("\"incomplete_files\": 10")
+    assert out_cb.stdout.contains("circuit breaker tripped")
+}
+
+test "isolated redline __worker subprocess pool matches --no-isolation byte-for-byte and recovers from worker crashes, 0xFFFFFFFF frames, and startup storms" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("redline-workers-")?
+        let ok: Option<()> = try run_worker_pool_isolation_suite(tmp.path())
+        tmp.close()?
+        assert ok.is_some()
+    }
+}

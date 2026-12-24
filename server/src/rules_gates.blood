@@ -1,0 +1,501 @@
+/// Rule profiles, strict TOML-only custom rules, `GET /api/v1/projects/{key}/rules` sync endpoint,
+/// Quality Gate settings, GitHub repository bindings (`owner/name`), and project-scoped API tokens
+/// (`server/src/rules_gates`).
+namespace redline_server
+
+@derive(Eq, Show, std.Json)
+pub struct CustomRuleRecordDto {
+    pub id: i64
+    pub rule_id: str
+    pub lang: str
+    pub severity: str
+    pub category: str
+    pub title: str
+    pub toml_source: str
+    pub enabled: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectRulesViewDto {
+    pub project: str
+    pub split_pr_warning: str
+    pub builtin_rules: Vec<redline_core.shared.RuleMeta>
+    pub disabled_rules: Vec<str>
+    pub custom_rules: Vec<CustomRuleRecordDto>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ApiTokenViewDto {
+    pub id: i64
+    pub name: str
+    pub token_type: str
+    pub project_key: Option<str>
+    pub owner_username: str
+    pub token_prefix: str
+    pub expires_epoch: Option<i64>
+    pub revoked: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CreatedApiTokenDto {
+    pub id: i64
+    pub name: str
+    pub token_type: str
+    pub project_key: Option<str>
+    pub token_prefix: str
+    pub plaintext_token: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectSettingsViewDto {
+    pub project: str
+    pub gate_conditions: Vec<redline_core.shared.Condition>
+    pub fail_on_incomplete: bool
+    pub repository_binding: Option<str>
+    pub installation_id: Option<i64>
+    pub tokens: Vec<ApiTokenViewDto>
+}
+
+priv fn resolve_or_error_project_id(mut conn: pg.Conn, project_key: str) -> Result<i64, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    if redline_core.shared.validate_project_key(project_key) is .Err(m) {
+        return .Err((400, m))
+    }
+    let pp: [pg.Param; 1] = [pg.Param.text(project_key)]
+    match try conn.query("SELECT id FROM projects WHERE key = $1", pp, 0, .None) {
+        .Ok(q) if !q.rows.is_empty() => .Ok(cell_i64(q, 0, 0) ?? 0)
+        _ => .Err((404, "project '$project_key' not found"))
+    }
+}
+
+/// Serves `GET /api/v1/projects/{key}/rules` for authenticated `redline scan --pull-rules`.
+pub fn get_project_rules_sync_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+) -> Result<redline_core.shared.ProjectRulesSyncResponse, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    if redline_core.shared.validate_project_key(project_key) is .Err(m) {
+        return .Err((400, m))
+    }
+    let pp: [pg.Param; 1] = [pg.Param.text(project_key)]
+    let pqr = match try conn.query("SELECT id FROM projects WHERE key = $1", pp, 0, .None) {
+        .Ok(q) => q
+        .Err(e) => return .Err((500, "project lookup failed: $e"))
+    }
+    if pqr.rows.is_empty() {
+        return .Ok(redline_core.shared.ProjectRulesSyncResponse {
+            project: project_key.clone()
+            disabled_rules: []
+            custom_rules_toml: ""
+        })
+    }
+    let pid = cell_i64(pqr, 0, 0) ?? 0
+    let idp: [pg.Param; 1] = [pg.Param.text("$pid")]
+
+    let disabled: Vec<str> = match try conn.query(
+        "SELECT disabled_rules_json::text FROM rule_profiles WHERE project_id = $1::bigint",
+        idp,
+        0,
+        .None,
+    ) {
+        .Ok(rq) if !rq.rows.is_empty() => {
+            (try std.json.decode<Vec<str>>(cell_str(rq, 0, 0) ?? "[]")).unwrap_or([])
+        }
+        _ => []
+    }
+
+    let toml_buf = std.bytes.Bytes.new()
+    if (try conn.query(
+        "SELECT toml_source FROM custom_rules WHERE project_id = $1::bigint AND enabled = true ORDER BY rule_id ASC",
+        idp,
+        0,
+        .None,
+    )) is .Ok(cq) {
+        for r in 0..cq.rows.len() {
+            if cell_str(cq, r, 0) is .Some(src) {
+                toml_buf.push_str(src)
+                toml_buf.push_byte('\n')
+            }
+        }
+    }
+
+    .Ok(redline_core.shared.ProjectRulesSyncResponse {
+        project: project_key.clone()
+        disabled_rules: disabled
+        custom_rules_toml: toml_buf.to_str() ?? ""
+    })
+}
+
+pub fn get_project_rules_view_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+) -> Result<ProjectRulesViewDto, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let pid = resolve_or_error_project_id(mut conn, project_key)?
+    let idp: [pg.Param; 1] = [pg.Param.text("$pid")]
+
+    let disabled: Vec<str> = match try conn.query(
+        "SELECT disabled_rules_json::text FROM rule_profiles WHERE project_id = $1::bigint",
+        idp,
+        0,
+        .None,
+    ) {
+        .Ok(rq) if !rq.rows.is_empty() => {
+            (try std.json.decode<Vec<str>>(cell_str(rq, 0, 0) ?? "[]")).unwrap_or([])
+        }
+        _ => []
+    }
+
+    let custom_list: Vec<CustomRuleRecordDto> = []
+    if (try conn.query(
+        "SELECT id, rule_id, lang, severity, category, title, toml_source, enabled FROM custom_rules WHERE project_id = $1::bigint ORDER BY rule_id ASC",
+        idp,
+        0,
+        .None,
+    )) is .Ok(cq) {
+        for r in 0..cq.rows.len() {
+            custom_list.push(CustomRuleRecordDto {
+                id: cell_i64(cq, r, 0) ?? 0
+                rule_id: cell_str(cq, r, 1) ?? ""
+                lang: cell_str(cq, r, 2) ?? "ts"
+                severity: cell_str(cq, r, 3) ?? "major"
+                category: cell_str(cq, r, 4) ?? "code_smell"
+                title: cell_str(cq, r, 5) ?? ""
+                toml_source: cell_str(cq, r, 6) ?? ""
+                enabled: cell_bool(cq, r, 7)
+            })
+        }
+    }
+
+    let all_builtins: Vec<redline_core.shared.RuleMeta> = []
+    for r in move redline_core.domain.rules.catalog.tsjs.tsjs_builtin_catalog() { all_builtins.push(move r) }
+    for r in move redline_core.domain.rules.catalog.go.go_builtin_catalog() { all_builtins.push(move r) }
+    for r in move redline_core.domain.rules.catalog.rust.rust_builtin_catalog() { all_builtins.push(move r) }
+    for r in move redline_core.domain.rules.catalog.kotlin.kotlin_builtin_catalog() { all_builtins.push(move r) }
+    for r in move redline_core.domain.rules.catalog.dart.dart_builtin_catalog() { all_builtins.push(move r) }
+    for r in move redline_core.domain.rules.catalog.swift.swift_builtin_catalog() { all_builtins.push(move r) }
+
+    .Ok(ProjectRulesViewDto {
+        project: project_key.clone()
+        split_pr_warning: "Server rule profiles and custom TOML rules apply only when CI runs 'redline scan --pull-rules'; secretless split PR scans (redline-scan-pr.yml) evaluate repository-committed rules only."
+        builtin_rules: all_builtins
+        disabled_rules: disabled
+        custom_rules: custom_list
+    })
+}
+
+pub fn update_rule_profile_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+    disabled_rules: [str],
+) -> Result<(), (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let pid = resolve_or_error_project_id(mut conn, project_key)?
+    let vec_copy: Vec<str> = []
+    for r in disabled_rules { vec_copy.push(r.clone()) }
+    let p: [pg.Param; 2] = [pg.Param.text("$pid"), pg.Param.text(std.json.encode(vec_copy))]
+    if (try conn.exec(
+        """
+INSERT INTO rule_profiles (project_id, disabled_rules_json, updated_at)
+VALUES ($1::bigint, $2::jsonb, now())
+ON CONFLICT (project_id) DO UPDATE SET
+  disabled_rules_json = EXCLUDED.disabled_rules_json,
+  updated_at = now()
+""",
+        p,
+        0,
+        .None,
+    )).is_err() {
+        return .Err((500, "failed updating rule profile"))
+    }
+    .Ok(())
+}
+
+/// Validates custom TOML rule source with `parse_declarative_rules_toml` (TOML 1.0 only, rejecting
+/// duplicate keys, depth >64, reserved prefixes, and backtracking regexes) and stores each rule.
+pub fn upsert_custom_toml_rules_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+    toml_source: str,
+) -> Result<Vec<CustomRuleRecordDto>, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let pid = resolve_or_error_project_id(mut conn, project_key)?
+    let compiled = match try redline_core.domain.rules.parse_declarative_rules_toml(toml_source) {
+        .Ok(rules) => rules
+        .Err(err) => return .Err((400, "invalid custom TOML rules: $err"))
+    }
+    if compiled.is_empty() {
+        return .Err((400, "TOML document contained zero [[rules]] entries"))
+    }
+
+    for r in compiled {
+        let p: [pg.Param; 7] = [
+            pg.Param.text("$pid"),
+            pg.Param.text(r.meta.id),
+            pg.Param.text(r.meta.lang.slug()),
+            pg.Param.text(r.meta.severity.as_str()),
+            pg.Param.text(r.meta.category.as_str()),
+            pg.Param.text(r.meta.title),
+            pg.Param.text(toml_source),
+        ]
+        if (try conn.exec(
+            """
+INSERT INTO custom_rules (project_id, rule_id, lang, severity, category, title, toml_source, enabled)
+VALUES ($1::bigint, $2, $3, $4, $5, $6, $7, true)
+ON CONFLICT (project_id, rule_id) DO UPDATE SET
+  lang = EXCLUDED.lang,
+  severity = EXCLUDED.severity,
+  category = EXCLUDED.category,
+  title = EXCLUDED.title,
+  toml_source = EXCLUDED.toml_source,
+  enabled = true
+""",
+            p,
+            0,
+            .None,
+        )).is_err() {
+            return .Err((500, "failed persisting custom rule '${r.meta.id}'"))
+        }
+    }
+
+    let view_dto = get_project_rules_view_pg(mut conn, project_key)?
+    .Ok(view_dto.custom_rules)
+}
+
+pub fn get_project_settings_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+) -> Result<ProjectSettingsViewDto, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let pid = resolve_or_error_project_id(mut conn, project_key)?
+    let idp: [pg.Param; 1] = [pg.Param.text("$pid")]
+
+    let (conds, fail_inc): (Vec<redline_core.shared.Condition>, bool) = match try conn.query(
+        "SELECT conditions_json::text, fail_on_incomplete FROM quality_gates WHERE project_id = $1::bigint",
+        idp,
+        0,
+        .None,
+    ) {
+        .Ok(gq) if !gq.rows.is_empty() => {
+            let c = match try std.json.decode<Vec<redline_core.shared.Condition>>(cell_str(gq, 0, 0) ?? "[]") {
+                .Ok(cs) => cs
+                .Err(_) => redline_core.domain.ScanConfig.default_config().gate_conditions
+            }
+            (c, cell_bool(gq, 0, 1))
+        }
+        _ => (redline_core.domain.ScanConfig.default_config().gate_conditions, false)
+    }
+
+    let (repo_opt, inst_opt): (Option<str>, Option<i64>) = match try conn.query(
+        "SELECT repository, installation_id FROM github_repo_bindings WHERE project_id = $1::bigint",
+        idp,
+        0,
+        .None,
+    ) {
+        .Ok(bq) if !bq.rows.is_empty() => (cell_str(bq, 0, 0), cell_i64(bq, 0, 1))
+        _ => (.None, .None)
+    }
+
+    let tp: [pg.Param; 1] = [pg.Param.text(project_key)]
+    let tokens: Vec<ApiTokenViewDto> = []
+    if (try conn.query(
+        """
+SELECT id, name, token_type, project_key, owner_username, token_prefix, expires_epoch, (revoked_at IS NOT NULL)
+FROM api_tokens
+WHERE project_key = $1 OR project_key IS NULL
+ORDER BY id DESC
+""",
+        tp,
+        0,
+        .None,
+    )) is .Ok(tqr) {
+        for r in 0..tqr.rows.len() {
+            tokens.push(ApiTokenViewDto {
+                id: cell_i64(tqr, r, 0) ?? 0
+                name: cell_str(tqr, r, 1) ?? ""
+                token_type: cell_str(tqr, r, 2) ?? "project_analysis"
+                project_key: cell_str(tqr, r, 3)
+                owner_username: cell_str(tqr, r, 4) ?? ""
+                token_prefix: cell_str(tqr, r, 5) ?? ""
+                expires_epoch: cell_i64(tqr, r, 6)
+                revoked: cell_bool(tqr, r, 7)
+            })
+        }
+    }
+
+    .Ok(ProjectSettingsViewDto {
+        project: project_key.clone()
+        gate_conditions: conds
+        fail_on_incomplete: fail_inc
+        repository_binding: repo_opt
+        installation_id: inst_opt
+        tokens
+    })
+}
+
+pub fn update_quality_gate_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+    conditions: [redline_core.shared.Condition],
+    fail_on_incomplete: bool,
+) -> Result<(), (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let pid = resolve_or_error_project_id(mut conn, project_key)?
+    let cvec: Vec<redline_core.shared.Condition> = []
+    for c in conditions { cvec.push(c) }
+    let p: [pg.Param; 3] = [
+        pg.Param.text("$pid"),
+        pg.Param.text(std.json.encode(cvec)),
+        pg.Param.text(pg.encode_bool(fail_on_incomplete)),
+    ]
+    if (try conn.exec(
+        """
+INSERT INTO quality_gates (project_id, conditions_json, fail_on_incomplete, updated_at)
+VALUES ($1::bigint, $2::jsonb, $3::boolean, now())
+ON CONFLICT (project_id) DO UPDATE SET
+  conditions_json = EXCLUDED.conditions_json,
+  fail_on_incomplete = EXCLUDED.fail_on_incomplete,
+  updated_at = now()
+""",
+        p,
+        0,
+        .None,
+    )).is_err() {
+        return .Err((500, "failed updating quality gate"))
+    }
+    .Ok(())
+}
+
+pub fn bind_github_repository_pg(
+    mut conn: pg.Conn,
+    project_key: str,
+    raw_repository: str,
+    installation_id: Option<i64>,
+    actor: str,
+) -> Result<str, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let pid = resolve_or_error_project_id(mut conn, project_key)?
+    let norm_repo = match redline_core.shared.validate_repo_slug(raw_repository) {
+        .Ok(r) => r
+        .Err(m) => return .Err((400, m))
+    }
+    let inst_p: pg.Param = match installation_id {
+        .Some(id) if id > 0 => pg.Param.text("$id")
+        _ => pg.Param.null()
+    }
+    let p: [pg.Param; 4] = [
+        pg.Param.text("$pid"),
+        pg.Param.text(norm_repo),
+        inst_p,
+        pg.Param.text(actor),
+    ]
+    if (try conn.exec(
+        """
+INSERT INTO github_repo_bindings (project_id, repository, installation_id, updated_by, updated_at)
+VALUES ($1::bigint, $2, $3::bigint, $4, now())
+ON CONFLICT (project_id) DO UPDATE SET
+  repository = EXCLUDED.repository,
+  installation_id = EXCLUDED.installation_id,
+  updated_by = EXCLUDED.updated_by,
+  updated_at = now()
+""",
+        p,
+        0,
+        .None,
+    )).is_err() {
+        return .Err((500, "failed saving GitHub repository binding"))
+    }
+    .Ok(norm_repo)
+}
+
+pub fn create_api_token_pg(
+    mut conn: pg.Conn,
+    name: str,
+    token_type: str,
+    project_key_opt: Option<str>,
+    expires_days_opt: Option<i64>,
+    owner_username: str,
+    now_epoch: i64,
+) -> Result<CreatedApiTokenDto, (u16, str)> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let clean_name = name.trim()
+    if clean_name.is_empty() || clean_name.len() > 100 {
+        return .Err((400, "token name must be 1..=100 characters"))
+    }
+    if token_type != "project_analysis" && token_type != "user" && token_type != "global_analysis" {
+        return .Err((400, "invalid token_type '$token_type'"))
+    }
+    if token_type == "project_analysis" {
+        let .Some(pk) = project_key_opt else {
+            return .Err((400, "project_analysis token requires project_key"))
+        }
+        if redline_core.shared.validate_project_key(pk) is .Err(m) {
+            return .Err((400, m))
+        }
+    }
+
+    let rand_bytes = match try std.sys.Random.bytes(32) {
+        .Ok(b) => b
+        .Err(_) => return .Err((500, "CSPRNG failed"))
+    }
+    let prefix_tag: str = if token_type == "user" {
+        "rlu_"
+    } else if token_type == "global_analysis" {
+        "rla_"
+    } else {
+        "rlp_"
+    }
+    let raw_hex = std.enc.hex_str(rand_bytes.view_of())
+    let plaintext = "$prefix_tag$raw_hex"
+    let short_prefix_v: view str = plaintext[0..12]
+    let short_prefix = short_prefix_v.to_owned()
+    let sha = redline_core.shared.sha256_hex(plaintext)
+
+    let pkey_p: pg.Param = match project_key_opt {
+        .Some(pk) if !pk.is_empty() => pg.Param.text(pk)
+        _ => pg.Param.null()
+    }
+    let exp_p: pg.Param = match expires_days_opt {
+        .Some(days) if days > 0 => pg.Param.text("${now_epoch + days * 86_400}")
+        _ => pg.Param.null()
+    }
+    let params: [pg.Param; 7] = [
+        pg.Param.text(clean_name),
+        pg.Param.text(token_type),
+        pkey_p,
+        pg.Param.text(owner_username),
+        pg.Param.text(short_prefix),
+        pg.Param.text(sha),
+        exp_p,
+    ]
+    let qr = match try conn.query(
+        """
+INSERT INTO api_tokens (name, token_type, project_key, owner_username, token_prefix, token_sha256, expires_epoch)
+VALUES ($1, $2, $3, $4, $5, $6, $7::bigint)
+RETURNING id
+""",
+        params,
+        0,
+        .None,
+    ) {
+        .Ok(q) if !q.rows.is_empty() => q
+        _ => return .Err((500, "failed creating API token"))
+    }
+    let tid = cell_i64(qr, 0, 0) ?? 0
+    .Ok(CreatedApiTokenDto {
+        id: tid
+        name: clean_name
+        token_type: token_type.clone()
+        project_key: project_key_opt.clone()
+        token_prefix: short_prefix
+        plaintext_token: plaintext
+    })
+}
+
+pub fn revoke_api_token_pg(
+    mut conn: pg.Conn,
+    token_id: i64,
+    actor: str,
+) -> Result<(), (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let p: [pg.Param; 2] = [pg.Param.text(actor), pg.Param.text("$token_id")]
+    if (try conn.exec(
+        "UPDATE api_tokens SET revoked_at = now(), revoked_by = $1 WHERE id = $2::bigint AND revoked_at IS NULL",
+        p,
+        0,
+        .None,
+    )).is_err() {
+        return .Err((500, "failed revoking API token"))
+    }
+    .Ok(())
+}

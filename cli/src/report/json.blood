@@ -1,0 +1,10 @@
+/// Deterministic canonical JSON report renderer (`report/json`).
+namespace redline_cli.report
+
+pub fn render_json_report(report: redline_core.shared.Report) -> str {
+    let copy_rep = report.clone()
+    copy_rep.canonicalize()
+    let raw = std.json.encode(copy_rep)
+    let pretty = (try std.json.format_pretty(raw)).unwrap_or(raw)
+    "$pretty\n"
+}

@@ -1,0 +1,194 @@
+/// `redline-server` entry point (`serve` & `advisories import <FILE.zip>`).
+/// - `serve`: applies SQL migrations under `pg_advisory_lock`, bootstraps initial admin if zero
+///   users exist, serves `RedlineApiApp`, runs periodic background jobs (decoration retry, 30-day
+///   PR purge, session/throttle cleanup), and drains cleanly on `SIGINT` / `SIGTERM`.
+/// - `advisories import <FILE.zip>`: validates OSV `.zip` archive safely (zip-slip ban, entry/size/ratio
+///   caps) and upserts advisories into PostgreSQL when `DATABASE_URL` is configured.
+namespace redline_server
+
+pub fn server_usage() -> str {
+    """
+redline-server — self-hosted Redline API & GitHub App bot server
+
+Usage:
+  redline-server serve [--port PORT]
+  redline-server advisories import <FILE.zip>
+  redline-server --version
+  redline-server --help
+"""
+}
+
+priv fn parse_cli_port(args: [str]) -> u16 {
+    let idx: u64 = 1
+    while idx + 1 < args.len() {
+        if args[idx] == "--port" {
+            let parsed: Option<u64> = try { std.num.parse_u64(args[idx + 1])? }
+            if parsed is .Some(p) && p >= 1 && p <= 65535 {
+                return p.to_u16()
+            }
+        }
+        idx += 1
+    }
+    0
+}
+
+priv fn run_serve(cli_port: u16) -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals,
+        std.sys.Stdio,
+    } {
+    let cfg = match load_server_config(cli_port) {
+        .Ok(c) => c
+        .Err(m) => {
+            std.sys.Stdio.eprintln("redline-server config error: $m")
+            return 2
+        }
+    }
+
+    if !cfg.database_url.is_empty() {
+        match open_pg_conn(cfg.database_url) {
+            .Ok(conn) => {
+                if run_migrations(mut conn, cfg.migrations_dir) is .Err(m) {
+                    conn.close()
+                    std.sys.Stdio.eprintln("redline-server migration error: $m")
+                    return 2
+                }
+                if maybe_bootstrap_admin(mut conn, cfg) is .Err(m) {
+                    conn.close()
+                    std.sys.Stdio.eprintln("redline-server bootstrap admin error: $m")
+                    return 2
+                }
+                conn.close()
+            }
+            .Err(m) => {
+                std.sys.Stdio.eprintln("redline-server warning: DB unavailable at startup ($m); /readyz will report 503")
+            }
+        }
+    }
+
+    let db_url_opt: Option<str> = if cfg.database_url.is_empty() { .None } else { .Some(cfg.database_url.clone()) }
+    let port = cfg.listen_port
+    let job_cfg = cfg.clone()
+    let token_cache = InstallationTokenCache.new(128)
+    let last_maint_epoch: i64 = 0
+
+    let res: Option<()> = try {
+        provide {
+            ReadinessProbe.PostgresLive(move db_url_opt),
+            WallClock.Live,
+            RedlineApiApp(move cfg),
+        } {
+            let listener = http.listen_on(http.ANY_ADDR, port)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer { signals.close() ?? () }
+            std.sys.Stdio.eprintln("redline-server listening on 0.0.0.0:$port")
+            let opts = http.ServeOptions {
+                addr: http.ANY_ADDR
+                config: http.Config { max_body: 20_971_520 }
+                max_conns: 0
+                tick_ms: .Some(15_000)
+                drain_ms: 10_000
+            }
+            http.serve_on_signals(listener, signals, opts, { _ =>
+                let now_epoch = std.sys.Clock.wall().ns / 1_000_000_000
+                if !job_cfg.database_url.is_empty() && now_epoch - last_maint_epoch >= 15 {
+                    last_maint_epoch = now_epoch
+                    if open_pg_conn(job_cfg.database_url) is .Ok(jconn) {
+                        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                            let _ = run_all_maintenance_jobs_pg(mut jconn, job_cfg, mut token_cache, now_epoch)
+                        }
+                        jconn.close()
+                    }
+                }
+                .Continue
+            })?
+        }
+    }
+    if res.is_some() { 0 } else { 2 }
+}
+
+priv fn run_advisories_import(zip_path: str) -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
+    } {
+    let raw_bytes = match try std.sys.Fs.read_regular_bounded_nofollow(zip_path, MAX_OSV_ARCHIVE_BYTES) {
+        .Ok(b) => std.bytes.Bytes.into_vec(move b)
+        .Err(_) => {
+            std.sys.Stdio.eprintln("redline-server: failed reading '$zip_path' (missing, symlink, or >128 MiB)")
+            return 2
+        }
+    }
+
+    let parsed = match parse_advisory_zip_bytes(raw_bytes.view_of()) {
+        .Ok(items) => items
+        .Err(m) => {
+            std.sys.Stdio.eprintln("redline-server: invalid OSV archive '$zip_path': $m")
+            return 2
+        }
+    }
+
+    if resolve_database_url() is .Some(db_url) && !db_url.is_empty() {
+        let cfg = match load_server_config(0) {
+            .Ok(c) => c
+            .Err(m) => {
+                std.sys.Stdio.eprintln("redline-server: $m")
+                return 2
+            }
+        }
+        let conn = match open_pg_conn(db_url) {
+            .Ok(c) => c
+            .Err(m) => {
+                std.sys.Stdio.eprintln("redline-server: $m")
+                return 2
+            }
+        }
+        if run_migrations(mut conn, cfg.migrations_dir) is .Err(m) {
+            conn.close()
+            std.sys.Stdio.eprintln("redline-server: $m")
+            return 2
+        }
+        let res = store_advisories_pg(mut conn, zip_path, parsed.view_of())
+        conn.close()
+        return match res {
+            .Ok(n) => {
+                let _ = std.sys.Stdio.write_out("imported $n advisory records from $zip_path\n") ?? ()
+                0
+            }
+            .Err(m) => {
+                std.sys.Stdio.eprintln("redline-server: $m")
+                2
+            }
+        }
+    }
+
+    let _ = std.sys.Stdio.write_out("validated ${parsed.len()} advisory records from $zip_path\n") ?? ()
+    0
+}
+
+pub fn main() -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals,
+        std.sys.Stdio,
+    } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        let _ = std.sys.Stdio.write_out(server_usage()) ?? ()
+        return 0
+    }
+    if args[0] == "--version" || args[0] == "-V" || args[0] == "version" {
+        let _ = std.sys.Stdio.write_out("${redline_core.version_banner()}\n") ?? ()
+        return 0
+    }
+    if args[0] == "serve" {
+        return run_serve(parse_cli_port(args.view_of()))
+    }
+    if args[0] == "advisories" && args.len() >= 3 && args[1] == "import" {
+        return run_advisories_import(args[2])
+    }
+    std.sys.Stdio.eprintln("redline-server: unknown subcommand '${args[0]}'")
+    2
+}

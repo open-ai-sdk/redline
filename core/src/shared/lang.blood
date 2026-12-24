@@ -1,0 +1,216 @@
+/// Canonical IR node kinds and per-language `SyntaxTable` hooks (complexity, parameter arity,
+/// receiver exclusion, and duplication ignore sets) so shared passes never hardcode `match lang`.
+namespace redline_core.shared
+
+/// Language-neutral Canonical IR node kinds shared by all 6 parser families.
+/// Grammar-specific details attach to `IrArena`'s `LangExt` side-table keyed by `NodeId`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum IrKind {
+    SourceFile
+    ModuleDecl
+    ImportDecl
+    ExportDecl
+    FunctionDecl
+    MethodDecl
+    ClosureExpr
+    ClassDecl
+    StructDecl
+    InterfaceDecl
+    EnumDecl
+    TraitDecl
+    ImplBlock
+    ParamList
+    Param
+    Block
+    VarDecl
+    AssignExpr
+    IfStmt
+    ElseClause
+    SwitchStmt
+    SwitchCase
+    MatchExpr
+    MatchArm
+    ForStmt
+    WhileStmt
+    DoWhileStmt
+    LoopStmt
+    TryStmt
+    CatchClause
+    ReturnStmt
+    BreakStmt
+    ContinueStmt
+    ThrowStmt
+    BinaryExpr
+    UnaryExpr
+    TernaryExpr
+    CallExpr
+    MemberExpr
+    IndexExpr
+    Ident
+    LiteralString
+    LiteralNumber
+    LiteralBool
+    LiteralNull
+    TemplateString
+    JsxElement
+    TypeAnnotation
+    Attribute
+    Comment
+    ErrorNode
+}
+
+/// Per-language parameter counting strategy (e.g. Go `a, b, c int` attaches `arity = 3` on one
+/// grouped `Param` or counts identifier children, whereas TS/JS counts 1 per `Param` node).
+@derive(Copy, Eq, Show)
+pub enum ParamArityHook {
+    OnePerParamNode
+    RespectGroupedArity
+}
+
+/// Per-language `loop` / unconditional-loop complexity behavior (Rust `loop` adds +0 cyclomatic
+/// and +1 cognitive for Rust `loop`; standard `while`/`for` adds +1 to both).
+@derive(Copy, Eq, Show)
+pub enum LoopComplexityHook {
+    StandardBranch
+    RustUnconditionalLoop
+}
+
+/// Per-language `SyntaxTable` configuring metrics, complexity hooks, and duplication filters.
+@derive(Copy, Eq, Show)
+pub struct SyntaxTable {
+    pub lang: Lang
+    pub param_arity_hook: ParamArityHook
+    pub loop_complexity_hook: LoopComplexityHook
+    pub wildcard_arm_is_default: bool
+    pub cognitive_skips_logical_or: bool
+    pub file_cognitive_nests_closures: bool
+    pub skip_self_receiver_param: bool
+    pub default_max_parameters: u32
+    pub default_max_cognitive: u32
+}
+
+pub fn syntax_table_for(lang: Lang) -> SyntaxTable {
+    match lang {
+        .TS | .JS => SyntaxTable {
+            lang
+            param_arity_hook: .OnePerParamNode
+            loop_complexity_hook: .StandardBranch
+            wildcard_arm_is_default: true
+            cognitive_skips_logical_or: true
+            file_cognitive_nests_closures: true
+            skip_self_receiver_param: false
+            default_max_parameters: 7
+            default_max_cognitive: 15
+        }
+        .Go => SyntaxTable {
+            lang
+            param_arity_hook: .RespectGroupedArity
+            loop_complexity_hook: .StandardBranch
+            wildcard_arm_is_default: true
+            cognitive_skips_logical_or: false
+            file_cognitive_nests_closures: false
+            skip_self_receiver_param: false
+            default_max_parameters: 7
+            default_max_cognitive: 15
+        }
+        .Rust => SyntaxTable {
+            lang
+            param_arity_hook: .OnePerParamNode
+            loop_complexity_hook: .RustUnconditionalLoop
+            wildcard_arm_is_default: false
+            cognitive_skips_logical_or: false
+            file_cognitive_nests_closures: false
+            skip_self_receiver_param: true
+            default_max_parameters: 7
+            default_max_cognitive: 15
+        }
+        .Kotlin => SyntaxTable {
+            lang
+            param_arity_hook: .OnePerParamNode
+            loop_complexity_hook: .StandardBranch
+            wildcard_arm_is_default: true
+            cognitive_skips_logical_or: false
+            file_cognitive_nests_closures: false
+            skip_self_receiver_param: false
+            default_max_parameters: 7
+            default_max_cognitive: 15
+        }
+        .Dart => SyntaxTable {
+            lang
+            param_arity_hook: .OnePerParamNode
+            loop_complexity_hook: .StandardBranch
+            wildcard_arm_is_default: true
+            cognitive_skips_logical_or: false
+            file_cognitive_nests_closures: false
+            skip_self_receiver_param: false
+            default_max_parameters: 7
+            default_max_cognitive: 15
+        }
+        .Swift => SyntaxTable {
+            lang
+            param_arity_hook: .OnePerParamNode
+            loop_complexity_hook: .StandardBranch
+            wildcard_arm_is_default: true
+            cognitive_skips_logical_or: false
+            file_cognitive_nests_closures: false
+            skip_self_receiver_param: false
+            default_max_parameters: 7
+            default_max_cognitive: 15
+        }
+    }
+}
+
+pub fn SyntaxTable.is_function_node(table: SyntaxTable, kind: IrKind) -> bool {
+    let _ = table
+    kind is .FunctionDecl | .MethodDecl
+}
+
+pub fn SyntaxTable.is_dup_ignored(table: SyntaxTable, kind: IrKind) -> bool {
+    let _ = table
+    kind is .ImportDecl | .Comment
+}
+
+/// Evaluates a `Param` node's effective parameter count using the language's `ParamArityHook`
+/// (`grouped_arity` comes from `LangExt`, e.g., `3` for Go `a, b, c int`; `is_self_receiver` skips
+/// Rust `&self` / `&mut self`).
+pub fn SyntaxTable.count_param_node(
+    table: SyntaxTable,
+    grouped_arity: u32,
+    is_self_receiver: bool,
+) -> u32 {
+    if table.skip_self_receiver_param && is_self_receiver {
+        return 0
+    }
+    match table.param_arity_hook {
+        .OnePerParamNode => 1
+        .RespectGroupedArity => if grouped_arity == 0 { 1 } else { grouped_arity }
+    }
+}
+
+/// Returns `(cyclomatic_increment, cognitive_increment)` for `kind` at structural `nesting_depth`.
+pub fn SyntaxTable.complexity_delta(
+    table: SyntaxTable,
+    kind: IrKind,
+    nesting_depth: u32,
+    is_default_or_wildcard: bool,
+) -> (u32, u32) {
+    match kind {
+        .IfStmt | .ForStmt | .WhileStmt | .DoWhileStmt | .CatchClause | .TernaryExpr => {
+            (1, 1 + nesting_depth)
+        }
+        .ElseClause => (0, 1)
+        .LoopStmt => match table.loop_complexity_hook {
+            .StandardBranch => (1, 1 + nesting_depth)
+            .RustUnconditionalLoop => (0, 1 + nesting_depth)
+        }
+        .SwitchStmt | .MatchExpr => (0, 1 + nesting_depth)
+        .SwitchCase | .MatchArm => {
+            if is_default_or_wildcard && table.wildcard_arm_is_default {
+                (0, 0)
+            } else {
+                (1, 0)
+            }
+        }
+        _ => (0, 0)
+    }
+}

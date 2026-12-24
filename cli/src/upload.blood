@@ -1,0 +1,229 @@
+/// CLI upload & rule-sync client (`cli/src/upload`):
+/// - `save_upload_gzip`: writes secretless gzipped `UploadPayload` JSON for `--save-upload`.
+/// - `prepare_saved_upload_bytes`: stream-inflates `--saved` gzip with bounded 64 MiB cap,
+///   enforces recursive `deny_unknown_fields`, and **unconditionally overwrites** `project`,
+///   `branch`, `commit`, `version`, `repository`, and `pull_request` from trusted CLI flags.
+/// - `post_upload_http`: sends `POST /api/v1/uploads` (`Authorization: Bearer <token>`,
+///   `Content-Encoding: gzip`).
+/// - `pull_project_rules_http`: sends `GET /api/v1/projects/{key}/rules` for `--pull-rules`.
+namespace redline_cli.upload
+
+pub struct SavedUploadOverrides {
+    pub project: str
+    pub branch: str
+    pub commit: str
+    pub version: Option<str>
+    pub repository: Option<str>
+    pub pull_request_number: Option<u64>
+    pub pull_request_base: Option<str>
+    pub pull_request_head: Option<str>
+    pub pull_request_head_sha: Option<str>
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    if url.ends_with("/") && url.len() > 1 {
+        let sub: view str = url[0..url.len() - 1]
+        sub.to_owned()
+    } else {
+        url.clone()
+    }
+}
+
+/// Validates and compresses an `UploadPayload` into gzipped JSON bytes (containing zero secrets).
+pub fn encode_upload_gzip(payload: redline_core.shared.UploadPayload) -> Result<Vec<u8>, str> {
+    let valid = redline_core.shared.validate_and_normalize_upload_payload(payload.clone())?
+    let json_text = std.json.encode(valid)
+    .Ok(std.compress.gzip.compress(json_text))
+}
+
+/// Writes a secretless gzipped upload payload atomically to `dest_path`.
+pub fn save_upload_gzip_file(
+    dest_path: str,
+    payload: redline_core.shared.UploadPayload,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let gz = encode_upload_gzip(payload)?
+    match try std.sys.Fs.write_atomic(dest_path, gz.view_of()) {
+        .Ok(_) => .Ok(())
+        .Err(err) => .Err("failed writing saved upload '${err.path}'")
+    }
+}
+
+/// Bounded streaming gunzip helper enforcing `MAX_UPLOAD_COMPRESSED_BYTES` (16 MiB) and
+/// `MAX_UPLOAD_UNCOMPRESSED_BYTES` (64 MiB) to stop gzip bombs before JSON parsing.
+pub fn gunzip_upload_bounded(raw_bytes: [u8]) -> Result<Vec<u8>, str> {
+    if raw_bytes.is_empty() {
+        return .Err("saved upload file is empty")
+    }
+    if raw_bytes.len() > redline_core.shared.MAX_UPLOAD_COMPRESSED_BYTES {
+        return .Err("saved upload compressed size (${raw_bytes.len()} bytes) exceeds 16 MiB limit")
+    }
+    // Accept both gzipped (`0x1f 0x8b`) and plain JSON saved files ONLY if valid gzip?
+    // Per Phase 3 contract, `--save-upload` writes gzipped JSON body; require valid gzip stream!
+    if raw_bytes.len() < 2 || raw_bytes[0] != 0x1f || raw_bytes[1] != 0x8b {
+        return .Err("saved upload file is not a valid gzip stream")
+    }
+    match try std.compress.gzip.decompress(
+        raw_bytes,
+        redline_core.shared.MAX_UPLOAD_UNCOMPRESSED_BYTES,
+    ) {
+        .Ok(inflated) => .Ok(inflated)
+        .Err(err) => .Err("failed decompressing saved upload gzip stream: $err")
+    }
+}
+
+/// Validates trusted CLI override flags, gunzips and parses `saved_gzip_bytes` with strict
+/// `deny_unknown_fields`, and **unconditionally overwrites** `project`, `branch`, `commit`,
+/// `version`, `repository`, and `pull_request` so untrusted fork artifacts cannot spoof target metadata.
+pub fn prepare_saved_upload_bytes(
+    saved_gzip_bytes: [u8],
+    overrides: SavedUploadOverrides,
+) -> Result<(redline_core.shared.UploadPayload, Vec<u8>), str> {
+    if overrides.project.trim().is_empty() {
+        return .Err("upload --saved requires explicit --project <key>")
+    }
+    if overrides.branch.trim().is_empty() {
+        return .Err("upload --saved requires explicit --branch <name>")
+    }
+    if overrides.commit.trim().is_empty() {
+        return .Err("upload --saved requires explicit --commit <sha>")
+    }
+
+    let has_any_pr_flag = overrides.pull_request_number.is_some()
+        || overrides.pull_request_base.is_some()
+        || overrides.pull_request_head_sha.is_some()
+
+    let pr_struct: Option<redline_core.shared.UploadPullRequest> = if has_any_pr_flag {
+        let .Some(pr_num) = overrides.pull_request_number else {
+            return .Err("upload --saved for a PR requires --pull-request <number>")
+        }
+        let .Some(pr_base) = overrides.pull_request_base else {
+            return .Err("upload --saved for a PR requires --pull-request-base <branch>")
+        }
+        let .Some(pr_head_sha) = overrides.pull_request_head_sha else {
+            return .Err("upload --saved for a PR requires --pull-request-head-sha <sha>")
+        }
+        let .Some(repo_slug) = overrides.repository else {
+            return .Err("upload --saved for a PR requires --repository <owner/name>")
+        }
+        let head_branch: str = match overrides.pull_request_head {
+            .Some(hb) => hb.clone()
+            .None => overrides.branch.clone()
+        }
+        .Some(redline_core.shared.UploadPullRequest {
+            number: pr_num
+            base: pr_base.clone()
+            head: head_branch
+            head_sha: .Some(pr_head_sha.clone())
+            repository: .Some(repo_slug.clone())
+        })
+    } else {
+        .None
+    }
+
+    let inflated = gunzip_upload_bounded(saved_gzip_bytes)?
+    let parsed = redline_core.shared.decode_upload_payload_strict(inflated.view_of())?
+
+    // Unconditionally overwrite every identity / routing field from trusted CLI flags!
+    parsed.project = overrides.project.clone()
+    parsed.branch = overrides.branch.clone()
+    parsed.commit = overrides.commit.clone()
+    parsed.version = overrides.version.clone()
+    parsed.repository = overrides.repository.clone()
+    parsed.pull_request = pr_struct
+
+    let normalized = redline_core.shared.validate_and_normalize_upload_payload(move parsed)?
+    let recompressed = std.compress.gzip.compress(std.json.encode(normalized))
+    .Ok((normalized, recompressed))
+}
+
+/// Sends a gzipped `UploadPayload` to `POST <server_url>/api/v1/uploads` using `Authorization: Bearer <token>`.
+pub fn post_upload_http(
+    server_url: str,
+    bearer_token: str,
+    move gzip_body: Vec<u8>,
+) -> Result<u16, str> needs { http.Client } {
+    if server_url.trim().is_empty() {
+        return .Err("missing --url <server-url>")
+    }
+    if bearer_token.trim().is_empty() {
+        return .Err("missing API token (pass --token or set REDLINE_TOKEN)")
+    }
+    let endpoint = "${trim_trailing_slash(server_url)}/api/v1/uploads"
+
+    let req0 = http.ClientRequest.post(endpoint)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000
+            headers_ms: 15_000
+            total_ms: 30_000
+            idle_ms: 10_000
+        })
+        .with_max_response_bytes(65_536)
+
+    let req1 = match try req0.with_bearer(bearer_token) {
+        .Ok(r) => r
+        .Err(_) => return .Err("API token contains invalid HTTP header bytes")
+    }
+    let req2 = match try req1.with_header("Content-Type", "application/json") {
+        .Ok(r) => r
+        .Err(_) => return .Err("failed setting Content-Type header")
+    }
+    let req3 = match try req2.with_header("Content-Encoding", "gzip") {
+        .Ok(r) => r
+        .Err(_) => return .Err("failed setting Content-Encoding header")
+    }
+    let req4 = match try req3.with_header("User-Agent", "redline-cli/${redline_core.REDLINE_VERSION}") {
+        .Ok(r) => r
+        .Err(_) => return .Err("failed setting User-Agent header")
+    }
+    let final_req = req4.with_bytes_body(move gzip_body)
+
+    let resp = match try http.Client.execute(final_req) {
+        .Ok(r) => r
+        .Err(err) => return .Err("HTTP upload failed: ${err.describe()}")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let body_txt = (std.text.from_utf8(resp.body) ?? "").trim()
+        return .Err("server rejected upload (HTTP ${resp.status}): $body_txt")
+    }
+    .Ok(resp.status)
+}
+
+/// Fetches active server rule profile & custom TOML rules via `GET <server_url>/api/v1/projects/<project>/rules`.
+pub fn pull_project_rules_http(
+    server_url: str,
+    project_key: str,
+    bearer_token: str,
+) -> Result<redline_core.shared.ProjectRulesSyncResponse, str> needs { http.Client } {
+    redline_core.shared.validate_project_key(project_key)?
+    if server_url.trim().is_empty() {
+        return .Err("--pull-rules requires --url <server-url>")
+    }
+    if bearer_token.trim().is_empty() {
+        return .Err("--pull-rules requires an API token (--token or REDLINE_TOKEN)")
+    }
+    let endpoint = "${trim_trailing_slash(server_url)}/api/v1/projects/$project_key/rules"
+    let req0 = http.ClientRequest.get(endpoint)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000
+            headers_ms: 10_000
+            total_ms: 15_000
+            idle_ms: 5_000
+        })
+        .with_max_response_bytes(1_048_576)
+    let req1 = match try req0.with_bearer(bearer_token) {
+        .Ok(r) => r
+        .Err(_) => return .Err("API token contains invalid HTTP header bytes")
+    }
+    let resp = match try http.Client.execute(req1) {
+        .Ok(r) => r
+        .Err(err) => return .Err("HTTP --pull-rules failed: ${err.describe()}")
+    }
+    if resp.status != 200 {
+        let body_txt = (std.text.from_utf8(resp.body) ?? "").trim()
+        return .Err("server rejected --pull-rules (HTTP ${resp.status}): $body_txt")
+    }
+    match try std.json.decode_bytes<redline_core.shared.ProjectRulesSyncResponse>(resp.body.view_of()) {
+        .Ok(sync_dto) => .Ok(sync_dto)
+        .Err(b) => .Err("invalid JSON from /rules endpoint: ${b.format_in(resp.body.view_of())}")
+    }
+}

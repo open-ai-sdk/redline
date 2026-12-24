@@ -1,0 +1,116 @@
+/// Phase 1 spike: TOML 1.0 strict config/rule parsing (`pkg/toml`), DTD-disabled bounded XML
+/// token scanning (`pkg/xml`), linear-time non-backtracking regex (`pkg/regex`), and monotonic
+/// clock precision (`std.sys.Clock`).
+namespace redline_spikes
+
+test "toml strict v1_0 parses rules and rejects duplicate keys and deep nesting" {
+    let valid = """
+[scan]
+max_file_bytes = 1048576
+exclude = ["node_modules", "dist"]
+
+[[rules]]
+id = "custom/no-eval"
+lang = "ts"
+severity = "critical"
+pattern = "eval($$X)"
+"""
+    let doc = toml.parse_with(valid, .V1_0)?
+    let scan = doc.get_table("scan") ?? fail std.NotFound {}
+    assert (scan.get_int("max_file_bytes") ?? 0) == 1048576
+    let rules = doc.get_array("rules") ?? fail std.NotFound {}
+    assert rules.len() == 1
+
+    // Duplicate keys must fail closed.
+    let dup = "id = 'a'\nid = 'b'\n"
+    let dup_res = try toml.check_with(dup, .V1_0)
+    assert dup_res.is_err()
+
+    // Container nesting > 64 must fail closed.
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("x = ")
+    for _ in 0..70u64 { deep.push_byte('[') }
+    deep.push_byte('1')
+    for _ in 0..70u64 { deep.push_byte(']') }
+    deep.push_byte('\n')
+    let deep_res = try toml.check_bytes_with(deep.view_of(), .V1_0)
+    assert deep_res.is_err()
+}
+
+test "xml scanner ignores DOCTYPE/XXE external entities and enforces buffer caps" {
+    let xxe_xml = """
+<?xml version="1.0"?>
+<!DOCTYPE coverage [
+  <!ENTITY xxe SYSTEM "file:///etc/passwd">
+]>
+<coverage line-rate="0.85"><file name="src/app.ts">&xxe;&lt;ok&gt;</file></coverage>
+"""
+    let scanner = xml.Scanner.new()
+    scanner.push(xxe_xml)
+    scanner.finish()
+
+    let saw_doctype = false
+    let saw_rate = false
+    let decoded_body: str = ""
+    loop {
+        match scanner.next()? {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .Declaration => { saw_doctype = true }
+                    .StartTag => {
+                        if token.named(buf, "coverage") {
+                            if token.attr(buf, "line-rate") is .Some(a) {
+                                assert a.value(buf) == "0.85"
+                                saw_rate = true
+                            }
+                        }
+                    }
+                    .Text => {
+                        let chunk = xml.decode(token.content(buf))
+                        if chunk.contains("&xxe;") {
+                            decoded_body = chunk
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    assert saw_doctype
+    assert saw_rate
+    // External entity `&xxe;` is NEVER resolved or expanded; `<ok>` decodes normally.
+    assert decoded_body == "&xxe;<ok>"
+
+    // Enforce bounded unread buffer size via `try_push`.
+    let capped = xml.Scanner.with_options(xml.Options {
+        max_token_bytes: 64
+        max_buffer_bytes: 128
+        reject_duplicate_attrs: true
+    })
+    let huge = Vec.filled<u8>(512, 'a')
+    let push_res = try capped.try_push(huge.view_of())
+    assert push_res.is_err()
+}
+
+test "pkg/regex default engine evaluates pathological pattern in linear time without backtracking" {
+    let m = regex.Matcher.compile("^(a|aa)+$", regex.CompileOptions {})?
+    let a64 = std.bytes.Bytes.with_capacity(65)
+    for _ in 0..64u64 { a64.push_byte('a') }
+    assert regex.is_match_bytes(m, a64.view_of())
+    a64.push_byte('b')
+    assert !regex.is_match_bytes(m, a64.view_of())
+}
+
+test "monotonic clock is deterministic under Clock.Fixed and non-decreasing under Clock.Live" {
+    provide { std.sys.Clock.Fixed } {
+        assert std.sys.Clock.now() == 0
+    }
+    provide { std.sys.Clock.Live } {
+        let t0 = std.sys.Clock.now()
+        let t1 = std.sys.Clock.now()
+        assert t0 > 0
+        assert t1 >= t0
+    }
+}

@@ -1,0 +1,670 @@
+/// HTTP API Router & Fail-Closed Auth/CSRF/RBAC Middleware (`server/src/api`):
+/// - Public unauthenticated routes: `GET /healthz`, `GET /readyz`, `POST /api/v1/auth/login` ONLY.
+/// - Every other read & write requires an authenticated `AuthPrincipal` (`401` otherwise).
+/// - Every state-changing browser-session mutation requires constant-time `X-Redline-CSRF` +
+///   `Origin` match (`403` otherwise).
+/// - `POST /api/v1/uploads` authenticates **BEFORE** reading/decompressing the gzipped body!
+namespace redline_server
+
+@derive(std.Json, Eq, Show)
+pub struct HealthPayload {
+    pub status: str
+    pub version: str
+    pub blood_commit: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionMeDto {
+    pub username: str
+    pub role: str
+    pub csrf_token: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LoginRequestDto {
+    pub username: str
+    pub password: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateProjectRequestDto {
+    pub key: str
+    pub name: str
+    pub main_branch: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TriageIssueRequestDto {
+    pub status: str
+    pub reason: Option<str>
+    pub assignee: Option<str>
+    pub analysis_id: Option<i64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TriageIssueResponseDto {
+    pub issue_id: i64
+    pub status: str
+    pub gate_state: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DependencyReviewRequestDto {
+    pub purl: str
+    pub status: str
+    pub reason: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateRuleProfileRequestDto {
+    pub disabled_rules: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateCustomRulesRequestDto {
+    pub toml_source: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateGateRequestDto {
+    pub conditions: Vec<redline_core.shared.Condition>
+    pub fail_on_incomplete: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BindRepoRequestDto {
+    pub repository: str
+    pub installation_id: Option<i64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateTokenRequestDto {
+    pub name: str
+    pub token_type: str
+    pub project_key: Option<str>
+    pub expires_days: Option<i64>
+}
+
+/// Service abstracting wall-clock epoch seconds so tests can advance time deterministically (e.g.
+/// for login throttle backoff, session expiry, and 30-day PR retention purge).
+pub shareable service WallClock {
+    fn unix_epoch_secs() -> i64
+}
+
+pub layer WallClock.Live: WallClock needs { std.sys.Clock } {
+    fn unix_epoch_secs() -> i64 {
+        std.sys.Clock.wall().ns / 1_000_000_000
+    }
+}
+
+priv fn parse_query_map(raw_query: [u8]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let q_str = (try std.text.from_utf8_slice(raw_query)).unwrap_or("")
+    if q_str.is_empty() { return out }
+    for pair in q_str.split("&") {
+        if pair.is_empty() { continue }
+        match try pair.find("=") {
+            .Ok(eq) => {
+                let k_v: view str = pair[0..eq]
+                let v_v: view str = pair[eq + 1..pair.len()]
+                out.insert(k_v.to_owned(), url_percent_decode(v_v.to_owned()))
+            }
+            .Err(_) => {
+                out.insert(pair.clone(), "true")
+            }
+        }
+    }
+    out
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn url_percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' && i + 2 < s.len() {
+            if hex_nibble(s.byte(i + 1)) is .Some(hi) && hex_nibble(s.byte(i + 2)) is .Some(lo) {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? s
+}
+
+/// Lightweight `/healthz` + `/readyz` layer used by Phase 1 health unit tests when no DB is configured.
+pub layer ServerHttpApp: http.App needs { ReadinessProbe } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 1)?
+        b.add(.Get, "/readyz", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            1 => http.Response.json(200, HealthPayload {
+                status: "ok"
+                version: redline_core.REDLINE_VERSION
+                blood_commit: redline_core.BLOOD_TOOLCHAIN_COMMIT
+            })
+            2 => {
+                let ready = ReadinessProbe.db_ready()
+                let code: u16 = if ready { 200 } else { 503 }
+                let label: str = if ready { "ready" } else { "db_unavailable" }
+                http.Response.json(code, HealthPayload {
+                    status: label
+                    version: redline_core.REDLINE_VERSION
+                    blood_commit: redline_core.BLOOD_TOOLCHAIN_COMMIT
+                })
+            }
+            _ => http.Response.error_json(404, "not_found", "route not found")
+        }
+    }
+}
+
+/// Full PostgreSQL-backed Redline API application layer serving all Phase 4 & Phase 5 endpoints.
+pub layer RedlineApiApp(move cfg: ServerConfig): http.App
+    needs {
+        ReadinessProbe,
+        WallClock,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+    } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 1)?
+        b.add(.Get, "/readyz", 2)?
+
+        // Auth & session
+        b.add(.Post, "/api/v1/auth/login", 10)?
+        b.add(.Post, "/api/v1/auth/logout", 11)?
+        b.add(.Get, "/api/v1/auth/me", 12)?
+
+        // Upload ingest & rule sync
+        b.add(.Post, "/api/v1/uploads", 20)?
+        b.add(.Get, "/api/v1/projects/{key}/rules", 21)?
+
+        // Projects, overview, PRs, issues, dependencies
+        b.add(.Get, "/api/v1/projects", 30)?
+        b.add(.Post, "/api/v1/projects", 31)?
+        b.add(.Get, "/api/v1/projects/{key}", 32)?
+        b.add(.Get, "/api/v1/projects/{key}/pulls", 33)?
+        b.add(.Get, "/api/v1/projects/{key}/issues", 34)?
+        b.add(.Patch, "/api/v1/projects/{key}/issues/{issueId}", 35)?
+        b.add(.Get, "/api/v1/projects/{key}/dependencies", 36)?
+        b.add(.Post, "/api/v1/projects/{key}/dependencies/review", 37)?
+
+        // Rules UI, Quality Gate, Repo binding, API tokens (admin mutations)
+        b.add(.Get, "/api/v1/projects/{key}/rules-config", 40)?
+        b.add(.Put, "/api/v1/projects/{key}/rule-profile", 41)?
+        b.add(.Post, "/api/v1/projects/{key}/custom-rules", 42)?
+        b.add(.Get, "/api/v1/projects/{key}/settings", 43)?
+        b.add(.Put, "/api/v1/projects/{key}/quality-gate", 44)?
+        b.add(.Put, "/api/v1/projects/{key}/github-binding", 45)?
+        b.add(.Post, "/api/v1/tokens", 46)?
+        b.add(.Delete, "/api/v1/tokens/{tokenId}", 47)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let rid = req.route_id
+
+        if rid == 1 {
+            return http.Response.json(200, HealthPayload {
+                status: "ok"
+                version: redline_core.REDLINE_VERSION
+                blood_commit: redline_core.BLOOD_TOOLCHAIN_COMMIT
+            })
+        }
+        if rid == 2 {
+            let ready = ReadinessProbe.db_ready()
+            return http.Response.json(if ready { 200 } else { 503 }, HealthPayload {
+                status: if ready { "ready" } else { "db_unavailable" }
+                version: redline_core.REDLINE_VERSION
+                blood_commit: redline_core.BLOOD_TOOLCHAIN_COMMIT
+            })
+        }
+
+        let now_epoch = WallClock.unix_epoch_secs()
+        let conn = match open_pg_conn(cfg.database_url) {
+            .Ok(c) => c
+            .Err(m) => return http.Response.error_json(503, "db_unavailable", m)
+        }
+
+        // Public login endpoint (`POST /api/v1/auth/login`)
+        if rid == 10 {
+            let login_dto = match try std.json.decode_bytes<LoginRequestDto>(req.body_bytes()) {
+                .Ok(d) => d
+                .Err(_) => {
+                    conn.close()
+                    return http.Response.error_json(400, "bad_request", "invalid login JSON")
+                }
+            }
+            let res = login_with_password_pg(mut conn, login_dto.username, login_dto.password, now_epoch)
+            conn.close()
+            match res {
+                .Ok((200, raw_sess, csrf_tok, role)) => {
+                    let cookie_hdr = format_session_set_cookie(raw_sess, cfg.cookie_secure_tls, SESSION_TTL_SECS)
+                    let resp = http.Response.json(200, SessionMeDto {
+                        username: redline_core.shared.to_ascii_lowercase_str(login_dto.username.trim())
+                        role: role.as_str()
+                        csrf_token: csrf_tok
+                    })
+                    return resp.with_header("Set-Cookie", cookie_hdr)
+                }
+                .Ok((429, _, _, _)) => {
+                    return http.Response.error_json(429, "too_many_requests", "too many failed sign-in attempts; retry after backoff")
+                }
+                .Ok(_) => {
+                    return http.Response.error_json(401, "unauthorized", "invalid username or password")
+                }
+                .Err(m) => {
+                    return http.Response.error_json(500, "internal_error", m)
+                }
+            }
+        }
+
+        // FAIL-CLOSED AUTH GATE: every route below MUST authenticate BEFORE reading/gunzipping bodies!
+        let .Some(principal) = authenticate_request_pg(mut conn, req, cfg, now_epoch) else {
+            conn.close()
+            return http.Response.error_json(401, "unauthorized", "authentication required")
+        }
+
+        // CSRF + Origin gate on every state-changing method (`POST`, `PUT`, `PATCH`, `DELETE`)
+        let method = req.method()
+        let is_mutation = !(method is .Get | .Head | .Options)
+        if is_mutation {
+            if verify_csrf_and_origin(req, principal, cfg.public_base_url) is .Err(csrf_err) {
+                conn.close()
+                return http.Response.error_json(403, "csrf_rejected", csrf_err)
+            }
+        }
+
+        // `POST /api/v1/auth/logout`: revoke session in DB and clear cookie
+        if rid == 11 {
+            let cname = session_cookie_name(cfg.cookie_secure_tls)
+            if extract_cookie_value(req.header("cookie"), cname) is .Some(raw_s) {
+                let sh = redline_core.shared.sha256_hex(raw_s)
+                let dp: [pg.Param; 1] = [pg.Param.text(sh)]
+                let _ = (try conn.exec("DELETE FROM sessions WHERE session_sha256 = $1", dp, 0, .None)).is_ok()
+            }
+            conn.close()
+            let clear_cookie = format_session_set_cookie("", cfg.cookie_secure_tls, 0)
+            return http.Response.no_content().with_header("Set-Cookie", clear_cookie)
+        }
+
+        // `GET /api/v1/auth/me`
+        if rid == 12 {
+            conn.close()
+            if !principal.can_read_and_triage() {
+                return http.Response.error_json(403, "forbidden", "analysis-only token cannot access session profile")
+            }
+            return http.Response.json(200, SessionMeDto {
+                username: principal.username
+                role: principal.role.as_str()
+                csrf_token: principal.csrf_token
+            })
+        }
+
+        // `POST /api/v1/uploads`: auth-before-gunzip already passed above!
+        if rid == 20 {
+            let inflated = match inflate_upload_body_bounded(req.body_bytes(), req.header("content-encoding")) {
+                .Ok(bytes) => bytes
+                .Err((st_code, msg)) => {
+                    conn.close()
+                    return http.Response.error_json(st_code, "upload_rejected", msg)
+                }
+            }
+            let ing_res = ingest_upload_json_pg(mut conn, principal, inflated.view_of(), now_epoch)
+            conn.close()
+            return match ing_res {
+                .Ok(dto) => http.Response.json(201, dto)
+                .Err((st_code, msg)) => http.Response.error_json(st_code, "ingest_error", msg)
+            }
+        }
+
+        // `GET /api/v1/projects/:key/rules` (CI `--pull-rules` sync)
+        if rid == 21 {
+            let pkey = req.param(0) ?? ""
+            if !principal.can_pull_rules(pkey) {
+                conn.close()
+                return http.Response.error_json(403, "forbidden", "not authorized for project '$pkey'")
+            }
+            let res = get_project_rules_sync_pg(mut conn, pkey)
+            conn.close()
+            return match res {
+                .Ok(dto) => http.Response.json(200, dto)
+                .Err((st, m)) => http.Response.error_json(st, "rules_error", m)
+            }
+        }
+
+        // All interactive read & triage routes below forbid analysis-only tokens!
+        if !principal.can_read_and_triage() {
+            conn.close()
+            return http.Response.error_json(403, "forbidden", "analysis-only token cannot read or triage UI resources")
+        }
+
+        if rid == 30 {
+            let res = list_projects_pg(mut conn)
+            conn.close()
+            return match res {
+                .Ok(list) => http.Response.json(200, list)
+                .Err(m) => http.Response.error_json(500, "db_error", m)
+            }
+        }
+
+        if rid == 31 {
+            if !principal.can_manage_admin() {
+                conn.close()
+                return http.Response.error_json(403, "forbidden", "admin role required to create projects")
+            }
+            let dto = match try std.json.decode_bytes<CreateProjectRequestDto>(req.body_bytes()) {
+                .Ok(d) => d
+                .Err(_) => {
+                    conn.close()
+                    return http.Response.error_json(400, "bad_request", "invalid create project JSON")
+                }
+            }
+            if redline_core.shared.validate_project_key(dto.key) is .Err(m) {
+                conn.close()
+                return http.Response.error_json(400, "bad_request", m)
+            }
+            let mb = dto.main_branch ?? "main"
+            let pp: [pg.Param; 3] = [pg.Param.text(dto.key.clone()), pg.Param.text(dto.name.clone()), pg.Param.text(mb.clone())]
+            let ok = (try conn.exec(
+                "INSERT INTO projects (key, name, main_branch) VALUES ($1, $2, $3) ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, main_branch = EXCLUDED.main_branch",
+                pp,
+                0,
+                .None,
+            )).is_ok()
+            conn.close()
+            if !ok {
+                return http.Response.error_json(500, "db_error", "failed creating project")
+            }
+            return http.Response.json(201, ProjectSummaryDto {
+                id: 0
+                key: dto.key
+                name: dto.name
+                main_branch: mb
+                gate_state: "passed"
+                bugs: 0
+                vulnerabilities: 0
+                code_smells: 0
+                coverage_scaled_100: .None
+                duplicated_density_scaled_100: 0
+                incomplete_files: 0
+                last_commit: .None
+                repository_binding: .None
+            })
+        }
+
+        if rid == 32 {
+            let pkey = req.param(0) ?? ""
+            let res = get_project_overview_pg(mut conn, pkey)
+            conn.close()
+            return match res {
+                .Ok(.Some(dto)) => http.Response.json(200, dto)
+                .Ok(.None) => http.Response.error_json(404, "not_found", "project not found")
+                .Err(m) => http.Response.error_json(500, "db_error", m)
+            }
+        }
+
+        if rid == 33 {
+            let pkey = req.param(0) ?? ""
+            let res = list_project_pulls_pg(mut conn, pkey)
+            conn.close()
+            return match res {
+                .Ok(list) => http.Response.json(200, list)
+                .Err(m) => http.Response.error_json(500, "db_error", m)
+            }
+        }
+
+        if rid == 34 {
+            let pkey = req.param(0) ?? ""
+            let qmap = parse_query_map(req.query())
+            let pr_opt: Option<u64> = match qmap.lookup("pr") {
+                .Some(ps) => try { std.num.parse_u64(ps)? }
+                .None => .None
+            }
+            let filters = IssueFilterParams {
+                pr: pr_opt
+                branch: qmap.lookup("branch")
+                new_only: (qmap.lookup("newOnly") ?? "false") == "true"
+                category: qmap.lookup("type")
+                severity: qmap.lookup("severity")
+                status: qmap.lookup("status")
+                lang: qmap.lookup("lang")
+                rule: qmap.lookup("rule")
+                search: qmap.lookup("search")
+            }
+            let res = list_project_issues_pg(mut conn, pkey, filters)
+            conn.close()
+            return match res {
+                .Ok(list) => http.Response.json(200, list)
+                .Err(m) => http.Response.error_json(500, "db_error", m)
+            }
+        }
+
+        if rid == 35 {
+            let pkey = req.param(0) ?? ""
+            let iid_str = req.param(1) ?? "0"
+            let iid_opt: Option<i64> = try { std.num.parse_i64(iid_str)? }
+            let .Some(iid) = iid_opt else {
+                conn.close()
+                return http.Response.error_json(400, "bad_request", "invalid issueId")
+            }
+            let dto = match try std.json.decode_bytes<TriageIssueRequestDto>(req.body_bytes()) {
+                .Ok(d) => d
+                .Err(_) => {
+                    conn.close()
+                    return http.Response.error_json(400, "bad_request", "invalid triage JSON")
+                }
+            }
+            let res = triage_issue_pg(
+                mut conn,
+                pkey,
+                iid,
+                dto.status,
+                dto.reason,
+                dto.assignee,
+                dto.analysis_id,
+                principal.username,
+                now_epoch,
+            )
+            conn.close()
+            return match res {
+                .Ok((st_str, gate_str)) => http.Response.json(200, TriageIssueResponseDto {
+                    issue_id: iid
+                    status: st_str
+                    gate_state: gate_str
+                })
+                .Err((st, m)) => http.Response.error_json(st, "triage_error", m)
+            }
+        }
+
+        if rid == 36 {
+            let pkey = req.param(0) ?? ""
+            let res = list_project_dependencies_pg(mut conn, pkey)
+            conn.close()
+            return match res {
+                .Ok(list) => http.Response.json(200, list)
+                .Err(m) => http.Response.error_json(500, "db_error", m)
+            }
+        }
+
+        if rid == 37 {
+            let pkey = req.param(0) ?? ""
+            let dto = match try std.json.decode_bytes<DependencyReviewRequestDto>(req.body_bytes()) {
+                .Ok(d) => d
+                .Err(_) => {
+                    conn.close()
+                    return http.Response.error_json(400, "bad_request", "invalid dependency review JSON")
+                }
+            }
+            let res = review_dependency_pg(mut conn, pkey, dto.purl, dto.status, dto.reason, principal.username)
+            conn.close()
+            return match res {
+                .Ok(_) => http.Response.status_json(200)
+                .Err((st, m)) => http.Response.error_json(st, "review_error", m)
+            }
+        }
+
+        if rid == 40 {
+            let pkey = req.param(0) ?? ""
+            let res = get_project_rules_view_pg(mut conn, pkey)
+            conn.close()
+            return match res {
+                .Ok(dto) => http.Response.json(200, dto)
+                .Err((st, m)) => http.Response.error_json(st, "rules_error", m)
+            }
+        }
+
+        if rid == 43 {
+            let pkey = req.param(0) ?? ""
+            let res = get_project_settings_pg(mut conn, pkey)
+            conn.close()
+            return match res {
+                .Ok(dto) => http.Response.json(200, dto)
+                .Err((st, m)) => http.Response.error_json(st, "settings_error", m)
+            }
+        }
+
+        // ADMIN-ONLY MUTATION GATE for routes 41, 42, 44, 45, 46, 47!
+        if !principal.can_manage_admin() {
+            conn.close()
+            return http.Response.error_json(403, "forbidden", "admin role required")
+        }
+
+        if rid == 41 {
+            let pkey = req.param(0) ?? ""
+            let dto = match try std.json.decode_bytes<UpdateRuleProfileRequestDto>(req.body_bytes()) {
+                .Ok(d) => d
+                .Err(_) => {
+                    conn.close()
+                    return http.Response.error_json(400, "bad_request", "invalid rule profile JSON")
+                }
+            }
+            let res = update_rule_profile_pg(mut conn, pkey, dto.disabled_rules.view_of())
+            conn.close()
+            return match res {
+                .Ok(_) => http.Response.status_json(200)
+                .Err((st, m)) => http.Response.error_json(st, "profile_error", m)
+            }
+        }
+
+        if rid == 42 {
+            let pkey = req.param(0) ?? ""
+            let dto = match try std.json.decode_bytes<CreateCustomRulesRequestDto>(req.body_bytes()) {
+                .Ok(d) => d
+                .Err(_) => {
+                    conn.close()
+                    return http.Response.error_json(400, "bad_request", "invalid custom rules JSON")
+                }
+            }
+            let res = upsert_custom_toml_rules_pg(mut conn, pkey, dto.toml_source)
+            conn.close()
+            return match res {
+                .Ok(list) => http.Response.json(201, list)
+                .Err((st, m)) => http.Response.error_json(st, "custom_rules_error", m)
+            }
+        }
+
+        if rid == 44 {
+            let pkey = req.param(0) ?? ""
+            let dto = match try std.json.decode_bytes<UpdateGateRequestDto>(req.body_bytes()) {
+                .Ok(d) => d
+                .Err(_) => {
+                    conn.close()
+                    return http.Response.error_json(400, "bad_request", "invalid quality gate JSON")
+                }
+            }
+            let res = update_quality_gate_pg(mut conn, pkey, dto.conditions.view_of(), dto.fail_on_incomplete)
+            conn.close()
+            return match res {
+                .Ok(_) => http.Response.status_json(200)
+                .Err((st, m)) => http.Response.error_json(st, "gate_error", m)
+            }
+        }
+
+        if rid == 45 {
+            let pkey = req.param(0) ?? ""
+            let dto = match try std.json.decode_bytes<BindRepoRequestDto>(req.body_bytes()) {
+                .Ok(d) => d
+                .Err(_) => {
+                    conn.close()
+                    return http.Response.error_json(400, "bad_request", "invalid github binding JSON")
+                }
+            }
+            let res = bind_github_repository_pg(mut conn, pkey, dto.repository, dto.installation_id, principal.username)
+            conn.close()
+            return match res {
+                .Ok(norm_repo) => http.Response.json(200, BindRepoRequestDto {
+                    repository: norm_repo
+                    installation_id: dto.installation_id
+                })
+                .Err((st, m)) => http.Response.error_json(st, "binding_error", m)
+            }
+        }
+
+        if rid == 46 {
+            let dto = match try std.json.decode_bytes<CreateTokenRequestDto>(req.body_bytes()) {
+                .Ok(d) => d
+                .Err(_) => {
+                    conn.close()
+                    return http.Response.error_json(400, "bad_request", "invalid create token JSON")
+                }
+            }
+            let res = create_api_token_pg(
+                mut conn,
+                dto.name,
+                dto.token_type,
+                dto.project_key,
+                dto.expires_days,
+                principal.username,
+                now_epoch,
+            )
+            conn.close()
+            return match res {
+                .Ok(created) => http.Response.json(201, created)
+                .Err((st, m)) => http.Response.error_json(st, "token_error", m)
+            }
+        }
+
+        if rid == 47 {
+            let tid_s = req.param(0) ?? "0"
+            let tid_opt: Option<i64> = try { std.num.parse_i64(tid_s)? }
+            let .Some(tid) = tid_opt else {
+                conn.close()
+                return http.Response.error_json(400, "bad_request", "invalid tokenId")
+            }
+            let res = revoke_api_token_pg(mut conn, tid, principal.username)
+            conn.close()
+            return match res {
+                .Ok(_) => http.Response.no_content()
+                .Err((st, m)) => http.Response.error_json(st, "token_error", m)
+            }
+        }
+
+        conn.close()
+        http.Response.error_json(404, "not_found", "route not found")
+    }
+}

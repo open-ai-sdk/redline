@@ -1,0 +1,132 @@
+/// Inline (`// redline-ignore`), next-line (`// redline-ignore-next-line`), and file-level
+/// (`// redline-ignore-file`) suppression directive parser and issue filter.
+namespace redline_core.domain
+
+pub struct FileSuppressions {
+    pub suppress_all_file: bool
+    pub file_rules: Vec<str>
+    pub line_all: Map<u32, bool>
+    pub line_rules: Map<u32, Vec<str>>
+}
+
+priv fn parse_rule_list_tail(raw_tail: str) -> Vec<str> {
+    // Strip optional `-- reason` explanation after rule IDs.
+    let head: view str = match try raw_tail.find("--") {
+        .Ok(pos) => raw_tail[0..pos]
+        .Err(_) => raw_tail
+    }
+    let clean: view str = match try head.find("*/") {
+        .Ok(pos) => head[0..pos]
+        .Err(_) => head
+    }
+    let trimmed = clean.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let rules: Vec<str> = []
+    for part in trimmed.split(",") {
+        let r = part.trim()
+        if !r.is_empty() {
+            rules.push(r)
+        }
+    }
+    rules
+}
+
+priv fn add_line_suppression(mut sup: FileSuppressions, target_line: u32, move rules: Vec<str>) {
+    if rules.is_empty() {
+        sup.line_all.insert(target_line, true)
+    } else {
+        let existing: Vec<str> = sup.line_rules.lookup(target_line) ?? []
+        for r in rules {
+            if !existing.contains(r) {
+                existing.push(r.clone())
+            }
+        }
+        sup.line_rules.insert(target_line, move existing)
+    }
+}
+
+/// Scans `src` lines once for `redline-ignore-file`, `redline-ignore-next-line`, and `redline-ignore`.
+pub fn parse_suppressions(src: str) -> FileSuppressions {
+    let sup = FileSuppressions {
+        suppress_all_file: false
+        file_rules: []
+        line_all: Map.new()
+        line_rules: Map.new()
+    }
+    let lines = src.lines()
+    for idx in 0..lines.len() {
+        let line_no = (idx + 1).to_u32()
+        let line = lines[idx]
+
+        if (try line.find("redline-ignore-file")) is .Ok(pos) {
+            let tail: str = line[pos + 19..line.len()]
+            let rules = parse_rule_list_tail(tail)
+            if rules.is_empty() {
+                sup.suppress_all_file = true
+            } else {
+                for r in rules {
+                    if !sup.file_rules.contains(r) {
+                        sup.file_rules.push(r.clone())
+                    }
+                }
+            }
+            continue
+        }
+
+        if (try line.find("redline-ignore-next-line")) is .Ok(pos) {
+            let tail: str = line[pos + 24..line.len()]
+            let rules = parse_rule_list_tail(tail)
+            add_line_suppression(mut sup, line_no + 1, move rules)
+            continue
+        }
+
+        if (try line.find("redline-ignore")) is .Ok(pos) {
+            let tail: str = line[pos + 14..line.len()]
+            let rules = parse_rule_list_tail(tail)
+            add_line_suppression(mut sup, line_no, move rules)
+            continue
+        }
+
+        // Standard `// NOSONAR` inline suppression across all 6 languages
+        if line.contains("NOSONAR") {
+            add_line_suppression(mut sup, line_no, [])
+            continue
+        }
+
+        // Rust `#![allow(clippy::all)]` (file-level) and `#[allow(clippy::...)]` (next-line item)
+        let trimmed = line.trim()
+        if trimmed.starts_with("#![allow(clippy::") {
+            if trimmed.contains("clippy::all") {
+                sup.suppress_all_file = true
+            }
+            continue
+        }
+        if trimmed.starts_with("#[allow(clippy::") || trimmed.starts_with("#[expect(clippy::") {
+            add_line_suppression(mut sup, line_no + 1, [])
+        }
+    }
+    sup
+}
+
+pub fn FileSuppressions.is_suppressed(sup: FileSuppressions, line: u32, rule_id: str) -> bool {
+    if sup.suppress_all_file { return true }
+    if sup.file_rules.contains(rule_id) { return true }
+    if sup.line_all.contains(line) { return true }
+    if sup.line_rules.get_view(line) is .Some(rules) {
+        if rules.contains(rule_id) { return true }
+    }
+    false
+}
+
+/// Filters suppressed issues in place while preserving deterministic canonical ordering.
+pub fn filter_suppressed_issues(sup: FileSuppressions, move issues: Vec<redline_core.shared.Issue>) -> Vec<redline_core.shared.Issue> {
+    let kept: Vec<redline_core.shared.Issue> = []
+    for issue in move issues {
+        if !sup.is_suppressed(issue.line, issue.rule_id) {
+            kept.push(move issue)
+        }
+    }
+    kept
+}

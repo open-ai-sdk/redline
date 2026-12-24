@@ -1,0 +1,9 @@
+/// Redline workspace: pure-Blood static code scanner, CLI, API server, and Phase 1 spikes.
+Workspace {
+    toolchain: "0.0.22"
+    members: ["core", "cli", "server", "spikes"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

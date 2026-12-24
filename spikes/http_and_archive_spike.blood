@@ -1,0 +1,133 @@
+/// Phase 1 spike: streaming bounded gzip (`std.compress.gzip`), bounded OSV ZIP reading (`pkg/zip`),
+/// and outbound HTTPS / SSRF IP guards (`pkg/http`).
+namespace redline_spikes
+
+test "streaming bounded gzip inflates valid stream and aborts crafted gzip bomb cleanly" {
+    let payload = "redline upload payload line\n"
+    let compressed = std.compress.gzip.compress(payload)
+    let roundtrip = std.compress.gzip.decompress(compressed.view_of(), 1024)?
+    assert std.text.from_utf8(roundtrip)? == payload
+
+    // Craft a 256 KiB highly compressible zero stream (~260 bytes gzipped) and enforce a 4 KiB cap.
+    let bomb_raw = Vec.filled<u8>(262_144, 0)
+    let bomb_gz = std.compress.gzip.compress(bomb_raw.view_of())
+    assert bomb_gz.len() < 2048
+
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 4096 })
+    let out: Vec<u8> = []
+    let hit_limit = false
+    let pos: u64 = 0
+    while pos < bomb_gz.len() {
+        let end = std.num.min<u64>(pos + 128, bomb_gz.len())
+        out.clear()
+        match try dec.push_bounded(bomb_gz.view_of()[pos..end], 1024, mut out) {
+            .Ok((consumed, _)) => {
+                if consumed == 0 {
+                    pos = end
+                } else {
+                    pos += consumed
+                }
+            }
+            .Err(err) => {
+                assert err == .OutputTooLarge
+                hit_limit = true
+                break
+            }
+        }
+    }
+    while !hit_limit && !dec.is_finished() {
+        out.clear()
+        match try dec.finish_bounded(1024, mut out) {
+            .Ok(_) => {}
+            .Err(err) => {
+                assert err == .OutputTooLarge
+                hit_limit = true
+            }
+        }
+    }
+    assert hit_limit
+    assert dec.bytes_out() <= 4096
+}
+
+priv fn has_zip_slip(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") { return true }
+    for seg in path.split("/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+test "zip reader enforces entry/inflate bounds and allows zip-slip screening for OSV archives" {
+    let arch = zip.Archive.new()
+    arch.put("OSV-2026-0001.json", r#"{"id":"OSV-2026-0001","affected":[]}"#, .Deflated)?
+    arch.put("../evil.json", "{}", .Stored)?
+    let wire = zip.Archive.to_bytes(arch)
+
+    let opts = zip.Options {
+        max_entries: 16
+        max_archive_bytes: 65_536
+        max_entry_bytes: 4096
+        max_inflated_bytes: 8192
+        max_inflate_bytes: 4096
+    }
+    let parsed = zip.Archive.from_bytes_with(wire.view_of(), opts)?
+    let safe_count: u64 = 0
+    let rejected_slip: u64 = 0
+    for entry in parsed.entries() {
+        if has_zip_slip(entry.path) {
+            rejected_slip += 1
+        } else {
+            let body = parsed.bytes(entry.path, opts)?
+            assert body.len() > 0
+            safe_count += 1
+        }
+    }
+    assert safe_count == 1
+    assert rejected_slip == 1
+
+    // Bomb entry exceeding `max_entry_bytes` / `max_inflated_bytes` is rejected before extraction.
+    let big_arch = zip.Archive.new()
+    let big_plain = Vec.filled<u8>(32_768, 'x')
+    big_arch.put("huge.json", big_plain.view_of(), .Deflated)?
+    let big_wire = zip.Archive.to_bytes(big_arch)
+    let strict_opts = zip.Options {
+        max_entries: 8
+        max_archive_bytes: 65_536
+        max_entry_bytes: 2048
+        max_inflated_bytes: 2048
+        max_inflate_bytes: 2048
+    }
+    assert (try zip.Archive.from_bytes_with(big_wire.view_of(), strict_opts)).is_err()
+}
+
+test "http client enforces SSRF private-IP and cleartext-HTTP bans plus bounded HTTPS stub/live fetch" {
+    // RFC 6890 / cloud metadata SSRF checks built into `pkg/http`.
+    assert http.is_private("127.0.0.1")
+    assert http.is_private("10.0.0.5")
+    assert http.is_private("172.16.12.1")
+    assert http.is_private("192.168.1.10")
+    assert http.is_private("169.254.169.254")
+    assert http.is_private("::ffff:169.254.169.254")
+    assert !http.is_private("140.82.121.6")
+
+    // Fail-closed ClientFetch refuses `http://` when `allow_http: false` and private IPs when `allow_private_ips: false`.
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let clear_req = http.ClientRequest.get("http://example.com/")
+            .with_timeout(http.ClientTimeout { connect_ms: 2_000, headers_ms: 2_000, total_ms: 3_000, idle_ms: 2_000 })
+        assert (try http.Client.execute(clear_req)).is_err()
+
+        let metadata_req = http.ClientRequest.get("https://169.254.169.254/latest/meta-data/")
+            .with_timeout(http.ClientTimeout { connect_ms: 2_000, headers_ms: 2_000, total_ms: 3_000, idle_ms: 2_000 })
+        assert (try http.Client.execute(metadata_req)).is_err()
+
+        // Optional live outbound TLS 1.3 HTTPS probe when `REDLINE_LIVE_NET_SPIKE=1`.
+        if (std.sys.Env.var("REDLINE_LIVE_NET_SPIKE") ?? "") == "1" {
+            let live_req = http.ClientRequest.get("https://api.github.com/zen")
+                .with_header("User-Agent", "redline-phase1-spike")?
+                .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 10_000, idle_ms: 5_000 })
+                .with_max_response_bytes(4096)
+            let resp = http.Client.execute(live_req)?
+            assert resp.status >= 200 && resp.status < 500
+        }
+    }
+}

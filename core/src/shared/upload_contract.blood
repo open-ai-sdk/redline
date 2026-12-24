@@ -1,0 +1,437 @@
+/// Exact CLI <-> Server upload & rule-sync contract (`shared/upload_contract`):
+/// ADR-0005, ADR-0021, and ADR-0028).
+///
+/// Shared between `redline_cli` (`--save-upload`, `upload --saved`, `--pull-rules`) and
+/// `redline_server` (`POST /api/v1/uploads`, `GET /api/v1/projects/{key}/rules`) so schema,
+/// `deny_unknown_fields`, and metadata/path security invariants never drift.
+namespace redline_core.shared
+
+pub const MAX_PULL_REQUEST_NUMBER: u64 = 1_000_000_000
+pub const MAX_UPLOAD_UNCOMPRESSED_BYTES: u64 = 67_108_864
+pub const MAX_UPLOAD_COMPRESSED_BYTES: u64 = 16_777_216
+
+@derive(Eq, Show, std.Json)
+pub struct UploadPullRequest {
+    pub number: u64
+    pub base: str
+    pub head: str
+    pub head_sha: Option<str>
+    pub repository: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UploadPayload {
+    pub project: str
+    pub branch: str
+    pub commit: str
+    pub version: Option<str>
+    pub repository: Option<str>
+    pub pull_request: Option<UploadPullRequest>
+    pub dependencies_recorded: bool
+    pub report: Report
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectRulesSyncResponse {
+    pub project: str
+    pub disabled_rules: Vec<str>
+    pub custom_rules_toml: str
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn to_ascii_lowercase_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn is_reserved_pr_branch_key(branch: str) -> bool {
+    if !branch.starts_with("pr:") || branch.len() <= 3 {
+        return false
+    }
+    for i in 3..branch.len() {
+        let b = branch.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+pub fn pull_request_branch_key(pr_number: u64) -> str {
+    "pr:$pr_number"
+}
+
+pub fn validate_project_key(key: str) -> Result<(), str> {
+    if key.is_empty() || key.len() > 100 {
+        return .Err("invalid project key: expected 1..=100 characters")
+    }
+    let b0 = key.byte(0)
+    if b0 == '.' || b0 == '-' {
+        return .Err("invalid project key '$key': must not start with '.' or '-'")
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !(is_ascii_alnum_byte(b) || b == '.' || b == '_' || b == '-') {
+            return .Err("invalid project key '$key': allowed characters are [a-zA-Z0-9._-]")
+        }
+    }
+    .Ok(())
+}
+
+pub fn validate_branch_name(branch: str) -> Result<(), str> {
+    if branch.is_empty() || branch.len() > 255 {
+        return .Err("invalid branch name: expected 1..=255 bytes")
+    }
+    for i in 0..branch.len() {
+        let b = branch.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return .Err("invalid branch name: contains control characters")
+        }
+    }
+    if is_reserved_pr_branch_key(branch) {
+        return .Err("invalid branch '$branch': 'pr:<number>' is reserved for pull requests")
+    }
+    .Ok(())
+}
+
+pub fn validate_commit_hex(commit: str) -> Result<str, str> {
+    if commit.len() < 7 || commit.len() > 64 {
+        return .Err("invalid commit SHA: expected 7..=64 hex characters")
+    }
+    for i in 0..commit.len() {
+        if !is_ascii_hex_byte(commit.byte(i)) {
+            return .Err("invalid commit SHA: contains non-hex characters")
+        }
+    }
+    .Ok(to_ascii_lowercase_str(commit))
+}
+
+pub fn validate_exact_commit_oid(sha: str) -> Result<str, str> {
+    if sha.len() != 40 && sha.len() != 64 {
+        return .Err("invalid pull request head_sha: expected 40 or 64 hex characters")
+    }
+    for i in 0..sha.len() {
+        if !is_ascii_hex_byte(sha.byte(i)) {
+            return .Err("invalid pull request head_sha: contains non-hex characters")
+        }
+    }
+    .Ok(to_ascii_lowercase_str(sha))
+}
+
+pub fn validate_version_label(ver: str) -> Result<(), str> {
+    if ver.trim().is_empty() || ver.len() > 100 {
+        return .Err("invalid version label: expected 1..=100 non-blank characters")
+    }
+    for i in 0..ver.len() {
+        let b = ver.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return .Err("invalid version label: contains control characters")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates `owner/name` repository slug and returns its canonical lowercase `owner/name` form.
+pub fn validate_repo_slug(repo: str) -> Result<str, str> {
+    let .Ok(slash) = try repo.find("/") else {
+        return .Err("invalid repository '$repo': expected 'owner/name'")
+    }
+    if slash == 0 || slash + 1 >= repo.len() {
+        return .Err("invalid repository '$repo': expected 'owner/name'")
+    }
+    let owner_v: view str = repo[0..slash]
+    let name_v: view str = repo[slash + 1..repo.len()]
+    let owner = owner_v.to_owned()
+    let name = name_v.to_owned()
+    if name.contains("/") || owner.len() > 100 || name.len() > 100 {
+        return .Err("invalid repository '$repo': expected two-part 'owner/name'")
+    }
+    for part in [owner, name] {
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !(is_ascii_alnum_byte(b) || b == '.' || b == '_' || b == '-') {
+                return .Err("invalid repository '$repo': invalid character in owner or name")
+            }
+        }
+    }
+    .Ok(to_ascii_lowercase_str(repo))
+}
+
+/// Strictly accepts root-relative `/`-separated paths with zero empty, `.`, `..`, `\`, `:`, or NUL segments.
+pub fn validate_safe_relative_path(path: str) -> Result<(), str> {
+    if path.is_empty() || path.len() > 1024 {
+        return .Err("unsafe or empty file path in report")
+    }
+    if path.starts_with("/") || path.ends_with("/") {
+        return .Err("unsafe absolute or trailing-slash path '$path'")
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 0 || b == '\\' || b == ':' || b < 0x20 || b == 0x7f {
+            return .Err("unsafe character in path '$path'")
+        }
+    }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .Err("unsafe path traversal component in '$path'")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates all metadata fields and embedded file paths of an `UploadPayload`, normalizing
+/// `commit`, `head_sha`, and `repository` to lowercase.
+pub fn validate_and_normalize_upload_payload(move payload: UploadPayload) -> Result<UploadPayload, str> {
+    validate_project_key(payload.project)?
+    validate_branch_name(payload.branch)?
+    payload.commit = validate_commit_hex(payload.commit)?
+
+    if payload.version is .Some(v) {
+        validate_version_label(v)?
+    }
+    if payload.repository is .Some(r) {
+        payload.repository = .Some(validate_repo_slug(r)?)
+    }
+    if payload.pull_request is .Some(pr) {
+        if pr.number == 0 || pr.number > MAX_PULL_REQUEST_NUMBER {
+            return .Err("invalid pull_request.number '${pr.number}'")
+        }
+        validate_branch_name(pr.base)?
+        validate_branch_name(pr.head)?
+        let norm_head_sha: Option<str> = match pr.head_sha {
+            .Some(hs) => .Some(validate_exact_commit_oid(hs)?)
+            .None => .None
+        }
+        let norm_pr_repo: Option<str> = match pr.repository {
+            .Some(rr) => .Some(validate_repo_slug(rr)?)
+            .None => payload.repository.clone()
+        }
+        if payload.repository.is_none() && norm_pr_repo.is_some() {
+            payload.repository = norm_pr_repo.clone()
+        }
+        let next_pr = UploadPullRequest {
+            number: pr.number
+            base: pr.base.clone()
+            head: pr.head.clone()
+            head_sha: norm_head_sha
+            repository: norm_pr_repo
+        }
+        payload.pull_request = .Some(next_pr)
+    }
+
+    if payload.report.schema_version != 1 {
+        return .Err("unsupported report.schema_version '${payload.report.schema_version}'")
+    }
+    for iss in payload.report.issues {
+        validate_safe_relative_path(iss.path)?
+        for step in iss.taint_steps {
+            validate_safe_relative_path(step.file_path)?
+        }
+    }
+    for w in payload.report.warnings {
+        if !w.path.is_empty() {
+            validate_safe_relative_path(w.path)?
+        }
+    }
+    for dep in payload.report.dependencies {
+        validate_safe_relative_path(dep.lockfile_path)?
+    }
+
+    .Ok(payload)
+}
+
+priv fn field_allowed(k: str, allowed: [str]) -> bool {
+    for a in allowed {
+        if a == k { return true }
+    }
+    false
+}
+
+priv fn verify_object_fields(
+    cur: std.json.Cursor,
+    ctx_name: str,
+    allowed: [str],
+) -> Result<(), str> {
+    let k = match try cur.kind() {
+        .Ok(vk) => vk
+        .Err(_) => return .Err("malformed JSON at '$ctx_name'")
+    }
+    if !(k is .Object) {
+        return .Err("expected JSON object at '$ctx_name'")
+    }
+    let seen: Set<str> = Set.new()
+    let iter = cur
+    loop {
+        let nf = match try iter.next_field() {
+            .Ok(opt) => opt
+            .Err(_) => return .Err("malformed JSON field in '$ctx_name'")
+        }
+        let .Some(f) = nf else { break }
+        let key = match try f.key_str() {
+            .Ok(s) => s
+            .Err(_) => return .Err("non-UTF-8 JSON key in '$ctx_name'")
+        }
+        if !field_allowed(key, allowed) {
+            return .Err("unknown field '$key' in '$ctx_name' (deny_unknown_fields)")
+        }
+        if seen.contains(key) {
+            return .Err("duplicate field '$key' in '$ctx_name'")
+        }
+        let _ = seen.insert(key)
+    }
+    .Ok(())
+}
+
+priv fn verify_snippet_strict(cur: std.json.Cursor, ctx_name: str) -> Result<(), str> {
+    let allowed: [str; 4] = ["start_line", "lines", "highlight_ranges", "truncated"]
+    verify_object_fields(cur, ctx_name, allowed)?
+    if (try cur.opt_field("highlight_ranges")) is .Ok(.Some(hr_arr)) {
+        if ((try hr_arr.kind()).unwrap_or(.Null)) is .Array {
+            let hr_allowed: [str; 3] = ["line", "start_col", "end_col"]
+            let iter = hr_arr
+            while (try iter.next_elem()) is .Ok(.Some(el)) {
+                verify_object_fields(el, "$ctx_name.highlight_ranges[]", hr_allowed)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Strictly validates `json_bytes` against `UploadPayload`'s schema with recursive
+/// `deny_unknown_fields` and duplicate-key rejection before decoding and normalizing paths/metadata.
+pub fn decode_upload_payload_strict(json_bytes: [u8]) -> Result<UploadPayload, str> {
+    if json_bytes.len() > MAX_UPLOAD_UNCOMPRESSED_BYTES {
+        return .Err("upload JSON exceeds ${MAX_UPLOAD_UNCOMPRESSED_BYTES} byte limit")
+    }
+    let root = std.json.Cursor.new(json_bytes)
+    let top_allowed: [str; 8] = [
+        "project",
+        "branch",
+        "commit",
+        "version",
+        "repository",
+        "pull_request",
+        "dependencies_recorded",
+        "report",
+    ]
+    verify_object_fields(root, "UploadPayload", top_allowed)?
+
+    if (try root.opt_field("pull_request")) is .Ok(.Some(pr_cur)) {
+        let pr_kind = (try pr_cur.kind()).unwrap_or(.Null)
+        if !(pr_kind is .Null) {
+            let pr_allowed: [str; 5] = ["number", "base", "head", "head_sha", "repository"]
+            verify_object_fields(pr_cur, "UploadPayload.pull_request", pr_allowed)?
+        }
+    }
+
+    let .Ok(rep_cur) = try root.field("report") else {
+        return .Err("UploadPayload missing required 'report' object")
+    }
+    let rep_allowed: [str; 11] = [
+        "schema_version",
+        "redline_version",
+        "files_scanned",
+        "incomplete_files",
+        "skipped_files",
+        "worker_crashes",
+        "issues",
+        "warnings",
+        "metrics",
+        "dependencies",
+        "gate",
+    ]
+    verify_object_fields(rep_cur, "Report", rep_allowed)?
+
+    // Check nested collections in `Report` for unknown fields
+    if (try rep_cur.opt_field("issues")) is .Ok(.Some(iss_arr)) {
+        if ((try iss_arr.kind()).unwrap_or(.Null)) is .Array {
+            let iss_allowed: [str; 15] = [
+                "rule_id", "severity", "category", "status", "message", "path",
+                "line", "col", "end_line", "end_col", "effort_minutes", "is_new",
+                "fingerprint", "snippet", "taint_steps",
+            ]
+            let ts_allowed: [str; 8] = [
+                "file_path", "line", "col", "end_line", "end_col", "kind", "message", "snippet",
+            ]
+            let iter = iss_arr
+            while (try iter.next_elem()) is .Ok(.Some(ic)) {
+                verify_object_fields(ic, "Report.issues[]", iss_allowed)?
+                if (try ic.opt_field("snippet")) is .Ok(.Some(sc)) {
+                    verify_snippet_strict(sc, "Issue.snippet")?
+                }
+                if (try ic.opt_field("taint_steps")) is .Ok(.Some(ta)) {
+                    if ((try ta.kind()).unwrap_or(.Null)) is .Array {
+                        let t_iter = ta
+                        while (try t_iter.next_elem()) is .Ok(.Some(tc)) {
+                            verify_object_fields(tc, "Issue.taint_steps[]", ts_allowed)?
+                            if (try tc.opt_field("snippet")) is .Ok(.Some(tsc)) {
+                                verify_snippet_strict(tsc, "TaintStep.snippet")?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (try rep_cur.opt_field("warnings")) is .Ok(.Some(w_arr)) {
+        if ((try w_arr.kind()).unwrap_or(.Null)) is .Array {
+            let w_allowed: [str; 3] = ["kind", "path", "message"]
+            let iter = w_arr
+            while (try iter.next_elem()) is .Ok(.Some(wc)) {
+                verify_object_fields(wc, "Report.warnings[]", w_allowed)?
+            }
+        }
+    }
+
+    if (try rep_cur.opt_field("metrics")) is .Ok(.Some(m_arr)) {
+        if ((try m_arr.kind()).unwrap_or(.Null)) is .Array {
+            let m_allowed: [str; 2] = ["metric", "value_scaled_100"]
+            let iter = m_arr
+            while (try iter.next_elem()) is .Ok(.Some(mc)) {
+                verify_object_fields(mc, "Report.metrics[]", m_allowed)?
+            }
+        }
+    }
+
+    if (try rep_cur.opt_field("dependencies")) is .Ok(.Some(d_arr)) {
+        if ((try d_arr.kind()).unwrap_or(.Null)) is .Array {
+            let d_allowed: [str; 7] = [
+                "ecosystem", "name", "version", "purl", "direct", "license", "lockfile_path",
+            ]
+            let iter = d_arr
+            while (try iter.next_elem()) is .Ok(.Some(dc)) {
+                verify_object_fields(dc, "Report.dependencies[]", d_allowed)?
+            }
+        }
+    }
+
+    if (try rep_cur.opt_field("gate")) is .Ok(.Some(g_cur)) {
+        let g_allowed: [str; 2] = ["state", "failed_conditions"]
+        verify_object_fields(g_cur, "Report.gate", g_allowed)?
+        if (try g_cur.opt_field("failed_conditions")) is .Ok(.Some(fc_arr)) {
+            if ((try fc_arr.kind()).unwrap_or(.Null)) is .Array {
+                let fc_allowed: [str; 3] = ["metric", "op", "threshold_scaled_100"]
+                let iter = fc_arr
+                while (try iter.next_elem()) is .Ok(.Some(cc)) {
+                    verify_object_fields(cc, "GateVerdict.failed_conditions[]", fc_allowed)?
+                }
+            }
+        }
+    }
+
+    let decoded = match try std.json.decode_bytes<UploadPayload>(json_bytes) {
+        .Ok(p) => p
+        .Err(b) => return .Err("failed decoding UploadPayload JSON: ${b.format_in(json_bytes)}")
+    }
+    validate_and_normalize_upload_payload(move decoded)
+}

@@ -1,0 +1,600 @@
+/// Canonical shared data model across `redline_core`, `redline_cli`, `redline_server`, and `redline-web`.
+/// Defines Redline's 5-state `IssueStatus`, bounded `SourceSnippet`,
+/// cross-file `TaintStep.file_path`, and `GateState.Partial` incomplete-scan contract.
+namespace redline_core.shared
+
+/// Half-open UTF-8 byte span `[start, end)` paired with 1-indexed `(line, col)` coordinates.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    pub line: u32
+    pub col: u32
+    pub end_line: u32
+    pub end_col: u32
+}
+
+/// Supported target languages in Redline v1 (6 AST parser families, 7 language variants).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Lang {
+    TS
+    JS
+    Go
+    Rust
+    Kotlin
+    Dart
+    Swift
+}
+
+pub fn Lang.slug(lang: Lang) -> str {
+    match lang {
+        .TS => "ts"
+        .JS => "js"
+        .Go => "go"
+        .Rust => "rust"
+        .Kotlin => "kotlin"
+        .Dart => "dart"
+        .Swift => "swift"
+    }
+}
+
+pub fn Lang.from_slug(slug: str) -> Option<Lang> {
+    if slug == "ts" || slug == "typescript" || slug == "tsx" { return .Some(.TS) }
+    if slug == "js" || slug == "javascript" || slug == "jsx" { return .Some(.JS) }
+    if slug == "go" || slug == "golang" { return .Some(.Go) }
+    if slug == "rust" || slug == "rs" { return .Some(.Rust) }
+    if slug == "kotlin" || slug == "kt" { return .Some(.Kotlin) }
+    if slug == "dart" { return .Some(.Dart) }
+    if slug == "swift" { return .Some(.Swift) }
+    .None
+}
+
+priv fn ascii_lower_ext(path: str) -> str {
+    let last_dot: Option<u64> = loop (i: u64 = path.len()) {
+        if i == 0 { break .None }
+        let idx = i - 1
+        let b = path.byte(idx)
+        if b == '.' { break .Some(idx + 1) }
+        if b == '/' || b == '\\' { break .None }
+        continue(idx)
+    }
+    let .Some(start) = last_dot else { return "" }
+    let out = std.bytes.Bytes.with_capacity(path.len() - start)
+    for idx in start..path.len() {
+        let b = path.byte(idx)
+        let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lo)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Lang.from_path(path: str) -> Option<Lang> {
+    let ext = ascii_lower_ext(path)
+    if ext == "ts" || ext == "tsx" || ext == "mts" || ext == "cts" { return .Some(.TS) }
+    if ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" { return .Some(.JS) }
+    if ext == "go" { return .Some(.Go) }
+    if ext == "rs" { return .Some(.Rust) }
+    if ext == "kt" || ext == "kts" { return .Some(.Kotlin) }
+    if ext == "dart" { return .Some(.Dart) }
+    if ext == "swift" { return .Some(.Swift) }
+    .None
+}
+
+/// Issue severity ordered from most severe (`Blocker`) to informational (`Info`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Severity {
+    Blocker
+    Critical
+    Major
+    Minor
+    Info
+}
+
+pub fn Severity.as_str(sev: Severity) -> str {
+    match sev {
+        .Blocker => "blocker"
+        .Critical => "critical"
+        .Major => "major"
+        .Minor => "minor"
+        .Info => "info"
+    }
+}
+
+pub fn Severity.from_str(s: str) -> Option<Severity> {
+    if s == "blocker" { return .Some(.Blocker) }
+    if s == "critical" { return .Some(.Critical) }
+    if s == "major" { return .Some(.Major) }
+    if s == "minor" { return .Some(.Minor) }
+    if s == "info" { return .Some(.Info) }
+    .None
+}
+
+/// Issue category (`bug`, `vulnerability`, `code_smell`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Category {
+    Bug
+    Vulnerability
+    CodeSmell
+}
+
+pub fn Category.as_str(cat: Category) -> str {
+    match cat {
+        .Bug => "bug"
+        .Vulnerability => "vulnerability"
+        .CodeSmell => "code_smell"
+    }
+}
+
+pub fn Category.from_str(s: str) -> Option<Category> {
+    if s == "bug" { return .Some(.Bug) }
+    if s == "vulnerability" { return .Some(.Vulnerability) }
+    if s == "code_smell" { return .Some(.CodeSmell) }
+    .None
+}
+
+/// Unified 5-state issue lifecycle across Core, Server DB, and Solid UI.
+/// `Fixed` is server-managed when an issue disappears on a subsequent branch/PR scan; manual
+/// triage transitions target `Open`, `Confirmed`, `Accepted`, or `FalsePositive`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum IssueStatus {
+    Open
+    Confirmed
+    Accepted
+    FalsePositive
+    Fixed
+}
+
+pub fn IssueStatus.as_str(st: IssueStatus) -> str {
+    match st {
+        .Open => "open"
+        .Confirmed => "confirmed"
+        .Accepted => "accepted"
+        .FalsePositive => "false_positive"
+        .Fixed => "fixed"
+    }
+}
+
+pub fn IssueStatus.from_str(s: str) -> Option<IssueStatus> {
+    if s == "open" { return .Some(.Open) }
+    if s == "confirmed" { return .Some(.Confirmed) }
+    if s == "accepted" { return .Some(.Accepted) }
+    if s == "false_positive" { return .Some(.FalsePositive) }
+    if s == "fixed" { return .Some(.Fixed) }
+    .None
+}
+
+pub fn IssueStatus.is_manual_triage_target(st: IssueStatus) -> bool {
+    !(st is .Fixed)
+}
+
+/// 1-indexed highlight range within a `SourceSnippet` line (`[start_col, end_col)`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct HighlightRange {
+    pub line: u32
+    pub start_col: u32
+    pub end_col: u32
+}
+
+/// Bounded source excerpt embedded in issues and taint hops (max 11 lines and 2 KiB UTF-8)
+/// so `redline-server` and `redline-web` render context without cloning user repositories.
+@derive(Eq, Show, std.Json)
+pub struct SourceSnippet {
+    pub start_line: u32
+    pub lines: Vec<str>
+    pub highlight_ranges: Vec<HighlightRange>
+    pub truncated: bool
+}
+
+pub fn SourceSnippet.empty() -> SourceSnippet {
+    SourceSnippet {
+        start_line: 1
+        lines: []
+        highlight_ranges: []
+        truncated: false
+    }
+}
+
+priv fn clamp_utf8_prefix(line_str: str, max_bytes: u64) -> (str, bool) {
+    if line_str.len() <= max_bytes {
+        return (line_str.clone(), false)
+    }
+    let cut = line_str.floor_char_boundary(max_bytes)
+    let sliced: view str = line_str[0..cut]
+    (sliced.to_owned(), true)
+}
+
+/// Builds a bounded `SourceSnippet` around `[line..=end_line]`, enforcing `SNIPPET_MAX_LINES` (11)
+/// and `SNIPPET_MAX_BYTES` (2048) and clamping highlight columns to each retained line's length.
+pub fn SourceSnippet.from_source(
+    src: str,
+    line: u32,
+    col: u32,
+    end_line: u32,
+    end_col: u32,
+) -> SourceSnippet {
+    if src.is_empty() {
+        return SourceSnippet.empty()
+    }
+    let raw_lines = src.lines()
+    if raw_lines.is_empty() {
+        return SourceSnippet.empty()
+    }
+    let total_lines = raw_lines.len().to_u32()
+    let focus_start = std.num.clamp<u32>(if line == 0 { 1 } else { line }, 1, total_lines)
+    let focus_end = std.num.clamp<u32>(if end_line < focus_start { focus_start } else { end_line }, focus_start, total_lines)
+
+    let win_start: u32 = if focus_start > SNIPPET_CONTEXT_RADIUS {
+        focus_start - SNIPPET_CONTEXT_RADIUS
+    } else {
+        1
+    }
+    let max_win_end = std.num.min<u32>(total_lines, win_start + SNIPPET_MAX_LINES - 1)
+    let desired_end = std.num.min<u32>(total_lines, focus_end + SNIPPET_CONTEXT_RADIUS)
+    let win_end = std.num.min<u32>(desired_end, max_win_end)
+    let was_truncated = desired_end > max_win_end
+
+    let kept_lines: Vec<str> = []
+    let highlights: Vec<HighlightRange> = []
+    let used_bytes: u64 = 0
+    let cur_line = win_start
+    while cur_line <= win_end {
+        if used_bytes >= SNIPPET_MAX_BYTES {
+            was_truncated = true
+            break
+        }
+        let budget = SNIPPET_MAX_BYTES - used_bytes
+        let raw_line = raw_lines[(cur_line - 1).to_u64()]
+        // Strip trailing CR on CRLF inputs for clean rendering.
+        let clean_line: str = if raw_line.ends_with("\r") {
+            let without_cr: view str = raw_line[0..raw_line.len() - 1]
+            without_cr.to_owned()
+        } else {
+            raw_line.clone()
+        }
+        let (clamped, line_trunc) = clamp_utf8_prefix(clean_line, budget)
+        if line_trunc { was_truncated = true }
+        used_bytes += clamped.len()
+        let line_char_bound = (clamped.len() + 1).to_u32()
+
+        if cur_line >= focus_start && cur_line <= focus_end {
+            let raw_sc: u32 = if cur_line == focus_start {
+                if col == 0 { 1 } else { col }
+            } else {
+                1
+            }
+            let raw_ec: u32 = if cur_line == focus_end {
+                if end_col <= raw_sc { raw_sc + 1 } else { end_col }
+            } else {
+                line_char_bound
+            }
+            let sc = std.num.clamp<u32>(raw_sc, 1, line_char_bound)
+            let ec = std.num.clamp<u32>(raw_ec, sc, line_char_bound)
+            highlights.push(HighlightRange {
+                line: cur_line
+                start_col: sc
+                end_col: ec
+            })
+        }
+        kept_lines.push(clamped)
+        cur_line += 1
+    }
+
+    SourceSnippet {
+        start_line: win_start
+        lines: kept_lines
+        highlight_ranges: highlights
+        truncated: was_truncated
+    }
+}
+
+/// One hop in an intra-file or cross-file taint flow (`file_path` is always root-relative with `/`).
+@derive(Eq, Show, std.Json)
+pub struct TaintStep {
+    pub file_path: str
+    pub line: u32
+    pub col: u32
+    pub end_line: u32
+    pub end_col: u32
+    pub kind: str
+    pub message: str
+    pub snippet: SourceSnippet
+}
+
+/// A static analysis finding emitted by an AST, semantic, metric, or taint rule.
+@derive(Eq, Show, std.Json)
+pub struct Issue {
+    pub rule_id: str
+    pub severity: Severity
+    pub category: Category
+    pub status: IssueStatus
+    pub message: str
+    pub path: str
+    pub line: u32
+    pub col: u32
+    pub end_line: u32
+    pub end_col: u32
+    pub effort_minutes: u32
+    pub is_new: bool
+    pub fingerprint: str
+    pub snippet: SourceSnippet
+    pub taint_steps: Vec<TaintStep>
+}
+
+pub fn Issue.cmp_canonical(a: Issue, b: Issue) -> Ordering {
+    let c_path = a.path.cmp(b.path)
+    if !(c_path is .Equal) { return c_path }
+    let c_line = a.line.cmp(b.line)
+    if !(c_line is .Equal) { return c_line }
+    let c_col = a.col.cmp(b.col)
+    if !(c_col is .Equal) { return c_col }
+    let c_rule = a.rule_id.cmp(b.rule_id)
+    if !(c_rule is .Equal) { return c_rule }
+    let c_eline = a.end_line.cmp(b.end_line)
+    if !(c_eline is .Equal) { return c_eline }
+    let c_ecol = a.end_col.cmp(b.end_col)
+    if !(c_ecol is .Equal) { return c_ecol }
+    let c_msg = a.message.cmp(b.message)
+    if !(c_msg is .Equal) { return c_msg }
+    a.fingerprint.cmp(b.fingerprint)
+}
+
+/// Per-file structural metrics.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FileMetrics {
+    pub lines: u32
+    pub ncloc: u32
+    pub comment_lines: u32
+    pub functions: u32
+    pub complexity: u32
+    pub cognitive_complexity: u32
+}
+
+pub fn FileMetrics.zero() -> FileMetrics {
+    FileMetrics {
+        lines: 0
+        ncloc: 0
+        comment_lines: 0
+        functions: 0
+        complexity: 0
+        cognitive_complexity: 0
+    }
+}
+
+/// Project & new-code metrics usable in Quality Gate conditions.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Metric {
+    Files
+    Lines
+    Ncloc
+    Functions
+    Complexity
+    CognitiveComplexity
+    Issues
+    Bugs
+    Vulnerabilities
+    CodeSmells
+    BlockerIssues
+    CriticalIssues
+    MajorIssues
+    DebtMinutes
+    DuplicatedLines
+    DuplicatedLinesDensity
+    Coverage
+    NewLines
+    NewIssues
+    NewBugs
+    NewVulnerabilities
+    NewCodeSmells
+    NewBlockerIssues
+    NewCriticalIssues
+    NewMajorIssues
+    NewDebtMinutes
+    NewDuplicatedLines
+    NewDuplicatedLinesDensity
+    NewCoverage
+    VulnerableDependencies
+    SevereVulnerableDependencies
+    NewVulnerableDependencies
+    NewSevereVulnerableDependencies
+}
+
+pub fn Metric.key(m: Metric) -> str {
+    match m {
+        .Files => "files"
+        .Lines => "lines"
+        .Ncloc => "ncloc"
+        .Functions => "functions"
+        .Complexity => "complexity"
+        .CognitiveComplexity => "cognitive_complexity"
+        .Issues => "issues"
+        .Bugs => "bugs"
+        .Vulnerabilities => "vulnerabilities"
+        .CodeSmells => "code_smells"
+        .BlockerIssues => "blocker_issues"
+        .CriticalIssues => "critical_issues"
+        .MajorIssues => "major_issues"
+        .DebtMinutes => "debt_minutes"
+        .DuplicatedLines => "duplicated_lines"
+        .DuplicatedLinesDensity => "duplicated_lines_density"
+        .Coverage => "coverage"
+        .NewLines => "new_lines"
+        .NewIssues => "new_issues"
+        .NewBugs => "new_bugs"
+        .NewVulnerabilities => "new_vulnerabilities"
+        .NewCodeSmells => "new_code_smells"
+        .NewBlockerIssues => "new_blocker_issues"
+        .NewCriticalIssues => "new_critical_issues"
+        .NewMajorIssues => "new_major_issues"
+        .NewDebtMinutes => "new_debt_minutes"
+        .NewDuplicatedLines => "new_duplicated_lines"
+        .NewDuplicatedLinesDensity => "new_duplicated_lines_density"
+        .NewCoverage => "new_coverage"
+        .VulnerableDependencies => "vulnerable_dependencies"
+        .SevereVulnerableDependencies => "severe_vulnerable_dependencies"
+        .NewVulnerableDependencies => "new_vulnerable_dependencies"
+        .NewSevereVulnerableDependencies => "new_severe_vulnerable_dependencies"
+    }
+}
+
+pub fn Metric.from_key(k: str) -> Option<Metric> {
+    if k == "files" { return .Some(.Files) }
+    if k == "lines" { return .Some(.Lines) }
+    if k == "ncloc" { return .Some(.Ncloc) }
+    if k == "functions" { return .Some(.Functions) }
+    if k == "complexity" { return .Some(.Complexity) }
+    if k == "cognitive_complexity" { return .Some(.CognitiveComplexity) }
+    if k == "issues" { return .Some(.Issues) }
+    if k == "bugs" { return .Some(.Bugs) }
+    if k == "vulnerabilities" { return .Some(.Vulnerabilities) }
+    if k == "code_smells" { return .Some(.CodeSmells) }
+    if k == "blocker_issues" { return .Some(.BlockerIssues) }
+    if k == "critical_issues" { return .Some(.CriticalIssues) }
+    if k == "major_issues" { return .Some(.MajorIssues) }
+    if k == "debt_minutes" { return .Some(.DebtMinutes) }
+    if k == "duplicated_lines" { return .Some(.DuplicatedLines) }
+    if k == "duplicated_lines_density" { return .Some(.DuplicatedLinesDensity) }
+    if k == "coverage" { return .Some(.Coverage) }
+    if k == "new_lines" { return .Some(.NewLines) }
+    if k == "new_issues" { return .Some(.NewIssues) }
+    if k == "new_bugs" { return .Some(.NewBugs) }
+    if k == "new_vulnerabilities" { return .Some(.NewVulnerabilities) }
+    if k == "new_code_smells" { return .Some(.NewCodeSmells) }
+    if k == "new_blocker_issues" { return .Some(.NewBlockerIssues) }
+    if k == "new_critical_issues" { return .Some(.NewCriticalIssues) }
+    if k == "new_major_issues" { return .Some(.NewMajorIssues) }
+    if k == "new_debt_minutes" { return .Some(.NewDebtMinutes) }
+    if k == "new_duplicated_lines" { return .Some(.NewDuplicatedLines) }
+    if k == "new_duplicated_lines_density" { return .Some(.NewDuplicatedLinesDensity) }
+    if k == "new_coverage" { return .Some(.NewCoverage) }
+    if k == "vulnerable_dependencies" { return .Some(.VulnerableDependencies) }
+    if k == "severe_vulnerable_dependencies" { return .Some(.SevereVulnerableDependencies) }
+    if k == "new_vulnerable_dependencies" { return .Some(.NewVulnerableDependencies) }
+    if k == "new_severe_vulnerable_dependencies" { return .Some(.NewSevereVulnerableDependencies) }
+    .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MetricValue {
+    pub metric: Metric
+    pub value_scaled_100: i64
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ConditionOp {
+    Gt
+    Lt
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Condition {
+    pub metric: Metric
+    pub op: ConditionOp
+    pub threshold_scaled_100: i64
+}
+
+/// Quality gate outcome (`Partial` when `incomplete_files > 0` or `worker_crashes > 0` and no
+/// evaluated condition failed — maps to Check Run `neutral` unless `--fail-on-incomplete`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum GateState {
+    Passed
+    Failed
+    Partial
+}
+
+pub fn GateState.as_str(g: GateState) -> str {
+    match g {
+        .Passed => "passed"
+        .Failed => "failed"
+        .Partial => "partial"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GateVerdict {
+    pub state: GateState
+    pub failed_conditions: Vec<Condition>
+}
+
+/// Resolved package dependency emitted by a `LockfileParser` and exported in SBOM / server ingest.
+@derive(Eq, Show, std.Json)
+pub struct Dependency {
+    pub ecosystem: str
+    pub name: str
+    pub version: str
+    pub purl: str
+    pub direct: bool
+    pub license: str
+    pub lockfile_path: str
+}
+
+pub fn Dependency.cmp_canonical(a: Dependency, b: Dependency) -> Ordering {
+    let c_purl = a.purl.cmp(b.purl)
+    if !(c_purl is .Equal) { return c_purl }
+    a.lockfile_path.cmp(b.lockfile_path)
+}
+
+/// Metadata describing a built-in Blood rule or custom declarative TOML rule.
+@derive(Eq, Show, std.Json)
+pub struct RuleMeta {
+    pub id: str
+    pub lang: Lang
+    pub severity: Severity
+    pub category: Category
+    pub title: str
+    pub effort_minutes: u32
+    pub is_custom: bool
+}
+
+/// Structured non-fatal per-file or lockfile warning reason.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum WarningKind {
+    OversizedFile
+    BinaryFile
+    InvalidUtf8
+    NestingLimitExceeded
+    DeadlineExceeded
+    ParseError
+    SemanticIncomplete
+    WorkerCrashed
+    MalformedLockfile
+    MalformedCoverage
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Warning {
+    pub kind: WarningKind
+    pub path: str
+    pub message: str
+}
+
+pub fn Warning.cmp_canonical(a: Warning, b: Warning) -> Ordering {
+    let c_path = a.path.cmp(b.path)
+    if !(c_path is .Equal) { return c_path }
+    let c_kind = a.kind.cmp(b.kind)
+    if !(c_kind is .Equal) { return c_kind }
+    a.message.cmp(b.message)
+}
+
+/// Canonical scan report shared by CLI (`text`/`json`/`sarif`), saved upload payloads, and server ingest.
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub schema_version: u32
+    pub redline_version: str
+    pub files_scanned: u64
+    pub incomplete_files: u64
+    pub skipped_files: u64
+    pub worker_crashes: u64
+    pub issues: Vec<Issue>
+    pub warnings: Vec<Warning>
+    pub metrics: Vec<MetricValue>
+    pub dependencies: Vec<Dependency>
+    pub gate: GateVerdict
+}
+
+/// Sorts every collection in `report` into its deterministic canonical total order.
+pub fn Report.canonicalize(mut report: Report) {
+    report.issues.sort_by { a, b => Issue.cmp_canonical(a, b) }
+    report.warnings.sort_by { a, b => Warning.cmp_canonical(a, b) }
+    report.metrics.sort_by { a, b => a.metric.cmp(b.metric) }
+    report.dependencies.sort_by { a, b => Dependency.cmp_canonical(a, b) }
+}

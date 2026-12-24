@@ -1,0 +1,296 @@
+/// Safe bounded test coverage importers (`coverage`): LCOV (`lcov.info`), JaCoCo XML, and
+/// Cobertura XML over `pkg/xml.Scanner`.
+///
+/// Security invariants:
+/// - Hard byte cap (`MAX_COVERAGE_BYTES = 33_554_432`, 32 MiB) & bounded XML token/buffer options.
+/// - Any XML `<!DOCTYPE ...>` declaration containing `<!ENTITY`, `SYSTEM`, or `PUBLIC` (XXE /
+///   billion-laughs payloads) is immediately rejected with `WarningKind.MalformedCoverage`.
+/// - Paths are normalized to forward-slash relative suffixes so reports generated inside CI
+///   containers (`/workspace/src/app.ts`) match scanned root-relative paths (`src/app.ts`).
+namespace redline_core.domain
+
+pub const MAX_COVERAGE_BYTES: u64 = 33_554_432
+pub const MAX_XML_TOKEN_BYTES: u64 = 1_048_576
+
+/// Per-file line coverage map (`line_1based -> covered: bool`).
+pub struct CoverageMap {
+    pub files: Map<str, Map<u32, bool>>
+}
+
+pub fn CoverageMap.new() -> CoverageMap {
+    CoverageMap { files: Map.new() }
+}
+
+pub fn CoverageMap.record_line(mut cov: CoverageMap, raw_path: str, line: u32, covered: bool) {
+    if line == 0 || raw_path.is_empty() { return }
+    let norm = normalize_cov_path(raw_path)
+    if norm.is_empty() { return }
+    let line_map: Map<u32, bool> = cov.files.lookup(norm) ?? Map.new()
+    let prev = line_map.lookup(line) ?? false
+    line_map.insert(line, prev || covered)
+    cov.files.insert(norm, move line_map)
+}
+
+/// Resolves line coverage for a scanned root-relative `rel_path` (exact match first, then
+/// unambiguous suffix match against `/workspace/<rel_path>` style absolute coverage paths).
+pub fn CoverageMap.lookup_file(cov: CoverageMap, rel_path: str) -> Option<Map<u32, bool>> {
+    if cov.files.lookup(rel_path) is .Some(exact) {
+        return .Some(exact)
+    }
+    let needle = "/$rel_path"
+    for k in cov.files.keys_view() {
+        if k.ends_with(needle) {
+            return cov.files.lookup(k)
+        }
+    }
+    .None
+}
+
+priv fn try_parse_u64(s: str) -> Option<u64> {
+    let parsed: Option<u64> = try { std.num.parse_u64(s)? }
+    parsed
+}
+
+priv fn normalize_cov_path(raw: str) -> str {
+    let trimmed = raw.trim().replace("\\", "/")
+    if trimmed.starts_with("./") {
+        let sub: view str = trimmed[2..trimmed.len()]
+        sub.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+priv fn contains_xxe_or_entity_decl(decl_text: str) -> bool {
+    let upper = std.bytes.Bytes.with_capacity(decl_text.len())
+    for i in 0..decl_text.len() {
+        let b = decl_text.byte(i)
+        upper.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    let u = upper.to_str() ?? ""
+    u.contains("<!ENTITY") || (u.contains("DOCTYPE") && (u.contains("SYSTEM") || u.contains("PUBLIC")))
+}
+
+/// Parses an LCOV (`TN:`, `SF:<path>`, `DA:<line>,<hits>`, `end_of_record`) report.
+pub fn parse_lcov_coverage(
+    report_path: str,
+    content: str,
+    mut into: CoverageMap,
+) -> Option<redline_core.shared.Warning> {
+    if content.len() > MAX_COVERAGE_BYTES {
+        return .Some(redline_core.shared.Warning {
+            kind: .MalformedCoverage
+            path: report_path.clone()
+            message: "coverage file exceeds ${MAX_COVERAGE_BYTES} byte limit"
+        })
+    }
+    let current_sf: str = ""
+    let saw_any_record = false
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        if line.starts_with("SF:") {
+            let sub: view str = line[3..line.len()]
+            current_sf = sub.trim()
+            saw_any_record = true
+        } else if line.starts_with("DA:") && !current_sf.is_empty() {
+            let sub_v: view str = line[3..line.len()]
+            let sub = sub_v.to_owned()
+            let parts = sub.split(",")
+            if parts.len() >= 2 {
+                let ln_opt = try_parse_u64(parts[0].trim())
+                let hits_opt = try_parse_u64(parts[1].trim())
+                if ln_opt is .Some(ln) && hits_opt is .Some(hits) {
+                    into.record_line(current_sf, ln.to_u32(), hits > 0)
+                } else {
+                    return .Some(redline_core.shared.Warning {
+                        kind: .MalformedCoverage
+                        path: report_path.clone()
+                        message: "malformed LCOV DA record '$line'"
+                    })
+                }
+            }
+        } else if line == "end_of_record" {
+            current_sf = ""
+        }
+    }
+
+    if !saw_any_record && !content.trim().is_empty() {
+        return .Some(redline_core.shared.Warning {
+            kind: .MalformedCoverage
+            path: report_path.clone()
+            message: "LCOV coverage file contained zero SF: records"
+        })
+    }
+    .None
+}
+
+/// Parses either a JaCoCo XML (`<report><package name="a/b"><sourcefile name="Foo.kt"><line nr="1" ci="2" mi="0"/>`)
+/// or Cobertura XML (`<coverage><packages><package><classes><class filename="src/app.ts"><lines><line number="1" hits="3"/>`)
+/// report using Blood's bounded `pkg/xml.Scanner`, rejecting DTD `<!ENTITY>` / XXE declarations.
+pub fn parse_xml_coverage(
+    report_path: str,
+    content: str,
+    mut into: CoverageMap,
+) -> Option<redline_core.shared.Warning> {
+    if content.len() > MAX_COVERAGE_BYTES {
+        return .Some(redline_core.shared.Warning {
+            kind: .MalformedCoverage
+            path: report_path.clone()
+            message: "XML coverage file exceeds ${MAX_COVERAGE_BYTES} byte limit"
+        })
+    }
+
+    let scanner = xml.Scanner.with_options(xml.Options {
+        max_token_bytes: MAX_XML_TOKEN_BYTES
+        max_buffer_bytes: MAX_COVERAGE_BYTES + 4096
+        reject_duplicate_attrs: true
+    })
+    if (try scanner.try_push(content)).is_err() {
+        return .Some(redline_core.shared.Warning {
+            kind: .MalformedCoverage
+            path: report_path.clone()
+            message: "XML coverage input overflowed bounded scanner buffer"
+        })
+    }
+    scanner.finish()
+
+    let is_jacoco = false
+    let is_cobertura = false
+    let current_pkg: str = ""
+    let current_sourcefile: str = ""
+    let current_class_file: str = ""
+
+    loop {
+        let step = match try scanner.next() {
+            .Ok(s) => s
+            .Err(err) => {
+                return .Some(redline_core.shared.Warning {
+                    kind: .MalformedCoverage
+                    path: report_path.clone()
+                    message: "malformed XML coverage syntax: $err"
+                })
+            }
+        }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .Declaration => {
+                        let decl_raw = std.text.from_utf8_slice(token.content(buf)) ?? ""
+                        if contains_xxe_or_entity_decl(decl_raw) {
+                            return .Some(redline_core.shared.Warning {
+                                kind: .MalformedCoverage
+                                path: report_path.clone()
+                                message: "rejected XML coverage report containing DTD ENTITY or external SYSTEM/PUBLIC reference"
+                            })
+                        }
+                    }
+                    .StartTag | .EmptyTag => {
+                        let is_empty_tag = token.kind is .EmptyTag
+                        if token.named(buf, "report") {
+                            is_jacoco = true
+                        } else if token.named(buf, "coverage") {
+                            is_cobertura = true
+                        } else if token.named(buf, "package") {
+                            if !is_empty_tag {
+                                if token.attr(buf, "name") is .Some(a) {
+                                    current_pkg = xml.decode(a.value(buf))
+                                }
+                            }
+                        } else if token.named(buf, "sourcefile") {
+                            if !is_empty_tag {
+                                if token.attr(buf, "name") is .Some(a) {
+                                    let sf_name = xml.decode(a.value(buf))
+                                    current_sourcefile = if current_pkg.is_empty() {
+                                        sf_name
+                                    } else {
+                                        "$current_pkg/$sf_name"
+                                    }
+                                }
+                            }
+                        } else if token.named(buf, "class") || token.named(buf, "file") {
+                            if !is_empty_tag {
+                                if token.attr(buf, "filename") is .Some(a) {
+                                    current_class_file = xml.decode(a.value(buf))
+                                } else if token.attr(buf, "name") is .Some(a) && is_cobertura {
+                                    current_class_file = xml.decode(a.value(buf))
+                                }
+                            }
+                        } else if token.named(buf, "line") {
+                            // JaCoCo `<line nr="10" mi="0" ci="3"/>`
+                            if is_jacoco && !current_sourcefile.is_empty() {
+                                if token.attr(buf, "nr") is .Some(nr_a) {
+                                    let nr_s = xml.decode(nr_a.value(buf))
+                                    let ci_s: str = match token.attr(buf, "ci") {
+                                        .Some(ci_a) => xml.decode(ci_a.value(buf))
+                                        .None => "0"
+                                    }
+                                    let mi_s: str = match token.attr(buf, "mi") {
+                                        .Some(mi_a) => xml.decode(mi_a.value(buf))
+                                        .None => "0"
+                                    }
+                                    let nr = try_parse_u64(nr_s) ?? 0
+                                    let ci = try_parse_u64(ci_s) ?? 0
+                                    let mi = try_parse_u64(mi_s) ?? 0
+                                    if nr > 0 && (ci > 0 || mi > 0) {
+                                        into.record_line(current_sourcefile, nr.to_u32(), ci > 0)
+                                    }
+                                }
+                            } else if !current_class_file.is_empty() {
+                                // Cobertura `<line number="12" hits="4"/>`
+                                if token.attr(buf, "number") is .Some(num_a) {
+                                    let num_s = xml.decode(num_a.value(buf))
+                                    let hits_s: str = match token.attr(buf, "hits") {
+                                        .Some(ha) => xml.decode(ha.value(buf))
+                                        .None => "0"
+                                    }
+                                    let nr = try_parse_u64(num_s) ?? 0
+                                    let hits = try_parse_u64(hits_s) ?? 0
+                                    if nr > 0 {
+                                        into.record_line(current_class_file, nr.to_u32(), hits > 0)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .EndTag => {
+                        if token.named(buf, "sourcefile") {
+                            current_sourcefile = ""
+                        } else if token.named(buf, "class") {
+                            current_class_file = ""
+                        } else if token.named(buf, "package") {
+                            current_pkg = ""
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+
+    if !is_jacoco && !is_cobertura {
+        return .Some(redline_core.shared.Warning {
+            kind: .MalformedCoverage
+            path: report_path.clone()
+            message: "unrecognized XML coverage root element (expected JaCoCo <report> or Cobertura <coverage>)"
+        })
+    }
+    .None
+}
+
+/// Auto-detects LCOV vs JaCoCo/Cobertura XML and merges line coverage into `into`.
+pub fn import_coverage_text(
+    report_path: str,
+    content: str,
+    mut into: CoverageMap,
+) -> Option<redline_core.shared.Warning> {
+    let trimmed = content.trim()
+    if trimmed.starts_with("<") {
+        parse_xml_coverage(report_path, content, mut into)
+    } else {
+        parse_lcov_coverage(report_path, content, mut into)
+    }
+}

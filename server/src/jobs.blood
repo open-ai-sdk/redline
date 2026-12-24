@@ -1,0 +1,199 @@
+/// Background maintenance jobs (`server/src/jobs`):
+/// 1. **GitHub PR decoration retry worker**: processes due `pending` decorations with monotonic
+///    `superseded` fencing and capped exponential backoff (`30s, 60s, 120s, ...` -> terminal `failed`
+///    after `MAX_DECORATION_ATTEMPTS = 8`).
+/// 2. **30-day PR retention purge**: deletes pull-request `analyses` (and cascading PR `issues`,
+///    `taint_steps`, `metrics`, `dependencies`, `github_decorations`, plus PR `branches`) whose
+///    latest PR analysis is older than 30 days (`2_592_000` seconds), skipping any PR with a recent
+///    analysis.
+/// 3. **Expired session & sign-in throttle cleanup**: removes expired rows from `sessions` and
+///    `sign_in_throttle`.
+namespace redline_server
+
+pub const MAX_DECORATION_ATTEMPTS: i64 = 8
+pub const PR_RETENTION_SECS: i64 = 2_592_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MaintenanceStats {
+    pub decorations_processed: u64
+    pub pr_analyses_purged: u64
+    pub expired_sessions_purged: u64
+}
+
+pub fn compute_decoration_retry_delay_secs(attempts: i64) -> i64 {
+    let shift = std.num.clamp<i64>(attempts - 1, 0, 8)
+    let delay: i64 = 30 * (1u64 << shift.to_u64()).to_i64()
+    std.num.min<i64>(delay, 3600)
+}
+
+/// Processes up to `batch_limit` due `pending` GitHub decorations with `superseded` fencing.
+pub fn run_decoration_retry_job_pg(
+    mut conn: pg.Conn,
+    cfg: ServerConfig,
+    mut token_cache: InstallationTokenCache,
+    now_epoch: i64,
+    batch_limit: u64,
+) -> u64 needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let lim = if batch_limit == 0 { 10 } else { batch_limit }
+    let p: [pg.Param; 2] = [pg.Param.text("$now_epoch"), pg.Param.text("$lim")]
+    let .Ok(qr) = try conn.query(
+        """
+SELECT analysis_id, attempts
+FROM github_decorations
+WHERE state = 'pending' AND next_at_epoch <= $1::bigint
+ORDER BY next_at_epoch ASC, analysis_id ASC
+LIMIT $2::bigint
+""",
+        p,
+        0,
+        .None,
+    ) else {
+        return 0
+    }
+
+    let processed: u64 = 0
+    for r in 0..qr.rows.len() {
+        let aid = cell_i64(qr, r, 0) ?? 0
+        let prev_attempts = cell_i64(qr, r, 1) ?? 0
+        if aid <= 0 { continue }
+        processed += 1
+
+        match deliver_pr_decoration_once(mut conn, cfg, mut token_cache, aid, now_epoch) {
+            .Ok(_) => {}
+            .Err(err_msg) => {
+                let next_attempts = prev_attempts + 1
+                if next_attempts >= MAX_DECORATION_ATTEMPTS {
+                    let fp: [pg.Param; 3] = [
+                        pg.Param.text("$next_attempts"),
+                        pg.Param.text(err_msg),
+                        pg.Param.text("$aid"),
+                    ]
+                    let _ = (try conn.exec(
+                        """
+UPDATE github_decorations
+SET state = 'failed', attempts = $1::integer, last_error = $2
+WHERE analysis_id = $3::bigint AND state = 'pending'
+""",
+                        fp,
+                        0,
+                        .None,
+                    )).is_ok()
+                } else {
+                    let wait = compute_decoration_retry_delay_secs(next_attempts)
+                    let next_at = now_epoch + wait
+                    let rp: [pg.Param; 4] = [
+                        pg.Param.text("$next_attempts"),
+                        pg.Param.text("$next_at"),
+                        pg.Param.text(err_msg),
+                        pg.Param.text("$aid"),
+                    ]
+                    let _ = (try conn.exec(
+                        """
+UPDATE github_decorations
+SET attempts = $1::integer, next_at_epoch = $2::bigint, last_error = $3
+WHERE analysis_id = $4::bigint AND state = 'pending'
+""",
+                        rp,
+                        0,
+                        .None,
+                    )).is_ok()
+                }
+            }
+        }
+    }
+    processed
+}
+
+/// Purges pull-request analyses (and cascading PR issues/taint_steps/metrics/dependencies/decorations)
+/// where the PR's most recent analysis is older than `PR_RETENTION_SECS` (30 days).
+pub fn run_pr_retention_purge_pg(
+    mut conn: pg.Conn,
+    now_epoch: i64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let cutoff = now_epoch - PR_RETENTION_SECS
+    let p: [pg.Param; 1] = [pg.Param.text("$cutoff")]
+    // Identify `(project_id, branch)` PR buckets whose newest analysis is older than `cutoff`
+    let .Ok(stale_qr) = try conn.query(
+        """
+SELECT project_id, branch
+FROM analyses
+WHERE pull_request IS NOT NULL
+GROUP BY project_id, branch
+HAVING MAX(received_epoch) < $1::bigint
+""",
+        p,
+        0,
+        .None,
+    ) else {
+        return 0
+    }
+
+    let purged_analyses: u64 = 0
+    for r in 0..stale_qr.rows.len() {
+        let pid = cell_i64(stale_qr, r, 0) ?? 0
+        let br = cell_str(stale_qr, r, 1) ?? ""
+        if pid <= 0 || br.is_empty() { continue }
+        let dp: [pg.Param; 3] = [pg.Param.text("$pid"), pg.Param.text(br), pg.Param.text("$cutoff")]
+        if (try conn.exec(
+            "DELETE FROM analyses WHERE project_id = $1::bigint AND branch = $2 AND received_epoch < $3::bigint",
+            dp,
+            0,
+            .None,
+        )) is .Ok(deleted_n) {
+            if deleted_n > 0 {
+                purged_analyses += deleted_n.to_u64()
+            }
+        }
+        let bp: [pg.Param; 2] = [pg.Param.text("$pid"), pg.Param.text(br)]
+        let _ = (try conn.exec(
+            """
+DELETE FROM branches b
+WHERE b.project_id = $1::bigint
+  AND b.name = $2
+  AND b.is_pull_request = true
+  AND NOT EXISTS (SELECT 1 FROM analyses a WHERE a.project_id = b.project_id AND a.branch = b.name)
+""",
+            bp,
+            0,
+            .None,
+        )).is_ok()
+    }
+    purged_analyses
+}
+
+/// Cleans up expired browser sessions and stale `sign_in_throttle` windows.
+pub fn run_session_and_throttle_cleanup_pg(
+    mut conn: pg.Conn,
+    now_epoch: i64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let p: [pg.Param; 1] = [pg.Param.text("$now_epoch")]
+    let purged: u64 = match try conn.exec("DELETE FROM sessions WHERE expires_epoch <= $1::bigint", p, 0, .None) {
+        .Ok(n) if n > 0 => n.to_u64()
+        _ => 0
+    }
+    let stale_win = now_epoch - THROTTLE_WINDOW_SECS
+    let tp: [pg.Param; 2] = [pg.Param.text("$now_epoch"), pg.Param.text("$stale_win")]
+    let _ = (try conn.exec(
+        "DELETE FROM sign_in_throttle WHERE blocked_until_epoch < $1::bigint AND window_start_epoch < $2::bigint",
+        tp,
+        0,
+        .None,
+    )).is_ok()
+    purged
+}
+
+pub fn run_all_maintenance_jobs_pg(
+    mut conn: pg.Conn,
+    cfg: ServerConfig,
+    mut token_cache: InstallationTokenCache,
+    now_epoch: i64,
+) -> MaintenanceStats needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let dec_n = run_decoration_retry_job_pg(mut conn, cfg, mut token_cache, now_epoch, 10)
+    let pr_n = run_pr_retention_purge_pg(mut conn, now_epoch)
+    let sess_n = run_session_and_throttle_cleanup_pg(mut conn, now_epoch)
+    MaintenanceStats {
+        decorations_processed: dec_n
+        pr_analyses_purged: pr_n
+        expired_sessions_purged: sess_n
+    }
+}

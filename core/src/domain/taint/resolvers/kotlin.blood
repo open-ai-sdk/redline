@@ -1,0 +1,117 @@
+/// Kotlin cross-file package & import resolver (`taint/resolvers/kotlin`).
+///
+/// Resolves:
+/// 1. Same-package top-level functions & class methods across `.kt` files declaring the same `package`.
+/// 2. Explicit imports (`import com.acme.service.processOrder`, `import com.acme.service.processOrder as runSvc`).
+/// 3. Wildcard package imports (`import com.acme.repo.*`) and `ClassName.method(...)` / receiver methods.
+namespace redline_core.domain.taint.resolvers.kotlin
+
+priv fn split_kotlin_fqn(fqn: str) -> (str, str) {
+    let clean = fqn.trim()
+    let segs = clean.split(".")
+    if segs.len() <= 1 {
+        return ("", clean)
+    }
+    let pkg_parts: Vec<str> = []
+    for i in 0..(segs.len() - 1) {
+        pkg_parts.push(segs[i].clone())
+    }
+    (std.text.join(pkg_parts, "."), segs[segs.len() - 1].clone())
+}
+
+pub fn resolve_kotlin_callee(
+    caller_rel_path: str,
+    caller_pkg: str,
+    imports: [redline_core.domain.taint.ImportBindingFact],
+    callee_name: str,
+    arity: u32,
+    summaries: [redline_core.domain.taint.FunctionTaintSummary],
+) -> Option<u64> {
+    let clean = callee_name.trim()
+    if clean.is_empty() { return .None }
+
+    let wildcard_pkgs: Vec<str> = []
+    for imp in imports {
+        if imp.imported_symbol == "*" {
+            let spec = imp.module_spec.trim()
+            let pkg = if spec.ends_with(".*") {
+                let v: view str = spec[0..spec.len() - 2]
+                v.to_owned()
+            } else {
+                spec
+            }
+            wildcard_pkgs.push(pkg)
+        }
+    }
+
+    // 1. Qualified or receiver call `objOrClass.method(...)`
+    if (try clean.find(".")) is .Ok(dp) {
+        let lhs_v: view str = clean[0..dp]
+        let rhs_v: view str = clean[dp + 1..clean.len()]
+        if rhs_v.contains(".") { return .None }
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+
+        // Check if `lhs` is an imported class `import com.acme.repo.OrderRepo`
+        let imported_cls_pkg: Option<(str, str)> = .None
+        for imp in imports {
+            if imp.local_name == lhs && imp.imported_symbol != "*" {
+                let (ipkg, icls) = split_kotlin_fqn(imp.module_spec)
+                imported_cls_pkg = .Some((ipkg, icls))
+                break
+            }
+        }
+
+        let matched: Option<u64> = .None
+        for idx in 0..summaries.len() {
+            let s = summaries[idx]
+            if !(s.lang is .Kotlin) || s.file_path == caller_rel_path { continue }
+            if s.fn_name != rhs || s.arity != arity || s.receiver_type.is_empty() { continue }
+            let ok = match imported_cls_pkg {
+                .Some((ipkg, icls)) => s.package_or_module == ipkg && s.receiver_type == icls
+                .None => {
+                    let same_pkg = s.package_or_module == caller_pkg
+                    let wild_ok = wildcard_pkgs.contains(s.package_or_module)
+                    (same_pkg || wild_ok) && (s.receiver_type == lhs || (lhs.len() > 0 && lhs.byte(0) >= 'a' && lhs.byte(0) <= 'z'))
+                }
+            }
+            if ok {
+                if matched.is_some() { return .None }
+                matched = .Some(idx)
+            }
+        }
+        return matched
+    }
+
+    // 2. Explicit function import `import com.acme.service.processOrder [as alias]`
+    for imp in imports {
+        if imp.local_name == clean && imp.imported_symbol != "*" {
+            let (ipkg, ifn) = split_kotlin_fqn(imp.module_spec)
+            let matched: Option<u64> = .None
+            for idx in 0..summaries.len() {
+                let s = summaries[idx]
+                if !(s.lang is .Kotlin) || s.file_path == caller_rel_path { continue }
+                if !s.receiver_type.is_empty() { continue }
+                if s.package_or_module == ipkg && s.fn_name == ifn && s.arity == arity {
+                    if matched.is_some() { return .None }
+                    matched = .Some(idx)
+                }
+            }
+            return matched
+        }
+    }
+
+    // 3. Same-package or wildcard-imported top-level function
+    let matched: Option<u64> = .None
+    for idx in 0..summaries.len() {
+        let s = summaries[idx]
+        if !(s.lang is .Kotlin) || s.file_path == caller_rel_path { continue }
+        if !s.receiver_type.is_empty() { continue }
+        if s.fn_name != clean || s.arity != arity { continue }
+        if s.package_or_module == caller_pkg || wildcard_pkgs.contains(s.package_or_module) {
+            if matched.is_some() { return .None }
+            matched = .Some(idx)
+        }
+    }
+    matched
+}

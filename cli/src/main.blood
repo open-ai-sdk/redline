@@ -1,0 +1,903 @@
+/// `redline` CLI entry point (`scan`, `sbom`, `upload`, `--version`, `help`).
+///
+/// Exit codes:
+/// - `0`: Success (or Quality Gate `passed`, or `partial` when `--fail-on-incomplete` is not set)
+/// - `1`: Quality Gate `failed` (or `partial` with `--fail-on-incomplete`)
+/// - `2`: CLI usage, validation, I/O, or network error
+namespace redline_cli
+
+pub struct CliOutcome {
+    pub code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+pub fn usage_text() -> str {
+    """
+redline — pure-Blood static code scanner
+
+Usage:
+  redline --version | version
+  redline --help | help
+  redline scan [path] [options]
+  redline sbom [path] [--format cyclonedx|spdx] [--output <file>] [--config <file>]
+  redline upload --saved <file.json.gz> --url <url> --project <key> --branch <name> --commit <sha> [pr-flags]
+
+Scan options:
+  --format <text|json|sarif>       Output format (default: text)
+  --output <file>                  Write report to file instead of stdout
+  --config <file>                  Path to redline.toml (auto-loads ./redline.toml if present)
+  --rules <file.toml>              Custom declarative TOML rules file (TOML 1.0 only)
+  --coverage <file>                Import LCOV, JaCoCo XML, or Cobertura XML coverage (repeatable)
+  --new-code <git-ref>             Diff against merge-base with <git-ref> using git object reads
+  --baseline <file>                Filter findings present in local redline-baseline.json
+  --write-baseline <file>          Write current findings to local redline-baseline.json
+  --cache[=<dir>]                  Opt-in content-addressed scan cache (default: .redline/cache)
+  --jobs <N>                       Worker subprocess pool concurrency (default: 4)
+  --no-isolation                   Run file parsing in-process instead of isolated __worker pool
+  --sandbox <off|best-effort|require> Worker sandbox policy (default: best-effort)
+  --fail-on-incomplete             Exit 1 when gate state is 'partial' (incomplete_files > 0)
+  --save-upload <file.json.gz>     Write secretless gzipped upload payload for split CI
+  --upload                         Upload scan directly to --url (requires token, project, branch, commit)
+  --pull-rules                     Fetch active rule profile & custom TOML rules from server
+
+Upload & PR metadata flags:
+  --url <server-url>               Redline server base URL (or REDLINE_URL)
+  --token <api-token>              Project API token (or REDLINE_TOKEN)
+  --project <key>                  Project key ([a-zA-Z0-9._-])
+  --branch <name>                  Branch name
+  --commit <sha>                   Analyzed commit SHA (7..=64 hex chars)
+  --version <ver>                  Optional release version label
+  --repository <owner/name>        GitHub repository slug (required for PR decoration)
+  --pull-request <number>          Pull request number
+  --pull-request-base <branch>     Pull request target base branch
+  --pull-request-head <branch>     Pull request source head branch
+  --pull-request-head-sha <sha>    Pull request 40/64-hex head SHA
+  --allow-http                     Allow cleartext http:// server URL for local development
+
+Exit codes:
+  0  Success (or quality gate passed / partial default)
+  1  Quality gate failed
+  2  CLI usage or operational error
+"""
+}
+
+priv fn err_outcome(msg: str) -> CliOutcome {
+    CliOutcome {
+        code: redline_core.domain.EXIT_ERROR
+        stdout: ""
+        stderr: "redline: ${redline_cli.report.terminal_safe(msg)}\n"
+    }
+}
+
+priv fn parse_u64_flag(raw: str, flag_name: str) -> Result<u64, str> {
+    let parsed: Option<u64> = try { std.num.parse_u64(raw)? }
+    match parsed {
+        .Some(v) => .Ok(v)
+        .None => .Err("invalid integer '$raw' for $flag_name")
+    }
+}
+
+/// Pure fast-path argument dispatcher for `--version` / `help` / unknown subcommands (used by fast unit tests).
+pub fn dispatch_args(args: [str]) -> CliOutcome {
+    if args.is_empty() {
+        return CliOutcome { code: redline_core.domain.EXIT_OK, stdout: usage_text(), stderr: "" }
+    }
+    let first = args[0]
+    if first == "--version" || first == "-V" || first == "version" {
+        return CliOutcome {
+            code: redline_core.domain.EXIT_OK
+            stdout: "${redline_core.version_banner()}\n"
+            stderr: ""
+        }
+    }
+    if first == "--help" || first == "-h" || first == "help" {
+        return CliOutcome { code: redline_core.domain.EXIT_OK, stdout: usage_text(), stderr: "" }
+    }
+    err_outcome("unknown command '$first' (try 'redline --help')")
+}
+
+priv fn load_scan_config_from_opt_path(
+    explicit_path: Option<str>,
+    target_dir: str,
+) -> Result<redline_core.domain.ScanConfig, str> needs { std.sys.Fs } {
+    match explicit_path {
+        .Some(cfg_p) => {
+            let bytes = match try std.sys.Fs.read_regular_bounded_nofollow(cfg_p, 524_288) {
+                .Ok(b) => b
+                .Err(_) => return .Err("cannot read config file '$cfg_p'")
+            }
+            let text = match try bytes.to_str() {
+                .Ok(s) => s
+                .Err(_) => return .Err("config file '$cfg_p' is not valid UTF-8")
+            }
+            match try redline_core.domain.parse_scan_config(text) {
+                .Ok(c) => .Ok(c)
+                .Err(e) => .Err("invalid config '$cfg_p': $e")
+            }
+        }
+        .None => {
+            let auto_p = std.path.join(target_dir, "redline.toml")
+            if (try std.sys.Fs.read_regular_bounded_nofollow(auto_p, 524_288)) is .Ok(b) {
+                let text = match try b.to_str() {
+                    .Ok(s) => s
+                    .Err(_) => return .Err("config file '$auto_p' is not valid UTF-8")
+                }
+                match try redline_core.domain.parse_scan_config(text) {
+                    .Ok(c) => return .Ok(c)
+                    .Err(e) => return .Err("invalid config '$auto_p': $e")
+                }
+            }
+            .Ok(redline_core.domain.ScanConfig.default_config())
+        }
+    }
+}
+
+priv fn run_sbom_command(tail: [str]) -> CliOutcome needs { std.sys.Fs } {
+    let target_path: str = "."
+    let saw_positional = false
+    let format_str: str = "cyclonedx"
+    let output_file: Option<str> = .None
+    let config_file: Option<str> = .None
+
+    let i: u64 = 0
+    while i < tail.len() {
+        let a = tail[i]
+        if a == "--help" || a == "-h" {
+            return CliOutcome { code: redline_core.domain.EXIT_OK, stdout: usage_text(), stderr: "" }
+        } else if a == "--format" {
+            if i + 1 >= tail.len() { return err_outcome("--format requires cyclonedx or spdx") }
+            format_str = tail[i + 1].clone()
+            i += 2
+        } else if a == "--output" || a == "-o" {
+            if i + 1 >= tail.len() { return err_outcome("$a requires a file path") }
+            output_file = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--config" {
+            if i + 1 >= tail.len() { return err_outcome("--config requires a file path") }
+            config_file = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a.starts_with("-") {
+            return err_outcome("unknown sbom option '$a'")
+        } else if !saw_positional {
+            target_path = a.clone()
+            saw_positional = true
+            i += 1
+        } else {
+            return err_outcome("unexpected extra argument '$a'")
+        }
+    }
+
+    if format_str != "cyclonedx" && format_str != "spdx" {
+        return err_outcome("unsupported SBOM --format '$format_str' (expected 'cyclonedx' or 'spdx')")
+    }
+
+    let cfg = match load_scan_config_from_opt_path(config_file, target_path) {
+        .Ok(c) => c
+        .Err(m) => return err_outcome(m)
+    }
+    let (deps, warnings) = match redline_core.app.collect_workspace_dependencies(target_path, cfg) {
+        .Ok(pair) => pair
+        .Err(m) => return err_outcome(m)
+    }
+
+    let rendered: str = if format_str == "spdx" {
+        redline_cli.report.render_spdx_sbom("workspace", deps.view_of())
+    } else {
+        redline_cli.report.render_cyclonedx_sbom("workspace", deps.view_of())
+    }
+
+    let warn_buf = std.bytes.Bytes.new()
+    for w in warnings {
+        warn_buf.push_str("redline warning [${w.kind}] ${redline_cli.report.terminal_safe(w.path)}: ${redline_cli.report.terminal_safe(w.message)}\n")
+    }
+    let stderr_str = warn_buf.to_str() ?? ""
+
+    if output_file is .Some(out_p) {
+        if (try std.sys.Fs.write_atomic(out_p, rendered)).is_err() {
+            return err_outcome("failed writing SBOM output to '$out_p'")
+        }
+        return CliOutcome { code: redline_core.domain.EXIT_OK, stdout: "", stderr: stderr_str }
+    }
+    CliOutcome { code: redline_core.domain.EXIT_OK, stdout: rendered, stderr: stderr_str }
+}
+
+/// Runs `redline upload --saved <file>` over an injected `http.Client` (enabling deterministic loopback tests).
+pub fn execute_upload_command_with_client(
+    tail: [str],
+) -> CliOutcome needs { std.sys.Fs, std.sys.Env, http.Client } {
+    let saved_file: Option<str> = .None
+    let url_opt: Option<str> = std.sys.Env.var("REDLINE_URL")
+    let token_opt: Option<str> = std.sys.Env.var("REDLINE_TOKEN")
+    let project_opt: Option<str> = .None
+    let branch_opt: Option<str> = .None
+    let commit_opt: Option<str> = .None
+    let version_opt: Option<str> = .None
+    let repo_opt: Option<str> = .None
+    let pr_num_opt: Option<u64> = .None
+    let pr_base_opt: Option<str> = .None
+    let pr_head_opt: Option<str> = .None
+    let pr_head_sha_opt: Option<str> = .None
+
+    let i: u64 = 0
+    while i < tail.len() {
+        let a = tail[i]
+        if a == "--help" || a == "-h" {
+            return CliOutcome { code: redline_core.domain.EXIT_OK, stdout: usage_text(), stderr: "" }
+        } else if a == "--allow-http" {
+            i += 1
+        } else if a == "--saved" {
+            if i + 1 >= tail.len() { return err_outcome("--saved requires a file path") }
+            saved_file = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--url" {
+            if i + 1 >= tail.len() { return err_outcome("--url requires a server URL") }
+            url_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--token" {
+            if i + 1 >= tail.len() { return err_outcome("--token requires an API token") }
+            token_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--project" {
+            if i + 1 >= tail.len() { return err_outcome("--project requires a project key") }
+            project_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--branch" {
+            if i + 1 >= tail.len() { return err_outcome("--branch requires a branch name") }
+            branch_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--commit" {
+            if i + 1 >= tail.len() { return err_outcome("--commit requires a commit SHA") }
+            commit_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--version" {
+            if i + 1 >= tail.len() { return err_outcome("--version requires a version label") }
+            version_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--repository" {
+            if i + 1 >= tail.len() { return err_outcome("--repository requires owner/name") }
+            repo_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--pull-request" {
+            if i + 1 >= tail.len() { return err_outcome("--pull-request requires a PR number") }
+            match parse_u64_flag(tail[i + 1], "--pull-request") {
+                .Ok(n) => { pr_num_opt = .Some(n) }
+                .Err(m) => return err_outcome(m)
+            }
+            i += 2
+        } else if a == "--pull-request-base" {
+            if i + 1 >= tail.len() { return err_outcome("--pull-request-base requires a branch name") }
+            pr_base_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--pull-request-head" {
+            if i + 1 >= tail.len() { return err_outcome("--pull-request-head requires a branch name") }
+            pr_head_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--pull-request-head-sha" {
+            if i + 1 >= tail.len() { return err_outcome("--pull-request-head-sha requires a 40/64-hex SHA") }
+            pr_head_sha_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else {
+            return err_outcome("unknown upload option '$a'")
+        }
+    }
+
+    let .Some(saved_p) = saved_file else {
+        return err_outcome("upload requires --saved <file.json.gz>")
+    }
+    let raw_saved = match try std.sys.Fs.read_regular_bounded_nofollow(
+        saved_p,
+        redline_core.shared.MAX_UPLOAD_COMPRESSED_BYTES + 1,
+    ) {
+        .Ok(b) => std.bytes.Bytes.into_vec(move b)
+        .Err(_) => return err_outcome("cannot read saved upload file '$saved_p' (missing, symlink, or >16 MiB)")
+    }
+
+    let overrides = redline_cli.upload.SavedUploadOverrides {
+        project: project_opt ?? ""
+        branch: branch_opt ?? ""
+        commit: commit_opt ?? ""
+        version: version_opt
+        repository: repo_opt
+        pull_request_number: pr_num_opt
+        pull_request_base: pr_base_opt
+        pull_request_head: pr_head_opt
+        pull_request_head_sha: pr_head_sha_opt
+    }
+
+    let (payload, gz_body) = match redline_cli.upload.prepare_saved_upload_bytes(raw_saved.view_of(), overrides) {
+        .Ok(pair) => pair
+        .Err(m) => return err_outcome(m)
+    }
+
+    let status = match redline_cli.upload.post_upload_http(url_opt ?? "", token_opt ?? "", move gz_body) {
+        .Ok(st) => st
+        .Err(m) => return err_outcome(m)
+    }
+
+    let code = redline_core.domain.gate_exit_code(payload.report.gate, false)
+    CliOutcome {
+        code
+        stdout: "Uploaded analysis for project '${redline_cli.report.terminal_safe(payload.project)}' (HTTP $status, gate=${payload.report.gate.state.as_str()})\n"
+        stderr: ""
+    }
+}
+
+/// Runs `redline scan` over an injected `http.Client`.
+pub fn execute_scan_command_with_client(
+    tail: [str],
+) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } {
+    let target_path: str = "."
+    let saw_positional = false
+    let format_str: str = "text"
+    let output_file: Option<str> = .None
+    let config_file: Option<str> = .None
+    let rules_files: Vec<str> = []
+    let coverage_files: Vec<str> = []
+    let new_code_ref: Option<str> = .None
+    let baseline_file: Option<str> = .None
+    let write_baseline_file: Option<str> = .None
+    let fail_on_incomplete_flag = false
+    let save_upload_file: Option<str> = .None
+    let do_upload = false
+    let do_pull_rules = false
+    let cache_dir_opt: Option<str> = .None
+    let jobs_opt: Option<u64> = .None
+    let no_isolation_flag = false
+    let sandbox_mode: redline_cli.worker.SandboxMode = .BestEffort
+
+    let url_opt: Option<str> = std.sys.Env.var("REDLINE_URL")
+    let token_opt: Option<str> = std.sys.Env.var("REDLINE_TOKEN")
+    let project_opt: Option<str> = .None
+    let branch_opt: Option<str> = .None
+    let commit_opt: Option<str> = .None
+    let version_opt: Option<str> = .None
+    let repo_opt: Option<str> = .None
+    let pr_num_opt: Option<u64> = .None
+    let pr_base_opt: Option<str> = .None
+    let pr_head_opt: Option<str> = .None
+    let pr_head_sha_opt: Option<str> = .None
+
+    let i: u64 = 0
+    while i < tail.len() {
+        let a = tail[i]
+        if a == "--help" || a == "-h" {
+            return CliOutcome { code: redline_core.domain.EXIT_OK, stdout: usage_text(), stderr: "" }
+        } else if a == "--fail-on-incomplete" {
+            fail_on_incomplete_flag = true
+            i += 1
+        } else if a == "--upload" {
+            do_upload = true
+            i += 1
+        } else if a == "--pull-rules" {
+            do_pull_rules = true
+            i += 1
+        } else if a == "--allow-http" {
+            i += 1
+        } else if a == "--no-isolation" {
+            no_isolation_flag = true
+            i += 1
+        } else if a == "--cache" {
+            if i + 1 < tail.len() && !tail[i + 1].starts_with("-") && saw_positional {
+                cache_dir_opt = .Some(tail[i + 1].clone())
+                i += 2
+            } else {
+                cache_dir_opt = .Some(redline_cli.cache.DEFAULT_RELATIVE_CACHE_DIR)
+                i += 1
+            }
+        } else if a.starts_with("--cache=") {
+            let cv: view str = a[8..a.len()]
+            let cdir = cv.trim()
+            cache_dir_opt = .Some(if cdir.is_empty() { redline_cli.cache.DEFAULT_RELATIVE_CACHE_DIR } else { cdir })
+            i += 1
+        } else if a == "--jobs" || a == "-j" {
+            if i + 1 >= tail.len() { return err_outcome("$a requires a positive worker count") }
+            match parse_u64_flag(tail[i + 1], a) {
+                .Ok(n) => {
+                    if n == 0 { return err_outcome("$a must be >= 1") }
+                    jobs_opt = .Some(n)
+                }
+                .Err(m) => return err_outcome(m)
+            }
+            i += 2
+        } else if a == "--sandbox" {
+            if i + 1 >= tail.len() { return err_outcome("--sandbox requires off, best-effort, or require") }
+            match redline_cli.worker.SandboxMode.from_str(tail[i + 1]) {
+                .Some(sm) => { sandbox_mode = sm }
+                .None => return err_outcome("invalid --sandbox '${tail[i + 1]}' (expected off, best-effort, or require)")
+            }
+            i += 2
+        } else if a == "--format" {
+            if i + 1 >= tail.len() { return err_outcome("--format requires text, json, or sarif") }
+            format_str = tail[i + 1].clone()
+            i += 2
+        } else if a == "--output" || a == "-o" {
+            if i + 1 >= tail.len() { return err_outcome("$a requires a file path") }
+            output_file = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--config" {
+            if i + 1 >= tail.len() { return err_outcome("--config requires a file path") }
+            config_file = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--rules" {
+            if i + 1 >= tail.len() { return err_outcome("--rules requires a TOML file path") }
+            rules_files.push(tail[i + 1].clone())
+            i += 2
+        } else if a == "--coverage" {
+            if i + 1 >= tail.len() { return err_outcome("--coverage requires a file path") }
+            coverage_files.push(tail[i + 1].clone())
+            i += 2
+        } else if a == "--new-code" {
+            if i + 1 >= tail.len() { return err_outcome("--new-code requires a git ref") }
+            new_code_ref = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--baseline" {
+            if i + 1 >= tail.len() { return err_outcome("--baseline requires a file path") }
+            baseline_file = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--write-baseline" {
+            if i + 1 >= tail.len() { return err_outcome("--write-baseline requires a file path") }
+            write_baseline_file = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--save-upload" {
+            if i + 1 >= tail.len() { return err_outcome("--save-upload requires an output file path") }
+            save_upload_file = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--url" {
+            if i + 1 >= tail.len() { return err_outcome("--url requires a server URL") }
+            url_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--token" {
+            if i + 1 >= tail.len() { return err_outcome("--token requires an API token") }
+            token_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--project" {
+            if i + 1 >= tail.len() { return err_outcome("--project requires a project key") }
+            project_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--branch" {
+            if i + 1 >= tail.len() { return err_outcome("--branch requires a branch name") }
+            branch_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--commit" {
+            if i + 1 >= tail.len() { return err_outcome("--commit requires a commit SHA") }
+            commit_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--version" {
+            if i + 1 >= tail.len() { return err_outcome("--version requires a version label") }
+            version_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--repository" {
+            if i + 1 >= tail.len() { return err_outcome("--repository requires owner/name") }
+            repo_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--pull-request" {
+            if i + 1 >= tail.len() { return err_outcome("--pull-request requires a PR number") }
+            match parse_u64_flag(tail[i + 1], "--pull-request") {
+                .Ok(n) => { pr_num_opt = .Some(n) }
+                .Err(m) => return err_outcome(m)
+            }
+            i += 2
+        } else if a == "--pull-request-base" {
+            if i + 1 >= tail.len() { return err_outcome("--pull-request-base requires a branch name") }
+            pr_base_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--pull-request-head" {
+            if i + 1 >= tail.len() { return err_outcome("--pull-request-head requires a branch name") }
+            pr_head_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a == "--pull-request-head-sha" {
+            if i + 1 >= tail.len() { return err_outcome("--pull-request-head-sha requires a SHA") }
+            pr_head_sha_opt = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a.starts_with("-") {
+            return err_outcome("unknown scan option '$a'")
+        } else if !saw_positional {
+            target_path = a.clone()
+            saw_positional = true
+            i += 1
+        } else {
+            return err_outcome("unexpected extra argument '$a'")
+        }
+    }
+
+    // ADR-0029 hard ban: `--baseline` and `--write-baseline` MUST NOT be combined with `--upload` or `--save-upload`!
+    if (baseline_file.is_some() || write_baseline_file.is_some()) && (do_upload || save_upload_file.is_some()) {
+        return err_outcome("--baseline and --write-baseline cannot be combined with --upload or --save-upload (use server issue triage instead)")
+    }
+
+    // Secretless split PR scans (`--save-upload`) must never require or pull authenticated server rules.
+    if do_pull_rules && save_upload_file.is_some() {
+        return err_outcome("--pull-rules cannot be combined with secretless --save-upload")
+    }
+
+    if format_str != "text" && format_str != "json" && format_str != "sarif" {
+        return err_outcome("unsupported --format '$format_str' (expected 'text', 'json', or 'sarif')")
+    }
+
+    let cfg = match load_scan_config_from_opt_path(config_file, target_path) {
+        .Ok(c) => c
+        .Err(m) => return err_outcome(m)
+    }
+    if fail_on_incomplete_flag {
+        cfg.fail_on_incomplete = true
+    }
+
+    // Load local `--rules <file.toml>` (strictly TOML-only: reject `.yaml`/`.yml` extensions explicitly!)
+    let combined_rules_buf = std.bytes.Bytes.new()
+    for rf in rules_files {
+        if rf.ends_with(".yaml") || rf.ends_with(".yml") {
+            return err_outcome("custom rules file '$rf' rejected: Redline v1 accepts TOML (.toml) rules exclusively")
+        }
+        let rb = match try std.sys.Fs.read_regular_bounded_nofollow(
+            rf,
+            redline_core.domain.rules.MAX_CUSTOM_RULE_TOML_BYTES + 1,
+        ) {
+            .Ok(b) => b
+            .Err(_) => return err_outcome("cannot read custom rules file '$rf'")
+        }
+        let rtxt = match try rb.to_str() {
+            .Ok(s) => s
+            .Err(_) => return err_outcome("custom rules file '$rf' is not valid UTF-8")
+        }
+        // Validate each file standalone first so duplicate keys/depth/prefix collisions fail closed
+        if (try redline_core.domain.rules.parse_declarative_rules_toml(rtxt)) is .Err(e) {
+            return err_outcome("invalid custom rules in '$rf': $e")
+        }
+        combined_rules_buf.push_str(rtxt)
+        combined_rules_buf.push_byte('\n')
+    }
+
+    // Optional `--pull-rules` sync from `GET /api/v1/projects/{key}/rules`
+    if do_pull_rules {
+        let .Some(proj_k) = project_opt else {
+            return err_outcome("--pull-rules requires --project <key>")
+        }
+        let synced = match redline_cli.upload.pull_project_rules_http(url_opt ?? "", proj_k, token_opt ?? "") {
+            .Ok(s) => s
+            .Err(m) => return err_outcome(m)
+        }
+        for dr in synced.disabled_rules {
+            if !cfg.disabled_rules.contains(dr) {
+                cfg.disabled_rules.push(dr.clone())
+            }
+        }
+        if !synced.custom_rules_toml.trim().is_empty() {
+            if (try redline_core.domain.rules.parse_declarative_rules_toml(synced.custom_rules_toml)) is .Err(e) {
+                return err_outcome("server returned invalid custom TOML rules: $e")
+            }
+            combined_rules_buf.push_str(synced.custom_rules_toml)
+            combined_rules_buf.push_byte('\n')
+        }
+    }
+
+    let baseline_fps: Option<Set<str>> = match baseline_file {
+        .Some(bp) => {
+            let bb = match try std.sys.Fs.read_regular_bounded_nofollow(
+                bp,
+                redline_core.domain.MAX_BASELINE_BYTES + 1,
+            ) {
+                .Ok(b) => std.bytes.Bytes.into_vec(move b)
+                .Err(_) => return err_outcome("cannot read baseline file '$bp'")
+            }
+            match redline_core.domain.parse_baseline_json(bb.view_of()) {
+                .Ok(s) => .Some(s)
+                .Err(m) => return err_outcome("invalid baseline '$bp': $m")
+            }
+        }
+        .None => .None
+    }
+
+    if (sandbox_mode is .Require) && no_isolation_flag {
+        return err_outcome("--sandbox require cannot be combined with --no-isolation")
+    }
+
+    // Add custom relative `--cache` directory to `cfg.exclude` so the scanner self-excludes it!
+    if cache_dir_opt is .Some(cdir) {
+        let trimmed_c = cdir.trim()
+        if !trimmed_c.is_empty() && !trimmed_c.starts_with("/") && !cfg.exclude.contains(trimmed_c) {
+            cfg.exclude.push(trimmed_c)
+        }
+    }
+
+    let custom_rules_toml = combined_rules_buf.to_str() ?? ""
+    let scan_opts = redline_core.app.ScanRunOptions {
+        target_path: target_path.clone()
+        config: cfg.clone()
+        custom_rules_toml: custom_rules_toml.clone()
+        coverage_paths: coverage_files
+        new_code_ref
+        baseline_fingerprints: baseline_fps
+        dup_window_tokens: redline_core.domain.DEFAULT_CLONE_WINDOW_TOKENS
+        git_timeout_secs: redline_core.infra.DEFAULT_GIT_TIMEOUT_SECS
+    }
+
+    // Determine whether isolated `redline __worker` pool can spawn the current binary:
+    // Notice inside `blood test`, `Process.self_path()` is the test runner executable rather than
+    // the `redline` CLI binary unless `REDLINE_WORKER_EXE` is set or `self_path` ends with `redline`!
+    let worker_exe_opt: Option<str> = if no_isolation_flag {
+        .None
+    } else if std.sys.Env.var("REDLINE_WORKER_EXE") is .Some(custom_exe) && !custom_exe.is_empty() {
+        .Some(custom_exe)
+    } else if (try std.sys.Process.self_path()) is .Ok(sp) && (sp.ends_with("/redline") || sp == "redline") {
+        .Some(sp)
+    } else if jobs_opt.is_some() {
+        match try std.sys.Process.self_path() {
+            .Ok(sp) => .Some(sp)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+
+    if (sandbox_mode is .Require) && worker_exe_opt.is_none() {
+        return err_outcome("--sandbox require failed: kernel syscall sandboxing (seccomp-bpf / Seatbelt) is unavailable in pure-Blood v1")
+    }
+
+    let scan_out: redline_core.app.ScanRunOutput = if cache_dir_opt.is_none() && worker_exe_opt.is_none() {
+        match redline_core.app.run_scan(scan_opts) {
+            .Ok(o) => o
+            .Err(m) => return err_outcome(m)
+        }
+    } else {
+        let prep = match redline_core.app.prepare_scan_workspace(scan_opts) {
+            .Ok(p) => p
+            .Err(m) => return err_outcome(m)
+        }
+        let has_cache = cache_dir_opt.is_some()
+        let cache = match cache_dir_opt {
+            .Some(cdir) => {
+                match redline_cli.cache.ScanCache.open(target_path, cdir, cfg, custom_rules_toml) {
+                    .Ok(c) => c
+                    .Err(m) => return err_outcome(m)
+                }
+            }
+            .None => redline_cli.cache.ScanCache.empty_inactive()
+        }
+
+        let ordered_resps: Vec<Option<redline_core.app.WorkerResponse>> = Vec.with_capacity(prep.prepared_files.len())
+        let miss_indices: Vec<u64> = []
+        let miss_reqs: Vec<redline_core.app.WorkerRequest> = []
+
+        for idx in 0..prep.prepared_files.len() {
+            let pf = prep.prepared_files[idx]
+            let hit_opt: Option<redline_core.app.WorkerResponse> = if has_cache {
+                cache.lookup(pf.rel_path, pf.lang, pf.sha256)
+            } else {
+                .None
+            }
+            if hit_opt is .Some(hit) {
+                ordered_resps.push(.Some(hit))
+            } else {
+                ordered_resps.push(.None)
+                miss_indices.push(idx)
+                miss_reqs.push(pf.request.clone())
+            }
+        }
+
+        let extra_warnings: Vec<redline_core.shared.Warning> = []
+        let extra_incomplete: u64 = 0
+        let worker_crashes: u64 = 0
+
+        if !miss_reqs.is_empty() {
+            match worker_exe_opt {
+                .Some(exe_p) => {
+                    let batch_res = match redline_cli.worker.run_requests_in_worker_pool(
+                        exe_p,
+                        jobs_opt ?? redline_cli.worker.DEFAULT_WORKER_JOBS,
+                        sandbox_mode,
+                        miss_reqs.view_of(),
+                    ) {
+                        .Ok(b) => b
+                        .Err(m) => return err_outcome(m)
+                    }
+                    worker_crashes = batch_res.worker_crashes
+                    extra_incomplete = batch_res.incomplete_count
+                    for bw in move batch_res.warnings { extra_warnings.push(move bw) }
+                    for m_i in 0..miss_indices.len() {
+                        let orig_slot = miss_indices[m_i]
+                        if m_i < batch_res.responses.len() {
+                            if batch_res.responses[m_i] is .Some(wresp) {
+                                if has_cache {
+                                    cache.store(wresp.clone())
+                                }
+                                ordered_resps[orig_slot] = .Some(wresp.clone())
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    for m_i in 0..miss_indices.len() {
+                        let orig_slot = miss_indices[m_i]
+                        let req = miss_reqs[m_i].clone()
+                        let t0 = std.sys.Clock.now()
+                        let resp = redline_core.app.analyze_file_dto(req.clone())
+                        let elapsed_ns = std.sys.Clock.now() - t0
+                        if prep.file_budget_ns > 0 && elapsed_ns > prep.file_budget_ns {
+                            extra_warnings.push(redline_core.shared.Warning {
+                                kind: .DeadlineExceeded
+                                path: req.rel_path.clone()
+                                message: "file analysis (${elapsed_ns / 1_000_000} ms) exceeded file_timeout_ms (${cfg.file_timeout_ms} ms)"
+                            })
+                            extra_incomplete += 1
+                            continue
+                        }
+                        if has_cache {
+                            cache.store(resp.clone())
+                        }
+                        ordered_resps[orig_slot] = .Some(resp)
+                    }
+                }
+            }
+        }
+
+        if has_cache {
+            let _ = cache.prune_unused()
+        }
+
+        let final_resps: Vec<redline_core.app.WorkerResponse> = []
+        for slot_opt in move ordered_resps {
+            if slot_opt is .Some(r) {
+                final_resps.push(r)
+            }
+        }
+
+        redline_core.app.finalize_scan_from_responses(
+            scan_opts,
+            move prep,
+            move final_resps,
+            move extra_warnings,
+            extra_incomplete,
+            worker_crashes,
+        )
+    }
+
+    if write_baseline_file is .Some(wb_path) {
+        let bl = redline_core.domain.build_baseline(scan_out.report.issues.view_of())
+        let bl_json = "${redline_core.domain.encode_baseline_json(bl)}\n"
+        if (try std.sys.Fs.write_atomic(wb_path, bl_json)).is_err() {
+            return err_outcome("failed writing baseline file '$wb_path'")
+        }
+    }
+
+    // Build `UploadPayload` when `--save-upload` or `--upload` is requested.
+    if save_upload_file.is_some() || do_upload {
+        // For secretless `--save-upload`, allow placeholder metadata if omitted because `upload --saved`
+        // unconditionally overwrites project/branch/commit/version/repository/pull_request from CI event flags!
+        let proj = project_opt ?? (if do_upload { "" } else { "pending" })
+        let br = branch_opt ?? (if do_upload { "" } else { "pending" })
+        let cm = commit_opt ?? (if do_upload { "" } else { "0000000" })
+        if do_upload && (proj.is_empty() || br.is_empty() || cm.is_empty()) {
+            return err_outcome("--upload requires --project <key>, --branch <name>, and --commit <sha>")
+        }
+        let pr_meta: Option<redline_core.shared.UploadPullRequest> = match pr_num_opt {
+            .Some(num) => .Some(redline_core.shared.UploadPullRequest {
+                number: num
+                base: pr_base_opt ?? "main"
+                head: pr_head_opt ?? br.clone()
+                head_sha: pr_head_sha_opt
+                repository: repo_opt.clone()
+            })
+            .None => .None
+        }
+        let payload = redline_core.shared.UploadPayload {
+            project: proj
+            branch: br
+            commit: cm
+            version: version_opt
+            repository: repo_opt
+            pull_request: pr_meta
+            dependencies_recorded: true
+            report: scan_out.report.clone()
+        }
+        if save_upload_file is .Some(su_path) {
+            if redline_cli.upload.save_upload_gzip_file(su_path, payload.clone()) is .Err(m) {
+                return err_outcome(m)
+            }
+        }
+        if do_upload {
+            let gz_body = match redline_cli.upload.encode_upload_gzip(payload) {
+                .Ok(b) => b
+                .Err(m) => return err_outcome(m)
+            }
+            if redline_cli.upload.post_upload_http(url_opt ?? "", token_opt ?? "", move gz_body) is .Err(m) {
+                return err_outcome(m)
+            }
+        }
+    }
+
+    let rendered: str = if format_str == "json" {
+        redline_cli.report.render_json_report(scan_out.report)
+    } else if format_str == "sarif" {
+        redline_cli.report.render_sarif_report(scan_out.report)
+    } else {
+        redline_cli.report.render_text_report(scan_out.report)
+    }
+
+    let stderr_warn: str = if (scan_out.report.gate.state is .Partial) && !cfg.fail_on_incomplete {
+        "redline warning: quality gate is PARTIAL (incomplete_files=${scan_out.report.incomplete_files}, worker_crashes=${scan_out.report.worker_crashes}); pass --fail-on-incomplete to fail CI\n"
+    } else {
+        ""
+    }
+
+    let exit_code = redline_core.domain.gate_exit_code(scan_out.report.gate, cfg.fail_on_incomplete)
+    if output_file is .Some(out_p) {
+        if (try std.sys.Fs.write_atomic(out_p, rendered)).is_err() {
+            return err_outcome("failed writing report output to '$out_p'")
+        }
+        return CliOutcome { code: exit_code, stdout: "", stderr: stderr_warn }
+    }
+    CliOutcome { code: exit_code, stdout: rendered, stderr: stderr_warn }
+}
+
+priv fn args_have_allow_http(args: [str]) -> bool {
+    for a in args {
+        if a == "--allow-http" { return true }
+    }
+    false
+}
+
+/// Full CLI driver supporting all commands (`scan`, `sbom`, `upload`, `--version`, `help`) under `Host`.
+pub fn run_cli_args(
+    args: [str],
+) -> CliOutcome needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} {
+    if args.is_empty() {
+        return dispatch_args(args)
+    }
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" || cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return dispatch_args(args)
+    }
+    let tail: Vec<str> = []
+    for idx in 1..args.len() {
+        tail.push(args[idx].clone())
+    }
+    if cmd == "sbom" {
+        return run_sbom_command(tail.view_of())
+    }
+    let allow_http = args_have_allow_http(tail.view_of())
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http
+        allow_private_ips: allow_http
+    }
+    provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        if cmd == "scan" {
+            return execute_scan_command_with_client(tail.view_of())
+        }
+        if cmd == "upload" {
+            return execute_upload_command_with_client(tail.view_of())
+        }
+        dispatch_args(args)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if !args.is_empty() && args[0] == "__worker" {
+        let wtail: Vec<str> = []
+        for idx in 1..args.len() {
+            wtail.push(args[idx].clone())
+        }
+        provide { redline_cli.worker.WorkerRlimitSys } {
+            return redline_cli.worker.run_worker_subcommand(wtail.view_of())
+        }
+    }
+    let outcome = run_cli_args(args.view_of())
+    if !outcome.stdout.is_empty() {
+        let _ = std.sys.Stdio.write_out(outcome.stdout) ?? ()
+    }
+    if !outcome.stderr.is_empty() {
+        std.sys.Stdio.eprintln(outcome.stderr.trim())
+    }
+    outcome.code
+}

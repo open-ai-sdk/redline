@@ -1,0 +1,125 @@
+/// Deterministic FNV-1a 64-bit token hashing, SHA-256 hex digests, and Redline's canonical
+/// whitespace/comment-normalized issue fingerprint formula:
+///   `sha256("redline-fingerprint-v1" | rule_id | root_relative_path | normalized_snippet_hash | taint_sink_anchor | occurrence_index)`
+namespace redline_core.shared
+
+pub const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+pub const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3u64
+
+/// Computes stable 64-bit FNV-1a over `bytes` (used for duplication token streams and cache tables).
+@overflow(wrap)
+pub fn fnv1a_bytes(bytes: [u8]) -> u64 {
+    let h: u64 = FNV1A_64_OFFSET
+    for b in bytes {
+        h = (h ^ b.to_u64()) * FNV1A_64_PRIME
+    }
+    h
+}
+
+pub fn fnv1a_str(s: str) -> u64 {
+    fnv1a_bytes(s)
+}
+
+@overflow(wrap)
+pub fn fnv1a_token(kind_tag: u16, lexeme: [u8]) -> u64 {
+    let h: u64 = FNV1A_64_OFFSET
+    h = (h ^ (kind_tag & 0xff).to_u64()) * FNV1A_64_PRIME
+    h = (h ^ (kind_tag >> 8).to_u64()) * FNV1A_64_PRIME
+    for b in lexeme {
+        h = (h ^ b.to_u64()) * FNV1A_64_PRIME
+    }
+    h
+}
+
+/// Lowercase 64-character SHA-256 hex digest of `bytes`.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// Strips ASCII whitespace and trailing `//` comments so blank-line insertions, re-indentation,
+/// and comment edits do not churn an issue's fingerprint.
+pub fn normalize_for_fingerprint(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for line in raw.lines() {
+        let code_slice: view str = match try line.find("//") {
+            .Ok(idx) => line[0..idx]
+            .Err(_) => line
+        }
+        for idx in 0..code_slice.len() {
+            let b = code_slice.byte(idx)
+            if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+                out.push_byte(b)
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sha_update_len_prefixed(mut sha: std.crypto.Sha256, field: [u8]) {
+    let len_le: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut len_le, 0, field.len())
+    sha.update(len_le)
+    sha.update(field)
+}
+
+/// Named input bundle for `compute_fingerprint` (prevents swappable adjacent `str` parameters).
+pub struct FingerprintInput {
+    pub rule_id: str
+    pub root_relative_path: str
+    pub raw_flagged_text: str
+    pub taint_sink_anchor: str
+    pub occurrence_index: u64
+}
+
+/// Computes Redline's canonical 64-hex-char SHA-256 fingerprint for a single finding.
+pub fn compute_fingerprint(input: FingerprintInput) -> str {
+    let normalized = normalize_for_fingerprint(input.raw_flagged_text)
+    let snippet_hash = sha256_hex(normalized)
+
+    let sha = std.crypto.Sha256.new()
+    sha_update_len_prefixed(mut sha, "redline-fingerprint-v1")
+    sha_update_len_prefixed(mut sha, input.rule_id)
+    sha_update_len_prefixed(mut sha, input.root_relative_path)
+    sha_update_len_prefixed(mut sha, snippet_hash)
+    sha_update_len_prefixed(mut sha, input.taint_sink_anchor)
+
+    let occ_le: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut occ_le, 0, input.occurrence_index)
+    sha.update(occ_le)
+    std.enc.hex_32(sha.finish())
+}
+
+/// Assigns canonical fingerprints with per-`(rule_id, path, normalized_snippet_hash, sink_anchor)`
+/// `occurrence_index` (`0, 1, ...`) across `issues` sorted in file order.
+pub fn assign_fingerprints(raw_lines: [str], mut issues: Vec<Issue>) {
+    // Sort by position & rule first so `occurrence_index` is strictly deterministic.
+    issues.sort_by { a, b => Issue.cmp_canonical(a, b) }
+    let counts: Map<str, u64> = Map.new()
+
+    for issue in mut issues {
+        let flagged_line: str = if issue.line >= 1 && issue.line.to_u64() <= raw_lines.len() {
+            raw_lines[(issue.line - 1).to_u64()].clone()
+        } else if !issue.snippet.lines.is_empty() {
+            std.text.join(issue.snippet.lines.clone(), "\n")
+        } else {
+            issue.message.clone()
+        }
+        let sink_anchor: str = if !issue.taint_steps.is_empty() {
+            let last = issue.taint_steps[issue.taint_steps.len() - 1].clone()
+            "${last.file_path}:${last.kind}"
+        } else {
+            ""
+        }
+        let norm_hash = sha256_hex(normalize_for_fingerprint(flagged_line))
+        let bucket_key = "${issue.rule_id}|${issue.path}|$norm_hash|$sink_anchor"
+        let occ: u64 = counts.lookup(bucket_key) ?? 0
+        counts.insert(bucket_key, occ + 1)
+        issue.fingerprint = compute_fingerprint(FingerprintInput {
+            rule_id: issue.rule_id.clone()
+            root_relative_path: issue.path.clone()
+            raw_flagged_text: flagged_line
+            taint_sink_anchor: sink_anchor
+            occurrence_index: occ
+        })
+    }
+}

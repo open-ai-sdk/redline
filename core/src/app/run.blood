@@ -1,0 +1,537 @@
+/// End-to-end deterministic scan orchestrator (`app/run`):
+/// - Walks workspace files via `infra/scanner` (no symlink traversal, `.gitignore` + exclude filters,
+///   including automatic `.redline` cache-directory self-exclusion).
+/// - Validates custom TOML 1.0 rules and optional LCOV/JaCoCo/Cobertura XML coverage files.
+/// - Prepares canonically ordered `PreparedSourceFile` requests (`prepare_scan_workspace`), allowing
+///   in-process analysis (`run_scan`) OR `redline_cli`'s content-addressed `--cache` + isolated
+///   `redline __worker` subprocess pool (`finalize_scan_from_responses`) to share 100% identical
+///   cross-file taint propagation, git `new_code` Myers diffing, baseline filtering, rolling-window
+///   duplication, lockfile SBOM parsing, project metrics, and Quality Gate evaluation.
+namespace redline_core.app
+
+pub const REPORT_SCHEMA_VERSION: u32 = 1
+pub const MYERS_FILE_BUDGET_NS: u64 = 1_000_000_000
+
+pub struct ScanRunOptions {
+    pub target_path: str
+    pub config: redline_core.domain.ScanConfig
+    pub custom_rules_toml: str
+    pub coverage_paths: Vec<str>
+    pub new_code_ref: Option<str>
+    pub baseline_fingerprints: Option<Set<str>>
+    pub dup_window_tokens: u64
+    pub git_timeout_secs: u64
+}
+
+pub fn ScanRunOptions.for_target(target_path: str) -> ScanRunOptions {
+    ScanRunOptions {
+        target_path: target_path.clone()
+        config: redline_core.domain.ScanConfig.default_config()
+        custom_rules_toml: ""
+        coverage_paths: []
+        new_code_ref: .None
+        baseline_fingerprints: .None
+        dup_window_tokens: redline_core.domain.DEFAULT_CLONE_WINDOW_TOKENS
+        git_timeout_secs: redline_core.infra.DEFAULT_GIT_TIMEOUT_SECS
+    }
+}
+
+pub struct ScanRunOutput {
+    pub report: redline_core.shared.Report
+    pub file_responses: Vec<WorkerResponse>
+}
+
+pub struct PreparedSourceFile {
+    pub rel_path: str
+    pub lang: redline_core.shared.Lang
+    pub src_text: str
+    pub sha256: str
+    pub request: WorkerRequest
+}
+
+pub struct PreparedScanWorkspace {
+    pub walk: redline_core.infra.ScanWalkResult
+    pub prepared_files: Vec<PreparedSourceFile>
+    pub warnings: Vec<redline_core.shared.Warning>
+    pub incomplete_files: u64
+    pub skipped_files: u64
+    pub cov_map: redline_core.domain.CoverageMap
+    pub has_coverage_report: bool
+    pub git_snap_opt: Option<redline_core.infra.GitBaseSnapshot>
+    pub file_budget_ns: u64
+}
+
+priv fn merge_parsed_deps(
+    mut by_purl: Map<str, redline_core.shared.Dependency>,
+    move parsed: Result<Vec<redline_core.shared.Dependency>, redline_core.shared.Warning>,
+    mut warnings: Vec<redline_core.shared.Warning>,
+) {
+    match parsed {
+        .Ok(ds) => {
+            for d in move ds {
+                if by_purl.lookup(d.purl) is .Some(prev) {
+                    let merged = redline_core.shared.Dependency {
+                        ecosystem: prev.ecosystem
+                        name: prev.name
+                        version: prev.version
+                        purl: prev.purl
+                        direct: prev.direct || d.direct
+                        license: if prev.license.is_empty() { d.license } else { prev.license }
+                        lockfile_path: prev.lockfile_path
+                    }
+                    by_purl.insert(merged.purl.clone(), merged)
+                } else {
+                    by_purl.insert(d.purl.clone(), move d)
+                }
+            }
+        }
+        .Err(w) => warnings.push(w)
+    }
+}
+
+priv fn parse_discovered_lockfiles(
+    lockfiles: [redline_core.infra.DiscoveredLockfile],
+    mut warnings: Vec<redline_core.shared.Warning>,
+) -> Vec<redline_core.shared.Dependency> {
+    let npm_p = redline_core.domain.deps.NpmLockfileParser.new()
+    let go_p = redline_core.domain.deps.GoLockfileParser.new()
+    let cargo_p = redline_core.domain.deps.CargoLockfileParser.new()
+    let gradle_p = redline_core.domain.deps.GradleLockfileParser.new()
+    let pub_p = redline_core.domain.deps.PubspecLockfileParser.new()
+    let swift_p = redline_core.domain.deps.SwiftPmLockfileParser.new()
+
+    let by_purl: Map<str, redline_core.shared.Dependency> = Map.new()
+    let max_b = redline_core.infra.MAX_LOCKFILE_BYTES
+
+    for lf in lockfiles {
+        if npm_p.matches_path(lf.rel_path) {
+            merge_parsed_deps(mut by_purl, move npm_p.parse_lockfile(lf.rel_path, lf.raw_bytes.view_of(), max_b), mut warnings)
+        } else if go_p.matches_path(lf.rel_path) {
+            merge_parsed_deps(mut by_purl, move go_p.parse_lockfile(lf.rel_path, lf.raw_bytes.view_of(), max_b), mut warnings)
+        } else if cargo_p.matches_path(lf.rel_path) {
+            merge_parsed_deps(mut by_purl, move cargo_p.parse_lockfile(lf.rel_path, lf.raw_bytes.view_of(), max_b), mut warnings)
+        } else if gradle_p.matches_path(lf.rel_path) {
+            merge_parsed_deps(mut by_purl, move gradle_p.parse_lockfile(lf.rel_path, lf.raw_bytes.view_of(), max_b), mut warnings)
+        } else if pub_p.matches_path(lf.rel_path) {
+            merge_parsed_deps(mut by_purl, move pub_p.parse_lockfile(lf.rel_path, lf.raw_bytes.view_of(), max_b), mut warnings)
+        } else if swift_p.matches_path(lf.rel_path) {
+            merge_parsed_deps(mut by_purl, move swift_p.parse_lockfile(lf.rel_path, lf.raw_bytes.view_of(), max_b), mut warnings)
+        }
+    }
+
+    let all_deps: Vec<redline_core.shared.Dependency> = []
+    for k in by_purl.keys_view() {
+        if by_purl.lookup(k) is .Some(d) { all_deps.push(d) }
+    }
+    all_deps.sort_by { a, b => redline_core.shared.Dependency.cmp_canonical(a, b) }
+    all_deps
+}
+
+/// Collects dependencies across `target_path` for `redline sbom` without running full AST rules.
+pub fn collect_workspace_dependencies(
+    target_path: str,
+    cfg: redline_core.domain.ScanConfig,
+) -> Result<(Vec<redline_core.shared.Dependency>, Vec<redline_core.shared.Warning>), str> needs { std.sys.Fs } {
+    let eff_cfg = cfg.clone()
+    if !eff_cfg.exclude.contains(".redline") {
+        eff_cfg.exclude.push(".redline")
+    }
+    let walk = redline_core.infra.walk_workspace(target_path, eff_cfg)?
+    let warnings = walk.warnings
+    let deps = parse_discovered_lockfiles(walk.lockfiles.view_of(), mut warnings)
+    warnings.sort_by { a, b => redline_core.shared.Warning.cmp_canonical(a, b) }
+    .Ok((deps, warnings))
+}
+
+/// Phase A of a scan: validates config & custom TOML rules, walks `opts.target_path`, imports coverage
+/// and hardened git-object `new_code` snapshots, and builds `PreparedSourceFile` DTO requests.
+pub fn prepare_scan_workspace(
+    opts: ScanRunOptions,
+) -> Result<PreparedScanWorkspace, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !opts.custom_rules_toml.trim().is_empty() {
+        if (try redline_core.domain.rules.parse_declarative_rules_toml(opts.custom_rules_toml)) is .Err(err) {
+            return .Err("invalid custom rules TOML: $err")
+        }
+    }
+
+    let eff_cfg = opts.config.clone()
+    if !eff_cfg.exclude.contains(".redline") {
+        eff_cfg.exclude.push(".redline")
+    }
+
+    let walk = redline_core.infra.walk_workspace(opts.target_path, eff_cfg)?
+    let warnings = walk.warnings.clone()
+    let incomplete_files = walk.incomplete_files
+    let skipped_files = walk.skipped_files
+    let cfg_hash = compute_scan_config_hash(opts.config, opts.custom_rules_toml)
+
+    // 1. Optional coverage import (LCOV, JaCoCo XML, Cobertura XML)
+    let cov_map = redline_core.domain.CoverageMap.new()
+    let has_coverage_report = !opts.coverage_paths.is_empty()
+    for cov_path in opts.coverage_paths {
+        match try std.sys.Fs.read_regular_bounded_nofollow(cov_path, redline_core.domain.MAX_COVERAGE_BYTES) {
+            .Ok(b) => {
+                match try b.to_str() {
+                    .Ok(txt) => {
+                        if redline_core.domain.import_coverage_text(cov_path, txt, mut cov_map) is .Some(w) {
+                            warnings.push(w)
+                        }
+                    }
+                    .Err(_) => {
+                        warnings.push(redline_core.shared.Warning {
+                            kind: .MalformedCoverage
+                            path: cov_path.clone()
+                            message: "coverage file contained invalid UTF-8 bytes"
+                        })
+                    }
+                }
+            }
+            .Err(_) => {
+                warnings.push(redline_core.shared.Warning {
+                    kind: .MalformedCoverage
+                    path: cov_path.clone()
+                    message: "coverage file unreadable, symlinked, or exceeded 32 MiB cap"
+                })
+            }
+        }
+    }
+
+    // 2. Optional hardened git-object new-code snapshot
+    let wanted_paths: Vec<str> = Vec.with_capacity(walk.sources.len())
+    for sf in walk.sources {
+        wanted_paths.push(sf.rel_path.clone())
+    }
+    let git_snap_opt: Option<redline_core.infra.GitBaseSnapshot> = match opts.new_code_ref {
+        .Some(base_ref) => {
+            let snap = redline_core.infra.load_git_base_snapshot(
+                opts.target_path,
+                base_ref,
+                wanted_paths.view_of(),
+                opts.config.max_file_bytes,
+                opts.git_timeout_secs,
+            )?
+            .Some(snap)
+        }
+        .None => .None
+    }
+
+    let file_budget_ns = opts.config.file_timeout_ms * 1_000_000
+    let guards = redline_core.domain.ResourceGuards {
+        max_file_bytes: opts.config.max_file_bytes
+        max_nesting_depth: opts.config.max_nesting_depth
+        file_timeout_ns: file_budget_ns
+        max_parse_steps: redline_core.domain.DEFAULT_MAX_PARSE_STEPS
+    }
+
+    let prepared_files: Vec<PreparedSourceFile> = Vec.with_capacity(walk.sources.len())
+    for sf in walk.sources {
+        let src_text = match redline_core.domain.validate_source_bytes(
+            sf.rel_path,
+            sf.raw_bytes.view_of(),
+            guards,
+        ) {
+            .Ok(s) => s
+            .Err(w) => {
+                warnings.push(w)
+                incomplete_files += 1
+                continue
+            }
+        }
+        let sha = redline_core.shared.sha256_hex(src_text)
+        let req = WorkerRequest {
+            schema_version: WORKER_DTO_SCHEMA_VERSION
+            rel_path: sf.rel_path.clone()
+            lang: sf.lang
+            raw_source: src_text.clone()
+            config_hash: cfg_hash.clone()
+            max_file_bytes: opts.config.max_file_bytes
+            max_nesting_depth: opts.config.max_nesting_depth
+            file_timeout_ms: opts.config.file_timeout_ms
+            max_parameters: opts.config.max_parameters
+            max_cognitive_complexity: opts.config.max_cognitive_complexity
+            disabled_rules: opts.config.disabled_rules.clone()
+            custom_rules_toml: opts.custom_rules_toml.clone()
+        }
+        prepared_files.push(PreparedSourceFile {
+            rel_path: sf.rel_path.clone()
+            lang: sf.lang
+            src_text
+            sha256: sha
+            request: req
+        })
+    }
+
+    .Ok(PreparedScanWorkspace {
+        walk
+        prepared_files
+        warnings
+        incomplete_files
+        skipped_files
+        cov_map
+        has_coverage_report
+        git_snap_opt
+        file_budget_ns
+    })
+}
+
+/// Phase B of a scan: consumes `file_responses` (in canonical path order, paired with `src_by_path`),
+/// executes cross-file taint propagation, computes git `new_code` line diffs, filters baselines,
+/// runs duplication & lockfile SBOM extraction, and builds the canonical `Report`.
+pub fn finalize_scan_from_responses(
+    opts: ScanRunOptions,
+    move prep: PreparedScanWorkspace,
+    move file_responses: Vec<WorkerResponse>,
+    move extra_warnings: Vec<redline_core.shared.Warning>,
+    extra_incomplete: u64,
+    worker_crashes: u64,
+) -> ScanRunOutput needs { std.sys.Clock } {
+    let warnings = prep.warnings
+    for ew in move extra_warnings { warnings.push(move ew) }
+    let incomplete_files = prep.incomplete_files + extra_incomplete
+    let skipped_files = prep.skipped_files
+
+    let src_by_path: Map<str, str> = Map.new()
+    for pf in move prep.prepared_files {
+        src_by_path.insert(pf.rel_path, pf.src_text)
+    }
+
+    let dup_inputs: Vec<redline_core.domain.FileDupInput> = Vec.with_capacity(file_responses.len())
+    let new_lines_by_file: Map<str, Set<u32>> = Map.new()
+    let all_fn_summaries: Vec<redline_core.domain.taint.FunctionTaintSummary> = []
+    let all_taint_facts: Vec<redline_core.domain.taint.FileTaintFacts> = Vec.with_capacity(file_responses.len())
+
+    let total_lines: u64 = 0
+    let total_ncloc: u64 = 0
+    let total_functions: u64 = 0
+    let total_complexity: u64 = 0
+    let total_cognitive: u64 = 0
+    let total_new_lines: u64 = 0
+    let coverable_lines: u64 = 0
+    let covered_lines: u64 = 0
+    let new_coverable_lines: u64 = 0
+    let new_covered_lines: u64 = 0
+
+    let all_issues: Vec<redline_core.shared.Issue> = []
+
+    for resp in file_responses {
+        if resp.incomplete {
+            incomplete_files += 1
+        }
+        for w in resp.warnings { warnings.push(w.clone()) }
+        for fs in resp.fn_summaries { all_fn_summaries.push(fs.clone()) }
+        all_taint_facts.push(resp.taint_facts.clone())
+
+        let src_text = src_by_path.lookup(resp.rel_path) ?? ""
+
+        // Determine new-code lines for `resp.rel_path` (always recomputed post-cache lookup!)
+        let file_new_set: Set<u32> = match prep.git_snap_opt {
+            .Some(snap) => {
+                let base_content: Option<str> = if snap.tree_paths.contains(resp.rel_path) {
+                    .Some(snap.base_files.lookup(resp.rel_path) ?? src_text.clone())
+                } else {
+                    .None
+                }
+                let diff_t0 = std.sys.Clock.now()
+                let diff_res = redline_core.domain.compute_new_lines_myers(
+                    base_content,
+                    src_text,
+                    redline_core.domain.MAX_MYERS_EDIT_DISTANCE,
+                )
+                let diff_elapsed = std.sys.Clock.now() - diff_t0
+                if diff_elapsed > MYERS_FILE_BUDGET_NS {
+                    warnings.push(redline_core.shared.Warning {
+                        kind: .DeadlineExceeded
+                        path: resp.rel_path.clone()
+                        message: "Myers new-code diff exceeded 1s per-file deadline"
+                    })
+                    Set.new()
+                } else {
+                    match diff_res {
+                        .Ok(s) => s
+                        .Err(msg) => {
+                            warnings.push(redline_core.shared.Warning {
+                                kind: .DeadlineExceeded
+                                path: resp.rel_path.clone()
+                                message: msg
+                            })
+                            Set.new()
+                        }
+                    }
+                }
+            }
+            .None => {
+                let all_ln: Set<u32> = Set.new()
+                for ln in 1..=(resp.metrics.lines + 1) {
+                    if ln <= resp.metrics.lines {
+                        let _ = all_ln.insert(ln)
+                    }
+                }
+                all_ln
+            }
+        }
+
+        total_lines += resp.metrics.lines.to_u64()
+        total_ncloc += resp.metrics.ncloc.to_u64()
+        total_functions += resp.metrics.functions.to_u64()
+        total_complexity += resp.metrics.complexity.to_u64()
+        total_cognitive += resp.metrics.cognitive_complexity.to_u64()
+        total_new_lines += file_new_set.len()
+
+        if prep.has_coverage_report {
+            let file_cov_opt = prep.cov_map.lookup_file(resp.rel_path)
+            for cl in resp.coverable_lines {
+                let is_cov = match file_cov_opt {
+                    .Some(m) => m.lookup(cl) ?? false
+                    .None => false
+                }
+                coverable_lines += 1
+                if is_cov { covered_lines += 1 }
+                if file_new_set.contains(cl) {
+                    new_coverable_lines += 1
+                    if is_cov { new_covered_lines += 1 }
+                }
+            }
+        }
+
+        for iss in resp.issues {
+            let tagged = iss.clone()
+            tagged.is_new = file_new_set.contains(tagged.line)
+            all_issues.push(tagged)
+        }
+
+        dup_inputs.push(redline_core.domain.FileDupInput {
+            path: resp.rel_path.clone()
+            tokens: resp.dup_tokens.clone()
+        })
+        new_lines_by_file.insert(resp.rel_path.clone(), file_new_set)
+    }
+
+    // 4. Cross-file symbol index & canonically sorted bounded fixed-point taint propagation (`ADR-0027 T4`)
+    let taint_index = redline_core.domain.taint.ProjectTaintIndex.build(
+        all_fn_summaries.view_of(),
+        all_taint_facts.view_of(),
+        redline_core.domain.taint.MAX_INDEXED_SUMMARIES,
+    )
+    let cross_file_issues = redline_core.domain.taint.propagate_cross_file_taint(taint_index)
+    for cf_iss in move cross_file_issues {
+        let tagged = cf_iss
+        if new_lines_by_file.get_view(tagged.path) is .Some(nset) {
+            tagged.is_new = nset.contains(tagged.line)
+        } else {
+            tagged.is_new = opts.new_code_ref.is_none()
+        }
+        all_issues.push(tagged)
+    }
+
+    // 5. Optional local baseline filtering BEFORE computing project metrics & Quality Gate
+    let active_issues: Vec<redline_core.shared.Issue> = match opts.baseline_fingerprints {
+        .Some(fps) => redline_core.domain.filter_baseline_issues(fps, move all_issues)
+        .None => all_issues
+    }
+
+    // 6. Rolling-window token duplication + new-code duplication intersection
+    let dup_summary = redline_core.domain.detect_duplication(dup_inputs.view_of(), opts.dup_window_tokens)
+    let new_duplicated_lines: u64 = 0
+    for fpath in dup_summary.duplicated_lines_by_file.keys_view() {
+        if dup_summary.duplicated_lines_by_file.lookup(fpath) is .Some(dlines) {
+            if new_lines_by_file.get_view(fpath) is .Some(nset) {
+                for dl in dlines {
+                    if nset.contains(dl) {
+                        new_duplicated_lines += 1
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Lockfiles / dependencies
+    let dependencies = parse_discovered_lockfiles(prep.walk.lockfiles.view_of(), mut warnings)
+
+    // 8. Project metrics & Quality Gate verdict
+    let files_scanned = file_responses.len()
+    let metrics = redline_core.domain.aggregate_project_metrics(
+        redline_core.domain.ProjectMeasureInputs {
+            files_scanned
+            total_lines
+            total_ncloc
+            total_functions
+            total_complexity
+            total_cognitive_complexity: total_cognitive
+            duplicated_lines: dup_summary.total_duplicated_lines
+            has_coverage_report: prep.has_coverage_report
+            coverable_lines
+            covered_lines
+            new_lines: total_new_lines
+            new_duplicated_lines
+            new_coverable_lines
+            new_covered_lines
+            vulnerable_deps: 0
+            severe_vulnerable_deps: 0
+            new_vulnerable_deps: 0
+            new_severe_vulnerable_deps: 0
+        },
+        active_issues.view_of(),
+    )
+
+    let gate = redline_core.domain.evaluate_quality_gate(
+        metrics.view_of(),
+        opts.config.gate_conditions.view_of(),
+        incomplete_files,
+        worker_crashes,
+    )
+
+    let report = redline_core.shared.Report {
+        schema_version: REPORT_SCHEMA_VERSION
+        redline_version: redline_core.REDLINE_VERSION
+        files_scanned
+        incomplete_files
+        skipped_files
+        worker_crashes
+        issues: active_issues
+        warnings
+        metrics
+        dependencies
+        gate
+    }
+    report.canonicalize()
+
+    ScanRunOutput {
+        report
+        file_responses
+    }
+}
+
+/// Executes a complete deterministic in-process scan of `opts.target_path`.
+pub fn run_scan(
+    opts: ScanRunOptions,
+) -> Result<ScanRunOutput, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let prep = prepare_scan_workspace(opts)?
+    let responses: Vec<WorkerResponse> = Vec.with_capacity(prep.prepared_files.len())
+    let extra_warnings: Vec<redline_core.shared.Warning> = []
+    let extra_incomplete: u64 = 0
+
+    for pf in prep.prepared_files {
+        let t0 = std.sys.Clock.now()
+        let resp = analyze_file_dto(pf.request.clone())
+        let elapsed_ns = std.sys.Clock.now() - t0
+        if prep.file_budget_ns > 0 && elapsed_ns > prep.file_budget_ns {
+            extra_warnings.push(redline_core.shared.Warning {
+                kind: .DeadlineExceeded
+                path: pf.rel_path.clone()
+                message: "file analysis (${elapsed_ns / 1_000_000} ms) exceeded file_timeout_ms (${opts.config.file_timeout_ms} ms)"
+            })
+            extra_incomplete += 1
+            continue
+        }
+        responses.push(resp)
+    }
+
+    .Ok(finalize_scan_from_responses(
+        opts,
+        move prep,
+        move responses,
+        move extra_warnings,
+        extra_incomplete,
+        0,
+    ))
+}

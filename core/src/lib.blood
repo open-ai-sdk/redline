@@ -1,0 +1,11 @@
+/// `redline_core`: pure-Blood static analysis engine root.
+/// Layer direction: `shared <- domain <- infra <- app` (see `docs/adr/0002-layered-architecture.md`).
+namespace redline_core
+
+pub const REDLINE_VERSION: str = "0.1.0"
+pub const BLOOD_TOOLCHAIN_VERSION: str = "0.0.22"
+pub const BLOOD_TOOLCHAIN_COMMIT: str = "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+
+pub fn version_banner() -> str {
+    "redline $REDLINE_VERSION (blood $BLOOD_TOOLCHAIN_VERSION #$BLOOD_TOOLCHAIN_COMMIT)"
+}

@@ -1,0 +1,106 @@
+/// Canonically ordered cross-file symbol & taint summary index (`taint/index`, ADR-0020 & ADR-0027 T4).
+///
+/// Aggregates per-file `FunctionTaintSummary` and `FileTaintFacts` in deterministic path/line/name
+/// order (capped at `MAX_INDEXED_SUMMARIES`) and dispatches cross-file call resolution to the 6
+/// language-specific module/package resolvers (`tsjs`, `go`, `rust`, `kotlin`, `dart`, `swift`).
+namespace redline_core.domain.taint
+
+pub const MAX_INDEXED_SUMMARIES: u64 = 16_384
+
+pub struct ProjectTaintIndex {
+    pub summaries: Vec<FunctionTaintSummary>
+    pub files: Vec<FileTaintFacts>
+    pub file_by_path: Map<str, u64>
+    pub truncated: bool
+}
+
+pub fn cmp_function_summary_canonical(a: FunctionTaintSummary, b: FunctionTaintSummary) -> Ordering {
+    let c_path = a.file_path.cmp(b.file_path)
+    if !(c_path is .Equal) { return c_path }
+    let c_line = a.decl_line.cmp(b.decl_line)
+    if !(c_line is .Equal) { return c_line }
+    let c_col = a.decl_col.cmp(b.decl_col)
+    if !(c_col is .Equal) { return c_col }
+    let c_recv = a.receiver_type.cmp(b.receiver_type)
+    if !(c_recv is .Equal) { return c_recv }
+    let c_name = a.fn_name.cmp(b.fn_name)
+    if !(c_name is .Equal) { return c_name }
+    a.arity.cmp(b.arity)
+}
+
+pub fn ProjectTaintIndex.build(
+    all_summaries: [FunctionTaintSummary],
+    all_files: [FileTaintFacts],
+    max_summaries: u64,
+) -> ProjectTaintIndex {
+    let sorted_sums: Vec<FunctionTaintSummary> = Vec.with_capacity(all_summaries.len())
+    for s in all_summaries {
+        sorted_sums.push(s.clone())
+    }
+    sorted_sums.sort_by { a, b => cmp_function_summary_canonical(a, b) }
+
+    let was_trunc = false
+    if max_summaries > 0 && sorted_sums.len() > max_summaries {
+        sorted_sums.truncate(max_summaries)
+        was_trunc = true
+    }
+
+    let sorted_files: Vec<FileTaintFacts> = Vec.with_capacity(all_files.len())
+    for f in all_files {
+        sorted_files.push(f.clone())
+    }
+    sorted_files.sort_by { a, b => a.rel_path.cmp(b.rel_path) }
+
+    let by_path: Map<str, u64> = Map.new()
+    for idx in 0..sorted_files.len() {
+        by_path.insert(sorted_files[idx].rel_path.clone(), idx)
+    }
+
+    ProjectTaintIndex {
+        summaries: sorted_sums
+        files: sorted_files
+        file_by_path: by_path
+        truncated: was_trunc
+    }
+}
+
+/// Resolves `(callee_name, arity)` invoked inside `caller_rel_path` to a unique index in `index.summaries`
+/// using `caller_facts.lang`'s module/package/receiver rules. Ambiguous matches return `.None`.
+pub fn ProjectTaintIndex.resolve_cross_file_call(
+    index: ProjectTaintIndex,
+    caller_rel_path: str,
+    callee_name: str,
+    arity: u32,
+) -> Option<u64> {
+    let .Some(f_idx) = index.file_by_path.lookup(caller_rel_path) else {
+        return .None
+    }
+    let caller = index.files[f_idx]
+    let sums = index.summaries.view_of()
+    let imps = caller.imports.view_of()
+
+    match caller.lang {
+        .TS | .JS => resolvers.tsjs.resolve_tsjs_callee(caller.rel_path, imps, callee_name, arity, sums)
+        .Go => resolvers.go.resolve_go_callee(caller.rel_path, caller.package_name, imps, callee_name, arity, sums)
+        .Rust => resolvers.rust.resolve_rust_callee(caller.rel_path, imps, callee_name, arity, sums)
+        .Kotlin => resolvers.kotlin.resolve_kotlin_callee(caller.rel_path, caller.package_name, imps, callee_name, arity, sums)
+        .Dart => resolvers.dart.resolve_dart_callee(caller.rel_path, imps, callee_name, arity, sums)
+        .Swift => resolvers.swift.resolve_swift_callee(caller.rel_path, imps, callee_name, arity, sums)
+    }
+}
+
+/// Checks whether `rule_id` at `line` in `file_facts` is disabled by config or suppressed by inline directive.
+pub fn FileTaintFacts.is_rule_blocked(facts: FileTaintFacts, line: u32, rule_id: str) -> bool {
+    if facts.disabled_rules.contains(rule_id) {
+        return true
+    }
+    if facts.suppressed_all_lines.contains(0) || facts.suppressed_all_lines.contains(line) {
+        return true
+    }
+    for sl in facts.suppressed_rule_lines {
+        if (sl.line == 0 || sl.line == line) && sl.rule_id == rule_id {
+            return true
+        }
+    }
+    false
+}

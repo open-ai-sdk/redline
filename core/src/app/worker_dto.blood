@@ -1,0 +1,321 @@
+/// Frozen serializable per-file `WorkerRequest` / `WorkerResponse` DTO boundary (`app/worker_dto`).
+///
+/// Shared between:
+/// - In-process per-file analysis across all 6 parser families (TS/JS, Go, Rust, Kotlin, Dart, Swift)
+/// - Isolated `redline __worker` child processes over length-prefixed pipes in Phase 7
+/// - Content-addressed `--cache` persistence in Phase 7
+namespace redline_core.app
+
+pub const WORKER_DTO_SCHEMA_VERSION: u32 = 1
+
+@derive(Eq, Show, std.Json)
+pub struct WorkerRequest {
+    pub schema_version: u32
+    pub rel_path: str
+    pub lang: redline_core.shared.Lang
+    pub raw_source: str
+    pub config_hash: str
+    pub max_file_bytes: u64
+    pub max_nesting_depth: u32
+    pub file_timeout_ms: u64
+    pub max_parameters: u32
+    pub max_cognitive_complexity: u32
+    pub disabled_rules: Vec<str>
+    pub custom_rules_toml: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorkerResponse {
+    pub schema_version: u32
+    pub rel_path: str
+    pub lang: redline_core.shared.Lang
+    pub sha256: str
+    pub incomplete: bool
+    pub parse_errors: u32
+    pub metrics: redline_core.shared.FileMetrics
+    pub issues: Vec<redline_core.shared.Issue>
+    pub warnings: Vec<redline_core.shared.Warning>
+    pub dup_tokens: Vec<redline_core.domain.DupToken>
+    pub coverable_lines: Vec<u32>
+    pub fn_summaries: Vec<redline_core.domain.taint.FunctionTaintSummary>
+    pub taint_facts: redline_core.domain.taint.FileTaintFacts
+}
+
+pub fn compute_scan_config_hash(cfg: redline_core.domain.ScanConfig, custom_rules_toml: str) -> str {
+    let encoded_cfg = std.json.encode(cfg)
+    redline_core.shared.sha256_hex("$encoded_cfg|$custom_rules_toml|${redline_core.REDLINE_VERSION}")
+}
+
+priv fn extract_coverable_lines(
+    line_idx: redline_core.domain.LineIndex,
+    tokens: [redline_core.domain.LexToken],
+) -> Vec<u32> {
+    let set: Set<u32> = Set.new()
+    for tok in tokens {
+        if !(tok.kind is .Eof | .LineComment | .BlockComment | .Invalid) {
+            let sp = line_idx.span_for(tok.start.to_u64(), tok.end.to_u64())
+            let _ = set.insert(sp.line)
+        }
+    }
+    let out: Vec<u32> = []
+    for ln in set.items_view() { out.push(ln) }
+    out.sort()
+    out
+}
+
+/// Shared language-neutral post-parse pipeline executing built-in rules, declarative TOML rules,
+/// scope-aware intra-file taint, `SyntaxTable` complexity/parameter measures, suppressions,
+/// fingerprinting, duplication token extraction, and coverable lines.
+priv fn finalize_parsed_arena(
+    req: WorkerRequest,
+    sha: str,
+    validated_src: str,
+    rule_ctx: redline_core.domain.rules.FileRuleContext,
+    custom_rules: [redline_core.domain.rules.DeclarativeRule],
+    arena: redline_core.domain.IrArena,
+    tokens: [redline_core.domain.LexToken],
+    move sem_res: Result<redline_core.domain.SemanticModel, redline_core.shared.Warning>,
+    builtin_fn: (redline_core.domain.rules.FileRuleContext, redline_core.domain.IrArena, redline_core.domain.SemanticModel) -> Vec<redline_core.shared.Issue>,
+    parse_errors: u32,
+    move warnings: Vec<redline_core.shared.Warning>,
+) -> WorkerResponse {
+    let incomplete = false
+    let sem_model = match sem_res {
+        .Ok(m) => m
+        .Err(w) => {
+            warnings.push(w)
+            incomplete = true
+            redline_core.domain.SemanticModel.new(arena.root ?? redline_core.domain.NodeId { idx: 0 })
+        }
+    }
+
+    let issues: Vec<redline_core.shared.Issue> = []
+
+    // 1. Built-in language rules
+    for bi in move builtin_fn(rule_ctx, arena, sem_model) {
+        issues.push(move bi)
+    }
+
+    // 2. Custom declarative TOML 1.0 rules
+    let (decl_issues, decl_warnings) = redline_core.domain.rules.execute_declarative_rules(
+        rule_ctx,
+        arena,
+        custom_rules,
+        redline_core.domain.rules.DEFAULT_RULE_STEP_BUDGET,
+    )
+    for di in move decl_issues { issues.push(move di) }
+    for dw in move decl_warnings {
+        if dw.kind is .DeadlineExceeded { incomplete = true }
+        warnings.push(move dw)
+    }
+
+    // 3. Parse suppressions early so intra-file & cross-file taint facts share exact directive state
+    let sup = redline_core.domain.parse_suppressions(validated_src)
+
+    // 4. Scope-aware intra-file taint analysis + cross-file function taint summaries & module/call facts
+    let (taint_issues, fn_summaries, taint_facts) = redline_core.domain.taint.run_intra_file_taint(
+        rule_ctx,
+        arena,
+        sem_model,
+        sup,
+    )
+    for ti in move taint_issues { issues.push(move ti) }
+
+    // 5. Structural measures + `SyntaxTable` parameter/cognitive threshold findings
+    let meas = redline_core.domain.compute_file_measures(
+        rule_ctx,
+        arena,
+        tokens,
+        req.max_parameters,
+        req.max_cognitive_complexity,
+    )
+    for mi in move meas.threshold_issues { issues.push(move mi) }
+
+    // 6. Suppression filtering & deterministic fingerprinting
+    let kept = redline_core.domain.filter_suppressed_issues(sup, move issues)
+    let raw_lines = validated_src.lines()
+    redline_core.shared.assign_fingerprints(raw_lines.view_of(), mut kept)
+
+    let dup_tokens = redline_core.domain.extract_dup_tokens(
+        req.lang,
+        rule_ctx.line_idx,
+        arena,
+        tokens,
+    )
+    let coverable_lines = extract_coverable_lines(rule_ctx.line_idx, tokens)
+
+    WorkerResponse {
+        schema_version: WORKER_DTO_SCHEMA_VERSION
+        rel_path: req.rel_path.clone()
+        lang: req.lang
+        sha256: sha.clone()
+        incomplete
+        parse_errors
+        metrics: meas.metrics
+        issues: kept
+        warnings
+        dup_tokens
+        coverable_lines
+        fn_summaries
+        taint_facts
+    }
+}
+
+priv fn make_incomplete_worker_response(
+    req: WorkerRequest,
+    sha: str,
+    parse_errors: u32,
+    move warnings: Vec<redline_core.shared.Warning>,
+) -> WorkerResponse {
+    WorkerResponse {
+        schema_version: WORKER_DTO_SCHEMA_VERSION
+        rel_path: req.rel_path.clone()
+        lang: req.lang
+        sha256: sha.clone()
+        incomplete: true
+        parse_errors
+        metrics: redline_core.shared.FileMetrics.zero()
+        issues: []
+        warnings
+        dup_tokens: []
+        coverable_lines: []
+        fn_summaries: []
+        taint_facts: redline_core.domain.taint.FileTaintFacts.empty(req.rel_path.clone(), req.lang)
+    }
+}
+
+/// Pure, deterministic per-file analysis entrypoint consuming `WorkerRequest` and producing
+/// `WorkerResponse` across all 6 Redline languages (TS/JS, Go, Rust, Kotlin, Dart, Swift).
+pub fn analyze_file_dto(req: WorkerRequest) -> WorkerResponse {
+    let guards = redline_core.domain.ResourceGuards {
+        max_file_bytes: req.max_file_bytes
+        max_nesting_depth: req.max_nesting_depth
+        file_timeout_ns: req.file_timeout_ms * 1_000_000
+        max_parse_steps: redline_core.domain.DEFAULT_MAX_PARSE_STEPS
+    }
+    let sha = redline_core.shared.sha256_hex(req.raw_source)
+
+    let validated_src = match redline_core.domain.validate_source_bytes(req.rel_path, req.raw_source, guards) {
+        .Ok(s) => s
+        .Err(w) => return make_incomplete_worker_response(req, sha, 0, [w])
+    }
+
+    let line_idx = redline_core.domain.LineIndex.new(validated_src)
+    let rule_ctx = redline_core.domain.rules.FileRuleContext {
+        rel_path: req.rel_path.clone()
+        lang: req.lang
+        src: validated_src.clone()
+        line_idx
+        disabled_rules: req.disabled_rules.clone()
+    }
+
+    let custom_rules: Vec<redline_core.domain.rules.DeclarativeRule> = if req.custom_rules_toml.trim().is_empty() {
+        []
+    } else {
+        (try redline_core.domain.rules.parse_declarative_rules_toml(req.custom_rules_toml)).unwrap_or([])
+    }
+
+    match req.lang {
+        .TS | .JS => {
+            let parsed = redline_core.domain.parsers.tsjs.parse_tsjs_source(req.rel_path, req.lang, validated_src, guards)
+            let warnings = parsed.warnings
+            if parsed.incomplete {
+                return make_incomplete_worker_response(req, sha, parsed.parse_errors, move warnings)
+            }
+            let sem_res = redline_core.domain.semantic.tsjs.bind_tsjs_arena(req.rel_path, validated_src, parsed.arena, guards.max_parse_steps)
+            finalize_parsed_arena(
+                req, sha, validated_src, rule_ctx, custom_rules.view_of(),
+                parsed.arena, parsed.tokens.view_of(), move sem_res,
+                { c, a, s => redline_core.domain.rules.catalog.tsjs.run_builtin_tsjs_rules(c, a, s) },
+                parsed.parse_errors, move warnings,
+            )
+        }
+        .Go => {
+            let parsed = redline_core.domain.parsers.go.parse_go_source(req.rel_path, validated_src, guards)
+            if parsed.is_generated {
+                return WorkerResponse {
+                    schema_version: WORKER_DTO_SCHEMA_VERSION
+                    rel_path: req.rel_path.clone()
+                    lang: .Go
+                    sha256: sha
+                    incomplete: false
+                    parse_errors: 0
+                    metrics: redline_core.shared.FileMetrics.zero()
+                    issues: []
+                    warnings: []
+                    dup_tokens: []
+                    coverable_lines: []
+                    fn_summaries: []
+                    taint_facts: redline_core.domain.taint.FileTaintFacts.empty(req.rel_path.clone(), .Go)
+                }
+            }
+            let warnings = parsed.warnings
+            if parsed.incomplete {
+                return make_incomplete_worker_response(req, sha, parsed.parse_errors, move warnings)
+            }
+            let sem_res = redline_core.domain.semantic.go.bind_go_arena(req.rel_path, validated_src, parsed.arena, guards.max_parse_steps)
+            finalize_parsed_arena(
+                req, sha, validated_src, rule_ctx, custom_rules.view_of(),
+                parsed.arena, parsed.tokens.view_of(), move sem_res,
+                { c, a, s => redline_core.domain.rules.catalog.go.run_builtin_go_rules(c, a, s) },
+                parsed.parse_errors, move warnings,
+            )
+        }
+        .Rust => {
+            let parsed = redline_core.domain.parsers.rust.parse_rust_source(req.rel_path, validated_src, guards)
+            let warnings = parsed.warnings
+            if parsed.incomplete {
+                return make_incomplete_worker_response(req, sha, parsed.parse_errors, move warnings)
+            }
+            let sem_res = redline_core.domain.semantic.rust.bind_rust_arena(req.rel_path, validated_src, parsed.arena, guards.max_parse_steps)
+            finalize_parsed_arena(
+                req, sha, validated_src, rule_ctx, custom_rules.view_of(),
+                parsed.arena, parsed.tokens.view_of(), move sem_res,
+                { c, a, s => redline_core.domain.rules.catalog.rust.run_builtin_rust_rules(c, a, s) },
+                parsed.parse_errors, move warnings,
+            )
+        }
+        .Kotlin => {
+            let parsed = redline_core.domain.parsers.kotlin.parse_kotlin_source(req.rel_path, validated_src, guards)
+            let warnings = parsed.warnings
+            if parsed.incomplete {
+                return make_incomplete_worker_response(req, sha, parsed.parse_errors, move warnings)
+            }
+            let sem_res = redline_core.domain.semantic.kotlin.bind_kotlin_arena(req.rel_path, validated_src, parsed.arena, guards.max_parse_steps)
+            finalize_parsed_arena(
+                req, sha, validated_src, rule_ctx, custom_rules.view_of(),
+                parsed.arena, parsed.tokens.view_of(), move sem_res,
+                { c, a, s => redline_core.domain.rules.catalog.kotlin.run_builtin_kotlin_rules(c, a, s) },
+                parsed.parse_errors, move warnings,
+            )
+        }
+        .Dart => {
+            let parsed = redline_core.domain.parsers.dart.parse_dart_source(req.rel_path, validated_src, guards)
+            let warnings = parsed.warnings
+            if parsed.incomplete {
+                return make_incomplete_worker_response(req, sha, parsed.parse_errors, move warnings)
+            }
+            let sem_res = redline_core.domain.semantic.dart.bind_dart_arena(req.rel_path, validated_src, parsed.arena, guards.max_parse_steps)
+            finalize_parsed_arena(
+                req, sha, validated_src, rule_ctx, custom_rules.view_of(),
+                parsed.arena, parsed.tokens.view_of(), move sem_res,
+                { c, a, s => redline_core.domain.rules.catalog.dart.run_builtin_dart_rules(c, a, s) },
+                parsed.parse_errors, move warnings,
+            )
+        }
+        .Swift => {
+            let parsed = redline_core.domain.parsers.swift.parse_swift_source(req.rel_path, validated_src, guards)
+            let warnings = parsed.warnings
+            if parsed.incomplete {
+                return make_incomplete_worker_response(req, sha, parsed.parse_errors, move warnings)
+            }
+            let sem_res = redline_core.domain.semantic.swift.bind_swift_arena(req.rel_path, validated_src, parsed.arena, guards.max_parse_steps)
+            finalize_parsed_arena(
+                req, sha, validated_src, rule_ctx, custom_rules.view_of(),
+                parsed.arena, parsed.tokens.view_of(), move sem_res,
+                { c, a, s => redline_core.domain.rules.catalog.swift.run_builtin_swift_rules(c, a, s) },
+                parsed.parse_errors, move warnings,
+            )
+        }
+    }
+}
