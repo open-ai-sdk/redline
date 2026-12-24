@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM oven/bun:1.2-alpine AS builder
+FROM oven/bun:1.5-alpine AS builder
 WORKDIR /app/web
 COPY web/package.json web/bun.lock* ./
 RUN bun install

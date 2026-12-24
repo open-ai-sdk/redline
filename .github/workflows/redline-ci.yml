@@ -40,19 +40,19 @@ jobs:
           printf '%s\n' "${HOME}/.local/blood" >> "${GITHUB_PATH}"
           "${HOME}/.local/blood/blood" --version
 
-      - name: Fetch locked dependencies and run Blood check, test, architecture fitness, lint, and builds
+      - name: Fetch locked dependencies, build binaries, and run Blood check, test, architecture fitness, and lint
         run: |
           set -eux
           blood pkg fetch
           blood load .
-          blood test --release
-          blood check
-          blood lint core/ cli/ server/ spikes/
           mkdir -p target
           blood build redline_cli.main -o target/redline
           blood build redline_server.main -o target/redline-server
           ./target/redline --version
           ./target/redline-server --version
+          REDLINE_WORKER_EXE="$(pwd)/target/redline" blood test --release
+          blood check
+          blood lint core/ cli/ server/ spikes/
 
       - name: Validate Docker Compose configuration
         run: |
@@ -64,7 +64,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: oven/bun:1.2
+      image: oven/bun:1.5
     steps:
       - name: Checkout Redline
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
