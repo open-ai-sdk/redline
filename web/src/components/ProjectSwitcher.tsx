@@ -6,6 +6,7 @@ import { useRedlineApp } from '../api/context'
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -108,39 +109,41 @@ export function ProjectSwitcher(props: ProjectSwitcherProps) {
       </DropdownMenuTrigger>
 
       <DropdownMenuContent class="w-[228px]" data-testid="project-switcher-menu">
-        <DropdownMenuLabel>Switch Target</DropdownMenuLabel>
-        <For
-          each={projectsQuery.data ?? []}
-          fallback={
-            <div class="px-2.5 py-2 text-xs text-ink-3">
-              {projectsQuery.isLoading ? 'Loading projects…' : 'No projects found'}
-            </div>
-          }
-        >
-          {(proj) => {
-            const isSelected = () =>
-              props.activeProjectId === proj.key ||
-              props.activeProjectId === String(proj.id)
-            return (
-              <DropdownMenuItem
-                data-testid={`switch-project-${proj.key}`}
-                onSelect={() => switchToProject(proj.key)}
-              >
-                <span
-                  class={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${gateDotClass(proj.gate_state)}`}
-                  aria-hidden="true"
-                />
-                <div class="min-w-0 flex-1">
-                  <div class="truncate font-medium text-bone">{proj.name}</div>
-                  <div class="truncate text-[10px] text-ink-3">{proj.key}</div>
-                </div>
-                <Show when={isSelected()}>
-                  <Check size={14} strokeWidth={2} class="shrink-0 text-crimson-bright" />
-                </Show>
-              </DropdownMenuItem>
-            )
-          }}
-        </For>
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>Switch Target</DropdownMenuLabel>
+          <For
+            each={projectsQuery.data ?? []}
+            fallback={
+              <div class="px-2.5 py-2 text-xs text-ink-3">
+                {projectsQuery.isLoading ? 'Loading projects…' : 'No projects found'}
+              </div>
+            }
+          >
+            {(proj) => {
+              const isSelected = () =>
+                props.activeProjectId === proj.key ||
+                props.activeProjectId === String(proj.id)
+              return (
+                <DropdownMenuItem
+                  data-testid={`switch-project-${proj.key}`}
+                  onSelect={() => switchToProject(proj.key)}
+                >
+                  <span
+                    class={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${gateDotClass(proj.gate_state)}`}
+                    aria-hidden="true"
+                  />
+                  <div class="min-w-0 flex-1">
+                    <div class="truncate font-medium text-bone">{proj.name}</div>
+                    <div class="truncate text-[10px] text-ink-3">{proj.key}</div>
+                  </div>
+                  <Show when={isSelected()}>
+                    <Check size={14} strokeWidth={2} class="shrink-0 text-crimson-bright" />
+                  </Show>
+                </DropdownMenuItem>
+              )
+            }}
+          </For>
+        </DropdownMenuGroup>
 
         <DropdownMenuSeparator />
         <DropdownMenuItem
