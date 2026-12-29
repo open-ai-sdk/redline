@@ -123,7 +123,8 @@ summarize() {
                                ($pushed[] | select(.at > $s.from and .at <= $s.to)) ]
           | (if (any(.[]; .sha == $p.head_sha)) or ($p.updated_at > $end) or ((length > 0) and ($p.state == "closed"))
              then . else . + [{sha: $p.head_sha, at: $spans[-1].from}] end)
-          | . as $heads | range(0; length) as $i
+          # A force-push can return to an earlier commit; only its last occurrence decides if it was replaced.
+          | . as $heads | range(0; length) as $i | select(any($heads[$i + 1:][]; .sha == $heads[$i].sha) | not)
           | $heads[$i] + {pr: $p.number, fork: $fork, replaced: any($heads[$i + 1:][]; .sha != $heads[$i].sha)}
         ] | unique_by([.pr, .sha])
       | map(. as $h | $by_head["\($h.pr) \($h.sha)"] as $r

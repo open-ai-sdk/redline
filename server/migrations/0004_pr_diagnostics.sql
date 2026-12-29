@@ -1,8 +1,11 @@
 -- Redline Server Migration 0004: PR run ordering, scan identity, operational scan errors, idempotent Check Runs.
 
+-- `run_id`/`run_attempt` belong to the stored result and detect replays. `newest_run_id` is the newest
+-- run seen for the head, with or without a usable result, and orders heads against each other.
 ALTER TABLE analyses
     ADD COLUMN run_id          BIGINT CHECK (run_id IS NULL OR run_id >= 1),
     ADD COLUMN run_attempt     BIGINT NOT NULL DEFAULT 1 CHECK (run_attempt >= 1),
+    ADD COLUMN newest_run_id   BIGINT CHECK (newest_run_id IS NULL OR newest_run_id >= run_id),
     ADD COLUMN scanner_version TEXT,
     ADD COLUMN profile_sha256  TEXT,
     ADD COLUMN checkout_sha    TEXT,
@@ -23,10 +26,9 @@ ALTER TABLE analyses ADD CONSTRAINT analyses_error_state_check
     CHECK ((gate_state = 'error') = (error_kind IS NOT NULL));
 
 CREATE INDEX analyses_pr_run_order_idx
-    ON analyses (project_id, branch, run_id) WHERE run_id IS NOT NULL;
+    ON analyses (project_id, branch, newest_run_id) WHERE newest_run_id IS NOT NULL;
 
 -- `revision` increments on every requeue so a delivery that raced with triage cannot mark the
--- newer request as posted. `annotations_sent` exists because GitHub appends annotations on update.
+-- newer request as posted.
 ALTER TABLE github_decorations
-    ADD COLUMN revision         BIGINT NOT NULL DEFAULT 0,
-    ADD COLUMN annotations_sent BOOLEAN NOT NULL DEFAULT false;
+    ADD COLUMN revision BIGINT NOT NULL DEFAULT 0;

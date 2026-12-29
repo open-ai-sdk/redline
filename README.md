@@ -39,7 +39,7 @@ blood build redline_cli.main -o target/redline
 blood build redline_server.main -o target/redline-server
 
 # SolidJS + TanStack Router web UI verification
-cd web && bun install --frozen-lockfile && bun run typecheck && bun run test && bun run build
+(cd web && bun install --frozen-lockfile && bun run typecheck && bun run test && bun run build)
 
 # Needs Docker: server suite on PostgreSQL 17, then the whole stack end to end
 sh scripts/test-live-db.sh

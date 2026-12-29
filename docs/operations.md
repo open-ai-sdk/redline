@@ -86,6 +86,16 @@ It restores into a separate throwaway Compose project without GitHub credentials
 
 Data written after the backup is lost. Stop the pilot workflows first.
 
+To undo an upgrade, go back to the previous release **before** restoring. Otherwise `dc up` starts the newer images, which migrate the restored database again:
+
+```sh
+tar -xzf /path/to/previous/redline-deploy.tar.gz
+cp release.env.previous release.env
+set -a; . ./release.env; set +a
+```
+
+Then restore:
+
 ```sh
 dc stop caddy redline-server
 dc exec -T db psql -U redline -d postgres -c 'ALTER DATABASE redline RENAME TO redline_broken'
@@ -110,7 +120,14 @@ There is no schema downgrade. Going back means restoring the backup taken before
    REDLINE_SERVER_IMAGE=<candidate> REDLINE_WEB_IMAGE=<candidate> REDLINE_CLI_BIN=<current CLI> \
      sh scripts/smoke-stack.sh --release
    ```
-4. Replace `release.env` and run `dc up -d`. Expect a short `schema_mismatch` on the old server while migrations run.
+4. Keep the current `redline-deploy.tar.gz` for a rollback, then switch to the new release. Expect a short `schema_mismatch` on the old server while migrations run.
+   ```sh
+   cp release.env release.env.previous
+   tar -xzf /path/to/new/redline-deploy.tar.gz
+   cp /path/to/new/release.env release.env
+   set -a; . ./release.env; set +a     # the shell still holds the old digests
+   dc up -d
+   ```
 5. Upgrade the CLI pinned in the repositories only after the server. See [compatibility.md](compatibility.md).
 
 The first release has no predecessor. Record its artifacts and a restore check as the baseline; do not record a compatibility pass.

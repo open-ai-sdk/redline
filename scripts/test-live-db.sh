@@ -15,7 +15,7 @@ OWNER_PW=$(openssl rand -hex 16)
 APP_PW=$(openssl rand -hex 16)
 LOG=$(mktemp)
 cleanup() {
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker rm -f -v "$NAME" >/dev/null 2>&1 || true
     rm -f "$LOG"
 }
 trap cleanup EXIT INT TERM

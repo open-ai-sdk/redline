@@ -867,8 +867,11 @@ pub fn execute_scan_command_with_client(
                 .Ok(b) => b
                 .Err(m) => return err_outcome(m)
             }
-            if redline_cli.upload.post_upload_http(url_opt ?? "", token_opt ?? "", move gz_body) is .Err(m) {
-                return err_outcome(m)
+            match redline_cli.upload.post_upload_http(url_opt ?? "", token_opt ?? "", move gz_body) {
+                .Ok(receipt) if receipt.gate_state == "error" =>
+                    return err_outcome("server recorded no result: the scanned checkout does not contain the uploaded commit")
+                .Ok(_) => {}
+                .Err(m) => return err_outcome(m)
             }
         }
     }

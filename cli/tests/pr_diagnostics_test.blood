@@ -129,6 +129,34 @@ priv fn exercise_checkout_identity(root: str) needs {
     assert id.merge_base_sha == .Some(base)
     assert id.describes(head) == .Some(true)
     assert id.describes("ffffffffffffffffffffffffffffffffffffffff") == .Some(false)
+
+    // A depth-1 checkout has no history to walk but still names the merge parents.
+    let _ = run_git(root, ["clone", "-q", "--depth", "1", "file://$root", "shallow"])?
+    let shallow = scan_payload(std.path.join(root, "shallow"), [])?.scan_identity ?? fail std.NotFound {}
+    assert shallow.checkout_sha == id.checkout_sha
+    assert shallow.describes(head) == .Some(true)
+}
+
+test "a direct upload the server cannot attribute to the commit is an operational error" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("redline-direct-")?
+        let root = tmp.path()
+        let written: Option<()> = try { write_file(root, "a.ts", "export const a = 1;\n")? }
+        let args: [str; 12] = [
+            root.clone(), "--upload", "--url", "https://redline.example.test", "--token", "rlp_test",
+            "--project", "demo", "--branch", "main", "--commit", "abcdef1234567",
+        ]
+        http.ClientStubCtrl.on_post("/api/v1/uploads", 201, "{\"analysis_id\":0,\"gate_state\":\"error\",\"deduplicated\":false,\"decoration_state\":null}")
+        let rejected = execute_scan_command_with_client(args)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/v1/uploads", 201, "{\"analysis_id\":1,\"gate_state\":\"passed\",\"deduplicated\":false,\"decoration_state\":null}")
+        let accepted = execute_scan_command_with_client(args)
+        tmp.close()?
+        assert written.is_some()
+        assert rejected.code == redline_core.domain.EXIT_ERROR
+        assert rejected.stderr.contains("server recorded no result")
+        assert accepted.code == redline_core.domain.EXIT_OK
+    }
 }
 
 test "scan identity recognizes the PR head behind GitHub's merge checkout" {
@@ -177,6 +205,14 @@ pattern = "banned($$X)"
 
     let unknown = check_fixture(root, "// redline-match: acme/typo\nbanned(1);\n")?
     assert unknown.code == redline_core.domain.EXIT_ERROR
+
+    // The marker inside code is fixture input, not a second annotation.
+    let in_code = check_fixture(root, "// redline-match: acme/no-banned\nbanned(\"redline-match: example\");\nallowed(1);\n")?
+    assert in_code.code == redline_core.domain.EXIT_OK
+
+    let dangling = check_fixture(root, "// redline-match: acme/no-banned\nbanned(1);\n// redline-match: acme/no-banned\n")?
+    assert dangling.code == redline_core.domain.EXIT_ERROR
+    assert dangling.stderr.contains("no line to check")
 }
 
 test "rules test fails on missed, forbidden, and unannotated matches and on unproven rules" {

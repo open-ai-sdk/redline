@@ -80,7 +80,7 @@ apiClient.request(url);
 redline rules test --rules rules/custom.toml rules/fixtures/*.ts
 ```
 
-It exits `1` if an expected match is missing, a forbidden match occurs, a tested rule matches an unannotated line, or a rule in the file has no matching fixture line. Several annotations can precede one line. Usage errors and unreadable files exit `2`.
+It exits `1` if an expected match is missing, a forbidden match occurs, a tested rule matches an unannotated line, or a rule in the file has no matching fixture line. Several annotations can precede one line. Usage errors, unreadable files, and an annotation without a following line exit `2`.
 
 ### Server Rule Sync (`--pull-rules`) vs Split Fork-PR CI
 

@@ -10,6 +10,7 @@ Released artifacts are **linux/amd64** only: the CLI (glibc 2.36 or newer, verif
 
 - Exit codes: `0` success, `1` quality gate failed, `2` usage or operational error. A partial scan exits `0` unless `--fail-on-incomplete` is set.
 - `redline upload` exits `1` when the **server's** gate failed. The server applies its own policy and triage, so this can differ from the exit code of `redline scan`.
+- `redline scan --upload` keeps the local exit code, but exits `2` if the server could not match the scan to the uploaded commit.
 - `redline.toml` and custom rule files are TOML 1.0. Keys documented in [usage.md](usage.md) and [rules.md](rules.md) keep their meaning. Unknown keys are errors.
 - The JSON report carries `schema_version: 1`. New warning kinds may appear within that version.
 

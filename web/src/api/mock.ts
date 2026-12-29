@@ -604,11 +604,23 @@ export class MockRedlineClient implements RedlineApiClient {
         (i.category === 'vulnerability' || i.category === 'bug') &&
         (i.status === 'open' || i.status === 'confirmed'),
     )
-    const nextGate: GateState = activeVulnsOrBugs.length > 0 ? 'failed' : 'passed'
-
-    const pulls = this.pullsByProject.get(projectKey) ?? []
-    if (pulls[0]) {
-      pulls[0].gate_state = nextGate
+    const pull = (this.pullsByProject.get(projectKey) ?? [])[0]
+    const nextGate: GateState =
+      activeVulnsOrBugs.length > 0 ? 'failed' : (pull?.incomplete_files ?? 0) > 0 ? 'partial' : 'passed'
+    if (pull) {
+      pull.gate_state = nextGate
+      if (pull.gate) {
+        const newVulns = activeVulnsOrBugs.filter((i) => i.category === 'vulnerability').length
+        pull.gate = {
+          ...pull.gate,
+          state: nextGate,
+          conditions: pull.gate.conditions.map((c) =>
+            c.metric === 'new_vulnerabilities'
+              ? { ...c, observed_scaled_100: newVulns * 100, outcome: newVulns > 0 ? 'violated' : 'passed' }
+              : c,
+          ),
+        }
+      }
     }
     return {
       issue_id: issueId,

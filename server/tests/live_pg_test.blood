@@ -761,6 +761,7 @@ priv fn stub_github(sha: str, check_lookup: str, check_status: u16, comment_stat
     http.ClientStubCtrl.on_get("/repos/acme/payments/commits/$sha/check-runs", 200, check_lookup)
     http.ClientStubCtrl.on_post("/repos/acme/payments/check-runs", check_status, "{\"id\":9050}")
     http.ClientStubCtrl.on_patch("/repos/acme/payments/check-runs/9050", check_status, "{\"id\":9050}")
+    http.ClientStubCtrl.on_get("/repos/acme/payments/check-runs/9050/annotations", 200, "[]")
     http.ClientStubCtrl.on_get("/repos/acme/payments/issues/50/comments", 200, "[]")
     http.ClientStubCtrl.on_post("/repos/acme/payments/issues/50/comments", comment_status, "{\"id\":5050}")
     http.ClientStubCtrl.on_patch("/repos/acme/payments/issues/comments/5050", comment_status, "{\"id\":5050}")
@@ -786,6 +787,15 @@ priv fn count_requests(method: http.Method, suffix: str) -> u64 needs { http.Cli
 }
 
 const NO_CHECKS: str = "{\"total_count\":0,\"check_runs\":[]}"
+
+/// Body of the last update sent to Check Run 9050.
+priv fn last_check_patch() -> str needs { http.ClientStubCtrl } {
+    let body: str = ""
+    for r in http.ClientStubCtrl.requests() {
+        if r.method == .Patch && r.url.ends_with("/check-runs/9050") { body = request_body_text(r) }
+    }
+    body
+}
 
 priv fn run_pr_diagnostics_scenarios(db_url: str, bearer: str, cookie: str, csrf: str) needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
@@ -991,19 +1001,74 @@ priv fn run_pr_diagnostics_scenarios(db_url: str, bearer: str, cookie: str, csrf
     assert current_pull(cookie)?.head_sha == sha_g
 
     // A check created before external IDs existed is adopted, and its annotations are not repeated.
-    stub_github(sha_g, "{\"total_count\":1,\"check_runs\":[{\"id\":9050,\"external_id\":\"\",\"app\":{\"id\":123456},\"output\":{\"annotations_count\":1}}]}", 200, 200)
+    let legacy_check = "{\"total_count\":1,\"check_runs\":[{\"id\":9050,\"external_id\":\"\",\"app\":{\"id\":123456}}]}"
+    let first_title = "[blocker] ${escape_github_markdown("js/no-eval")}"
+    let first_message = escape_github_markdown("Avoid eval()")
+    let shown_annotations: Vec<GhCheckAnnotation> = [GhCheckAnnotation {
+        path: "src/auth.ts", start_line: 1, end_line: 1, annotation_level: "failure"
+        title: first_title, message: first_message.clone()
+    }]
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on_get("/repos/acme/payments/check-runs/9050/annotations", 200, std.json.encode(shown_annotations))
+    http.ClientStubCtrl.on_post("/app/installations/777/access_tokens", 201, "{\"token\":\"ghs_install_tok_777\"}")
+    http.ClientStubCtrl.on_get("/repos/acme/payments/commits/$sha_g/check-runs", 200, legacy_check)
+    http.ClientStubCtrl.on_patch("/repos/acme/payments/check-runs/9050", 200, "{\"id\":9050}")
+    http.ClientStubCtrl.on_get("/repos/acme/payments/issues/50/comments", 200, "[]")
+    http.ClientStubCtrl.on_patch("/repos/acme/payments/issues/comments/5050", 200, "{\"id\":5050}")
     run_worker(db_url, mut cache, now + 300_000)
     assert count_requests(.Post, "/check-runs") == 0
     assert count_requests(.Patch, "/check-runs/9050") == 1
-    let adopted = http.ClientStubCtrl.requests()
-    let no_repeat = for r in adopted {
-        if r.method == .Patch && r.url.ends_with("/check-runs/9050") {
-            break request_body_text(r).contains("\"annotations\":[]")
-        }
-    } else {
-        false
+    assert last_check_patch().contains("\"annotations\":[]")
+
+    // The report of the newest run replaces the fallback from run 130 instead of looking like its
+    // replay, and only its additional finding is annotated.
+    let g_newest = pr50_payload(sha_g, 140, 2)
+    let second = g_newest.report.issues[0].clone()
+    second.fingerprint = redline_core.shared.sha256_hex("second finding")
+    second.message = "Second finding"
+    second.line = 2
+    second.end_line = 2
+    g_newest.report.issues.push(second)
+    assert !send_payload(g_newest.clone(), bearer)?.deduplicated
+    assert send_payload(g_newest, bearer)?.deduplicated
+    http.ClientStubCtrl.clear_requests()
+    run_worker(db_url, mut cache, now + 300_000)
+    let rerun_body = last_check_patch()
+    assert rerun_body.contains("\"message\":\"Second finding\"")
+    assert !rerun_body.contains("\"message\":\"$first_message\"")
+
+    // The PR returns to an earlier head whose scan fails. That head becomes current without a result:
+    // its old verdict does not describe the findings now listed for the PR.
+    let back = send_failure(sha_c, 160, 1, "scan_failed", bearer)?
+    assert back.recorded
+    assert back.analysis_id == .Some(ing_c1.analysis_id)
+    let cur_back = current_pull(cookie)?
+    assert cur_back.head_sha == sha_c
+    assert cur_back.gate_state == "error"
+    assert cur_back.gate.is_none()
+    assert cur_back.coverage_scaled_100.is_none()
+    assert send_payload(pr50_payload(sha_g, 155, 1), bearer)?.decoration_state == .Some("superseded")
+    assert !send_payload(pr50_payload(sha_c, 160, 2), bearer)?.deduplicated
+    assert current_pull(cookie)?.gate_state == "failed"
+
+    // A failed run on the current head keeps the result but still counts as the newest run.
+    assert send_failure(sha_c, 170, 1, "scan_failed", bearer)?.reason == "already_recorded"
+    assert current_pull(cookie)?.gate_state == "failed"
+    assert send_payload(pr50_payload(repeat_sha("3"), 165, 1), bearer)?.decoration_state == .Some("superseded")
+    assert current_pull(cookie)?.head_sha == sha_c
+
+    // An analysis replaced in place counts as recent although its ID is old.
+    let age_conn = match open_pg_conn(db_url) {
+        .Ok(c) => c
+        .Err(_) => fail std.NotFound {}
     }
-    assert no_repeat
+    let _ = (try age_conn.simple_query("UPDATE analyses SET received_epoch = received_epoch - 100 WHERE commit_sha <> '$sha_c'")).is_ok()
+    age_conn.close()
+    let newest_pull = http.call_req(http.TestReq.get("/api/v1/projects/payments/pulls?limit=1").header("Cookie", cookie))
+        .json<Vec<PullRequestSummaryDto>>()?
+    assert newest_pull.len() == 1
+    assert newest_pull[0].head_sha == sha_c
 
     // 8. Analysis tokens cannot read operational status.
     assert http.call_req(http.TestReq.get("/api/v1/ops/status").bearer(bearer)).status == 403

@@ -1,7 +1,7 @@
 /// `redline rules test`: checks custom TOML rules against annotated source fixtures using the same
 /// per-file analysis as `redline scan`.
 ///
-/// Fixtures are ordinary source files. A comment line annotates the next non-annotation line:
+/// Fixtures are ordinary source files. A `//` comment line annotates the next non-annotation line:
 /// - `// redline-match: acme/my-rule`    the rule must report that line
 /// - `// redline-no-match: acme/my-rule` the rule must not report that line
 ///
@@ -19,14 +19,19 @@ priv struct FixtureExpectation {
 }
 
 priv fn annotation_rule_id(line: str, mark: str) -> Option<str> {
-    let .Ok(at) = try line.find(mark) else { return .None }
-    let rest_v: view str = line[at + mark.len()..line.len()]
+    // Only a line that is itself a comment counts; the marker may also occur in fixture code.
+    let text = line.trim()
+    if !text.starts_with("//") { return .None }
+    let comment_v: view str = text[2..text.len()]
+    let comment = comment_v.trim()
+    if !comment.starts_with(mark) { return .None }
+    let rest_v: view str = comment[mark.len()..comment.len()]
     let rest = rest_v.trim()
     let id = rest.split(" ")[0].trim()
     if id.is_empty() { .None } else { .Some(id) }
 }
 
-priv fn parse_fixture_expectations(source: str) -> Vec<FixtureExpectation> {
+priv fn parse_fixture_expectations(source: str) -> Result<Vec<FixtureExpectation>, str> {
     let out: Vec<FixtureExpectation> = []
     let pending: Vec<(str, bool)> = []
     let line_no: u32 = 0
@@ -45,7 +50,8 @@ priv fn parse_fixture_expectations(source: str) -> Vec<FixtureExpectation> {
         }
         pending.clear()
     }
-    out
+    if !pending.is_empty() { return .Err("the last annotation has no line to check") }
+    .Ok(out)
 }
 
 /// Runs `redline rules test --rules <file.toml> <fixture>...`. Exit `0` when every expectation holds,
@@ -96,7 +102,10 @@ pub fn run_rules_command(tail: [str]) -> CliOutcome needs { std.sys.Fs } {
         let .Some(lang) = redline_core.shared.Lang.from_path(path) else {
             return err_outcome("fixture '$path' has no supported source extension")
         }
-        let expected = parse_fixture_expectations(source)
+        let expected = match parse_fixture_expectations(source) {
+            .Ok(e) => e
+            .Err(m) => return err_outcome("fixture '$path': $m")
+        }
         for e in expected {
             if unproven.lookup(e.rule_id).is_none() {
                 return err_outcome("fixture '$path' names unknown rule '${e.rule_id}'")

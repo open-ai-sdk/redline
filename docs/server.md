@@ -102,7 +102,7 @@ Both one-shot steps run on every `docker compose up` and are safe to repeat. Sta
 4. In the Redline web UI (`/projects/<key>/settings`) or via `PUT /api/v1/projects/{key}/github-binding`, bind the project strictly to `(repository_slug, installation_id)`. Every project maps 1:1 to a single `owner/repo` so one project token can never decorate another repository's PRs.
 5. **Stale & Triage Refresh:**
    - Uploads carry the GitHub Actions run ID. A result from an older run than the current head's is stored as `superseded` and changes neither findings nor Check Runs. Re-running a workflow replaces the result of the same head.
-   - Each head has one Check Run and each PR one comment per project. Later updates edit them in place. GitHub cannot remove inline annotations, so annotations of findings triaged later remain visible; the summary is current.
+   - Each head has one Check Run and each PR one comment per project. Later updates edit them in place, and a re-run adds annotations only for findings the check does not show yet. GitHub cannot remove inline annotations, so annotations of findings triaged later remain visible; the summary is current.
    - A head whose scan failed or produced no report gets a `neutral` Check Run titled "No result", never a success. So does a report whose checkout does not contain the head.
    - Triaging a PR finding (`accepted` / `false_positive` / `open`) in the Solid UI recomputes the PR's Quality Gate and asynchronously refreshes the GitHub Check Run conclusion (`success`, `failure`, or `neutral` for `partial` scans) on the PR's latest `head_sha` via the 15-second background worker tick.
 

@@ -249,7 +249,7 @@ SELECT a.id, a.branch, a.commit_sha, a.gate_state, a.incomplete_files, a.files_s
 FROM analyses a
 LEFT JOIN github_decorations gd ON gd.analysis_id = a.id
 WHERE a.project_id = $1::bigint
-ORDER BY a.id DESC
+ORDER BY a.received_epoch DESC, a.id DESC
 LIMIT 20
 """,
         ap,
@@ -331,7 +331,7 @@ FROM analyses a
 LEFT JOIN github_decorations gd ON gd.analysis_id = a.id
 LEFT JOIN branches b ON b.project_id = a.project_id AND b.name = a.branch
 WHERE a.project_id = $1::bigint AND a.pull_request IS NOT NULL
-ORDER BY a.id DESC
+ORDER BY a.received_epoch DESC, a.id DESC
 LIMIT $2::bigint
 """,
         ap,

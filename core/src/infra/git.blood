@@ -413,16 +413,23 @@ pub fn load_checkout_commits(
     git_timeout_secs: u64,
 ) -> Option<(str, Vec<str>)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if verify_safe_dot_git(scan_dir).is_err() { return .None }
-    let args: [str; 5] = ["rev-list", "--parents", "--max-count=1", "--end-of-options", "HEAD"]
-    let .Ok(raw) = run_git_text(scan_dir, git_timeout_secs, args, 4096) else { return .None }
-    let oids = raw.trim().split(" ")
-    if oids.len() > 9 { return .None }
-    for oid in oids {
-        if !is_hex_oid(oid) { return .None }
-    }
+    let head_args: [str; 3] = ["rev-parse", "--verify", "HEAD^{commit}"]
+    let .Ok(head_raw) = run_git_text(scan_dir, git_timeout_secs, head_args, 4096) else { return .None }
+    let head = head_raw.trim()
+    if !is_hex_oid(head) { return .None }
+    // History walks report no parents at the edge of a shallow clone; the commit object names them.
+    let object_args: [str; 3] = ["cat-file", "commit", head.clone()]
+    let .Ok(raw) = run_git_text(scan_dir, git_timeout_secs, object_args, 1_048_576) else { return .None }
     let parents: Vec<str> = []
-    for i in 1..oids.len() { parents.push(oids[i].clone()) }
-    .Some((oids[0].clone(), parents))
+    for line in raw.lines() {
+        if line.is_empty() { break }
+        if !line.starts_with("parent ") { continue }
+        let oid_v: view str = line["parent ".len()..line.len()]
+        let oid = oid_v.to_owned()
+        if !is_hex_oid(oid) || parents.len() >= 8 { return .None }
+        parents.push(oid)
+    }
+    .Some((head, parents))
 }
 
 /// Reads merge-base file contents for `wanted_rel_paths` under `scan_target_dir` using git object

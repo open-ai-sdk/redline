@@ -1,6 +1,6 @@
 # Copy to .github/workflows/redline-scan.yml in the scanned repository.
 # Runs pull request code, so it has no secrets and uses GitHub-hosted runners only.
-# Take the REPLACE_ values from the release's inventory.json.
+# Use the project key created in the dashboard; take the other REPLACE_ values from inventory.json.
 name: Redline Scan
 
 on:
@@ -32,7 +32,7 @@ jobs:
     if: always() # scan even when tests fail; coverage is then reported as missing
     uses: open-ai-sdk/redline/.github/workflows/redline-scan-pr.yml@REPLACE_WITH_WORKFLOW_REF
     with:
-      project: my-service
+      project: REPLACE_WITH_PROJECT_KEY
       redline-binary-url: https://github.com/open-ai-sdk/redline/releases/download/REPLACE_WITH_TAG/redline-linux-x86_64
       redline-binary-sha256: REPLACE_WITH_CLI_SHA256
       coverage-artifact: coverage

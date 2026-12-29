@@ -54,7 +54,9 @@ jobs:
           set -euo pipefail
           # No environment-specific files: secrets and release.env are never part of the bundle.
           tar -czf dist/redline-deploy.tar.gz deploy/compose.yaml deploy/compose.release.yaml deploy/Caddyfile \
-            deploy/db scripts docs/server.md docs/operations.md docs/compatibility.md docs/pilot.md docs/examples
+            deploy/db scripts docs/server.md docs/operations.md docs/compatibility.md docs/pilot.md docs/security.md \
+            docs/usage.md docs/rules.md docs/examples \
+            .github/workflows/redline-scan-pr.yml .github/workflows/redline-upload-pr.yml
 
       - name: Hand the candidate to later jobs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

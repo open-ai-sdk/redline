@@ -22,12 +22,16 @@ All of these must be true. Record names and links in the evidence file.
 The upload job holds the project token and reaches the private server. It needs its own runner:
 
 - A self-hosted linux/x64 runner with the label `redline-uploader`, in an organization runner group named `redline-uploader`.
-- The group allows only the pilot repositories **and only the workflow** `open-ai-sdk/redline/.github/workflows/redline-upload-pr.yml@<workflow_ref>`. Labels alone protect nothing: a pull request can change its workflow to request any label, and its code would then run inside the private network. If your GitHub plan cannot restrict a runner group to a workflow, stop here; the pilot must not start.
+- GitHub lets a reusable workflow use self-hosted runners only if it belongs to the same organization as the calling repository. Unless that is `open-ai-sdk`, copy `.github/workflows/redline-upload-pr.yml` from the release bundle to a repository of your organization that pull request authors cannot change, for example `ORG/redline-workflows`. If that repository is private, allow the pilot repositories to use its workflows. Copy it again for every release.
+- The group allows only the pilot repositories **and only that workflow**, pinned to a commit: `ORG/redline-workflows/.github/workflows/redline-upload-pr.yml@<commit>`. Labels alone protect nothing: a pull request can change its workflow to request any label, and its code would then run inside the private network. If your GitHub plan cannot restrict a runner group to a workflow, stop here; the pilot must not start.
 - Prove it: open a pull request with a workflow that requests the group, and confirm that its job is never assigned.
 - It has `ca-certificates`, `curl`, and network access to GitHub and the Redline server. It does not need Blood, Node, Go, or Docker.
-- It trusts the internal CA:
+- It trusts the internal CA. On the stack host, export the certificate and copy the file to the runner:
   ```sh
   docker compose -p redline -f deploy/compose.yaml exec -T caddy cat /data/caddy/pki/authorities/local/root.crt > redline-ca.crt
+  ```
+  On the runner, install it:
+  ```sh
   sudo cp redline-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates
   curl -fsS https://redline.internal:8443/readyz   # must work without -k
   ```
@@ -37,7 +41,7 @@ The scan job runs on a GitHub-hosted runner. It has no token and cannot reach th
 ## Onboarding a repository
 
 1. In the dashboard, create the project, bind it to `owner/repo` with the App installation ID, and create a project token. Store the token as the repository secret `REDLINE_TOKEN`.
-2. Copy [`redline-scan.yml`](examples/github/redline-scan.yml) and [`redline-upload.yml`](examples/github/redline-upload.yml) to `.github/workflows/` **on the default branch**, and replace every `REPLACE_` value from `inventory.json`.
+2. Copy [`redline-scan.yml`](examples/github/redline-scan.yml) and [`redline-upload.yml`](examples/github/redline-upload.yml) to `.github/workflows/` **on the default branch**, and replace every `REPLACE_` value: the project key from step 1 in both files, your copy of the upload workflow, and the rest from `inventory.json`.
 3. Connect coverage (below), then open a test pull request. Confirm that the Check Run and the dashboard show the same head, gate, and conditions.
 4. Send an outdated upload on purpose: push twice in quick succession and confirm that the first head never replaces the second.
 

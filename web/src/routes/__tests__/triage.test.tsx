@@ -63,10 +63,10 @@ describe('Phase 5 SolidJS + TanStack Router triage, deep-links, RBAC, CSRF, and 
     // Manual triage actions exclude server-managed `fixed`
     expect(screen.queryByTestId('triage-btn-fixed')).toBeNull()
 
-    // Marking issue #101 as `false_positive` flips PR gate to `passed`
+    // Marking issue #101 as `false_positive` clears the violation; the scan itself stays partial
     fireEvent.click(screen.getByTestId('triage-btn-false_positive'))
     await waitFor(() => {
-      expect(screen.getByTestId('updated-gate-status')).toHaveTextContent('Updated Gate: passed')
+      expect(screen.getByTestId('updated-gate-status')).toHaveTextContent('Updated Gate: partial')
     })
   })
 

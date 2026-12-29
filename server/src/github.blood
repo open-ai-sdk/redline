@@ -747,11 +747,6 @@ priv fn send_github(
     }
 }
 
-priv struct FoundCheckRun {
-    pub id: i64
-    pub has_annotations: bool
-}
-
 /// Finds this project's Check Run on `head_sha` by `external_id`. Runs created before migration 0004
 /// have no external ID; one created by this App is adopted instead of posting a second check.
 priv fn find_check_run_http(
@@ -760,7 +755,7 @@ priv fn find_check_run_http(
     external_id: str,
     app_id: str,
     token: str,
-) -> Result<Option<FoundCheckRun>, str> needs { http.Client } {
+) -> Result<Option<i64>, str> needs { http.Client } {
     let req = http.ClientRequest.get("$repo_api/commits/$head_sha/check-runs?check_name=redline&per_page=100")
         .with_max_response_bytes(2_097_152)
     let (status, body) = send_github(move req, token, "check-runs lookup")?
@@ -769,7 +764,7 @@ priv fn find_check_run_http(
     let .Ok(iter) = try root.field("check_runs") else {
         return .Err("GitHub check-runs lookup returned an unexpected body")
     }
-    let legacy: Option<FoundCheckRun> = .None
+    let legacy: Option<i64> = .None
     while (try iter.next_elem()) is .Ok(.Some(el)) {
         let .Ok(.Some(id)) = try el.opt_i64("id") else { continue }
         let ext = match try el.opt_str("external_id") {
@@ -777,15 +772,7 @@ priv fn find_check_run_http(
             _ => ""
         }
         if ext != external_id && !ext.is_empty() { continue }
-        let annotation_count: i64 = match try el.field("output") {
-            .Ok(output) => match try output.opt_i64("annotations_count") {
-                .Ok(.Some(n)) => n
-                _ => 0
-            }
-            .Err(_) => 0
-        }
-        let found = FoundCheckRun { id, has_annotations: annotation_count > 0 }
-        if ext == external_id { return .Ok(.Some(found)) }
+        if ext == external_id { return .Ok(.Some(id)) }
         let owner_app: i64 = match try el.field("app") {
             .Ok(app) => match try app.opt_i64("id") {
                 .Ok(.Some(n)) => n
@@ -793,9 +780,47 @@ priv fn find_check_run_http(
             }
             .Err(_) => 0
         }
-        if "$owner_app" == app_id && legacy.is_none() { legacy = .Some(found) }
+        if "$owner_app" == app_id && legacy.is_none() { legacy = .Some(id) }
     }
     .Ok(legacy)
+}
+
+/// Identifies an annotation by what a reader sees; GitHub gives annotations no ID.
+priv fn annotation_key(path: str, start_line: i64, title: str, message: str) -> str {
+    let parts: Vec<str> = [path.clone(), "$start_line", title.clone(), message.clone()]
+    std.json.encode(parts)
+}
+
+/// Keys of the annotations a Check Run already shows.
+priv fn list_annotation_keys_http(
+    repo_api: str,
+    check_run_id: i64,
+    token: str,
+) -> Result<Set<str>, str> needs { http.Client } {
+    let keys: Set<str> = Set.new()
+    let page: u64 = 1
+    while page <= 10 {
+        let req = http.ClientRequest.get("$repo_api/check-runs/$check_run_id/annotations?per_page=100&page=$page")
+            .with_max_response_bytes(8_388_608)
+        let (status, body) = send_github(move req, token, "check annotations lookup")?
+        if status != 200 { return .Err("GitHub check annotations lookup returned HTTP $status") }
+        let iter = std.json.Cursor.new(body.view_of())
+        if !(((try iter.kind()).unwrap_or(.Null)) is .Array) {
+            return .Err("GitHub check annotations lookup returned an unexpected body")
+        }
+        let seen: u64 = 0
+        while (try iter.next_elem()) is .Ok(.Some(el)) {
+            seen += 1
+            let path = (try el.opt_str("path")).unwrap_or(.None) ?? ""
+            let line = (try el.opt_i64("start_line")).unwrap_or(.None) ?? 0
+            let title = (try el.opt_str("title")).unwrap_or(.None) ?? ""
+            let message = (try el.opt_str("message")).unwrap_or(.None) ?? ""
+            let _ = keys.insert(annotation_key(path, line, title, message))
+        }
+        if seen < 100 { break }
+        page += 1
+    }
+    .Ok(keys)
 }
 
 /// Finds the PR summary comment carrying `marker`.
@@ -965,7 +990,7 @@ pub fn deliver_pr_decoration_once(
         """
 SELECT d.project_id, p.key, d.pull_request, d.repository, d.head_sha, d.state,
        a.gate_state, a.gate_json::text, b.installation_id,
-       d.revision, d.check_run_id, d.annotations_sent,
+       d.revision, d.check_run_id,
        (SELECT o.comment_id FROM github_decorations o
         WHERE o.project_id = d.project_id AND o.pull_request = d.pull_request AND o.repository = d.repository
           AND o.comment_id IS NOT NULL
@@ -1000,8 +1025,7 @@ WHERE d.analysis_id = $1::bigint
     let install_id_opt = cell_i64(aqr, 0, 8)
     let revision = cell_i64(aqr, 0, 9) ?? 0
     let known_check_run = cell_i64(aqr, 0, 10)
-    let annotations_sent = cell_bool(aqr, 0, 11)
-    let known_comment = cell_i64(aqr, 0, 12)
+    let known_comment = cell_i64(aqr, 0, 11)
 
     if cur_state == "superseded" {
         return .Ok("superseded")
@@ -1125,15 +1149,15 @@ ORDER BY path, line, rule_id
         repository: repo.clone()
         head_sha: head_sha.clone()
         state: gate_str.clone()
-        error_kind: cell_str(aqr, 0, 13)
-        run_id: cell_i64(aqr, 0, 14)
+        error_kind: cell_str(aqr, 0, 12)
+        run_id: cell_i64(aqr, 0, 13)
         gate: decode_gate_diagnostics(cell_str(aqr, 0, 7) ?? "")
-        checkout_sha: cell_str(aqr, 0, 15)
-        merge_base_sha: cell_str(aqr, 0, 16)
-        scanner_version: cell_str(aqr, 0, 17)
-        profile_sha256: cell_str(aqr, 0, 18)
-        coverage_state: cell_str(aqr, 0, 19) ?? "unknown"
-        coverage_scaled_100: cell_i64(aqr, 0, 20)
+        checkout_sha: cell_str(aqr, 0, 14)
+        merge_base_sha: cell_str(aqr, 0, 15)
+        scanner_version: cell_str(aqr, 0, 16)
+        profile_sha256: cell_str(aqr, 0, 17)
+        coverage_state: cell_str(aqr, 0, 18) ?? "unknown"
+        coverage_scaled_100: cell_i64(aqr, 0, 19)
         new_bugs
         new_vulns
         new_smells
@@ -1158,10 +1182,9 @@ ORDER BY path, line, rule_id
     let repo_api = "$base_api/repos/$repo"
     let external_id = "redline:$project_key"
 
-    // 1. Create or update the single Check Run on `head_sha`. GitHub appends annotations on update,
-    //    so they are sent once per Check Run. A run found by lookup may already carry them.
-    let found_check: Option<FoundCheckRun> = match known_check_run {
-        .Some(id) => .Some(FoundCheckRun { id, has_annotations: annotations_sent })
+    // 1. Create or update the single Check Run on `head_sha`.
+    let existing_check: Option<i64> = match known_check_run {
+        .Some(id) => .Some(id)
         .None => match find_check_run_http(repo_api, head_sha, external_id, app_id, install_token) {
             .Ok(found) => found
             .Err(m) => {
@@ -1171,11 +1194,20 @@ ORDER BY path, line, rule_id
             }
         }
     }
-    let (existing_check, already_annotated): (Option<i64>, bool) = match found_check {
-        .Some(f) => (.Some(f.id), f.has_annotations)
-        .None => (.None, false)
+    // GitHub appends annotations on update. Only those the check does not show yet are sent, so a
+    // re-run adds its new findings and a retry after a lost response repeats nothing.
+    let to_send: Vec<GhCheckAnnotation> = []
+    if has_result && !annotations.is_empty() {
+        let shown: Set<str> = match existing_check {
+            .Some(id) => list_annotation_keys_http(repo_api, id, install_token)?
+            .None => Set.new()
+        }
+        for an in annotations {
+            if !shown.contains(annotation_key(an.path, an.start_line.to_i64(), an.title, an.message)) {
+                to_send.push(an.clone())
+            }
+        }
     }
-    let send_annotations = has_result && !already_annotated && !annotations.is_empty()
     let cr_payload = GhCheckRunPayload {
         name: "redline"
         head_sha: head_sha.clone()
@@ -1186,7 +1218,7 @@ ORDER BY path, line, rule_id
         output: GhCheckOutput {
             title
             summary: summary_md.clone()
-            annotations: if send_annotations { annotations } else { [] }
+            annotations: to_send
         }
     }
     let cr_req = match existing_check {
@@ -1213,13 +1245,9 @@ ORDER BY path, line, rule_id
         }
     }
     // Saved before the comment step so a comment failure retries against the same Check Run.
-    let saved_p: [pg.Param; 3] = [
-        pg.Param.text("$check_run_id"),
-        pg.Param.text(pg.encode_bool(already_annotated || send_annotations)),
-        pg.Param.text("$analysis_id"),
-    ]
+    let saved_p: [pg.Param; 2] = [pg.Param.text("$check_run_id"), pg.Param.text("$analysis_id")]
     if (try conn.exec(
-        "UPDATE github_decorations SET check_run_id = $1::bigint, annotations_sent = $2::boolean WHERE analysis_id = $3::bigint",
+        "UPDATE github_decorations SET check_run_id = $1::bigint WHERE analysis_id = $2::bigint",
         saved_p, 0, .None,
     )).is_err() {
         return .Err("failed saving Check Run ID")
