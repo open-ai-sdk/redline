@@ -33,8 +33,40 @@ export const MANUAL_TRIAGE_STATUS_VALUES = [
 ] as const
 export type ManualTriageStatus = (typeof MANUAL_TRIAGE_STATUS_VALUES)[number]
 
-export const GATE_STATE_VALUES = ['passed', 'failed', 'partial'] as const
+/** `error` means the PR head has no usable scan result. It is not a verdict. */
+export const GATE_STATE_VALUES = ['passed', 'failed', 'partial', 'error'] as const
 export type GateState = (typeof GATE_STATE_VALUES)[number]
+
+export const CONDITION_OUTCOME_VALUES = ['passed', 'violated', 'omitted'] as const
+export type ConditionOutcome = (typeof CONDITION_OUTCOME_VALUES)[number]
+
+export const OMITTED_REASON_VALUES = [
+  'small_change',
+  'coverage_missing',
+  'no_new_coverable_lines',
+  'metric_missing',
+] as const
+export type OmittedReason = (typeof OMITTED_REASON_VALUES)[number]
+
+export const SCAN_ERROR_KIND_VALUES = [
+  'scan_failed',
+  'artifact_missing',
+  'upload_failed',
+  'checkout_mismatch',
+] as const
+export type ScanErrorKind = (typeof SCAN_ERROR_KIND_VALUES)[number]
+
+export const IDENTITY_STATE_VALUES = ['matched', 'mismatched', 'unreported'] as const
+export type IdentityState = (typeof IDENTITY_STATE_VALUES)[number]
+
+export const COVERAGE_STATE_VALUES = [
+  'unknown',
+  'reported',
+  'not_reported',
+  'malformed',
+  'unmatched',
+] as const
+export type CoverageState = (typeof COVERAGE_STATE_VALUES)[number]
 
 export const ROLE_VALUES = ['admin', 'member'] as const
 export type Role = (typeof ROLE_VALUES)[number]
@@ -162,6 +194,8 @@ export interface IssueDetail {
   end_col: number
   effort_minutes: number
   is_new: boolean
+  /** Latest human verdict. Unlike `status`, it survives the finding being fixed. */
+  reviewed_as?: ManualTriageStatus | null
   snippet: SourceSnippet
   taint_steps: TaintStep[]
 }
@@ -191,6 +225,25 @@ export interface TriageIssueResponse {
   gate_state: GateState
 }
 
+export interface ConditionDiagnostic {
+  metric: string
+  op: 'gt' | 'lt'
+  threshold_scaled_100: number
+  observed_scaled_100: number | null
+  outcome: ConditionOutcome
+  reason: OmittedReason | null
+}
+
+export interface GateDiagnostics {
+  state: GateState
+  /** Independent of `state`: a scan can violate a condition and still be partial. */
+  complete: boolean
+  incomplete_files: number
+  worker_crashes: number
+  fail_on_incomplete: boolean
+  conditions: ConditionDiagnostic[]
+}
+
 export interface PullRequestSummary {
   analysis_id: number
   pull_request: number
@@ -201,6 +254,17 @@ export interface PullRequestSummary {
   new_issues: number
   decoration_state: DecorationState
   last_error: string | null
+  is_current: boolean
+  gate: GateDiagnostics | null
+  error_kind: ScanErrorKind | null
+  scanner_version: string | null
+  profile_sha256: string | null
+  checkout_sha: string | null
+  merge_base_sha: string | null
+  identity_state: IdentityState
+  coverage_state: CoverageState
+  coverage_scaled_100: number | null
+  new_coverage_scaled_100: number | null
 }
 
 export interface DependencyItem {
@@ -436,6 +500,22 @@ export function isValidProjectSummary(v: unknown): v is ProjectSummary {
   )
 }
 
+function isValidGateDiagnostics(v: unknown): v is GateDiagnostics {
+  if (!v || typeof v !== 'object') return false
+  const g = v as Record<string, unknown>
+  return (
+    isOneOf(GATE_STATE_VALUES, g.state) &&
+    typeof g.complete === 'boolean' &&
+    Array.isArray(g.conditions) &&
+    g.conditions.every(
+      (c: Record<string, unknown>) =>
+        typeof c.metric === 'string' &&
+        isOneOf(CONDITION_OUTCOME_VALUES, c.outcome) &&
+        (c.outcome === 'omitted') === isOneOf(OMITTED_REASON_VALUES, c.reason),
+    )
+  )
+}
+
 export function isValidPullRequestSummary(v: unknown): v is PullRequestSummary {
   if (!v || typeof v !== 'object') return false
   const pr = v as Record<string, unknown>
@@ -444,7 +524,12 @@ export function isValidPullRequestSummary(v: unknown): v is PullRequestSummary {
     typeof pr.pull_request === 'number' &&
     typeof pr.base_branch === 'string' &&
     isOneOf(GATE_STATE_VALUES, pr.gate_state) &&
-    isOneOf(DECORATION_STATE_VALUES, pr.decoration_state)
+    isOneOf(DECORATION_STATE_VALUES, pr.decoration_state) &&
+    typeof pr.is_current === 'boolean' &&
+    isOneOf(IDENTITY_STATE_VALUES, pr.identity_state) &&
+    isOneOf(COVERAGE_STATE_VALUES, pr.coverage_state) &&
+    (pr.error_kind === null || isOneOf(SCAN_ERROR_KIND_VALUES, pr.error_kind)) &&
+    (pr.gate === null || isValidGateDiagnostics(pr.gate))
   )
 }
 

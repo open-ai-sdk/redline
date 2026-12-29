@@ -4,11 +4,14 @@ import { describe, expect, it } from 'vitest'
 import {
   ADVISORY_STATUS_VALUES,
   CATEGORY_VALUES,
+  CONDITION_OUTCOME_VALUES,
+  COVERAGE_STATE_VALUES,
   CSRF_HEADER_NAME,
   DECORATION_STATE_VALUES,
   DEEP_LINK_QUERY_PARAMS,
   DEPENDENCY_REVIEW_STATUS_VALUES,
   GATE_STATE_VALUES,
+  IDENTITY_STATE_VALUES,
   ISSUE_STATUS_VALUES,
   isValidDependencyItem,
   isValidIssueDetail,
@@ -16,7 +19,9 @@ import {
   isValidPullRequestSummary,
   LANG_VALUES,
   MANUAL_TRIAGE_STATUS_VALUES,
+  OMITTED_REASON_VALUES,
   ROLE_VALUES,
+  SCAN_ERROR_KIND_VALUES,
   SEVERITY_VALUES,
   TOKEN_TYPE_VALUES,
 } from '../types'
@@ -60,12 +65,18 @@ describe('Phase 4 <-> Phase 5 docs/api-contract.json snapshot alignment', () => 
     expect(contract.enums.AdvisoryStatus).toEqual([...ADVISORY_STATUS_VALUES])
     expect(contract.enums.DependencyReviewStatus).toEqual([...DEPENDENCY_REVIEW_STATUS_VALUES])
     expect(contract.enums.TokenType).toEqual([...TOKEN_TYPE_VALUES])
+    expect(contract.enums.ConditionOutcome).toEqual([...CONDITION_OUTCOME_VALUES])
+    expect(contract.enums.OmittedReason).toEqual([...OMITTED_REASON_VALUES])
+    expect(contract.enums.ScanErrorKind).toEqual([...SCAN_ERROR_KIND_VALUES])
+    expect(contract.enums.IdentityState).toEqual([...IDENTITY_STATE_VALUES])
+    expect(contract.enums.CoverageState).toEqual([...COVERAGE_STATE_VALUES])
   })
 
   it('validates all sample server payload fixtures against types.ts decoders', () => {
     expect(isValidProjectSummary(contract.fixtures.projectSummary)).toBe(true)
     expect(isValidIssueDetail(contract.fixtures.issueDetail)).toBe(true)
     expect(isValidPullRequestSummary(contract.fixtures.pullRequestSummary)).toBe(true)
+    expect(isValidPullRequestSummary(contract.fixtures.pullRequestScanError)).toBe(true)
     expect(isValidDependencyItem(contract.fixtures.dependencyItem)).toBe(true)
 
     const rulesView = contract.fixtures.rulesView as { split_pr_warning: string }

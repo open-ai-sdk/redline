@@ -275,6 +275,15 @@ describe('Phase 5 SolidJS + TanStack Router triage, deep-links, RBAC, CSRF, and 
     await waitFor(() => {
       expect(screen.getByTestId('pulls-table')).toHaveTextContent('superseded')
     })
+    // A partial scan with a violation shows both facts and why a condition was skipped.
+    const diagnostics = screen.getByTestId('pull-diagnostics-15')
+    expect(diagnostics).toHaveTextContent('partial (2 incomplete files')
+    expect(diagnostics).toHaveTextContent('new_vulnerabilities > 0: violated, observed 1')
+    expect(diagnostics).toHaveTextContent('new_coverage < 80%: not evaluated, no usable coverage report')
+    expect(diagnostics).toHaveTextContent('Coverage: missing (report paths match no scanned file)')
+    // A head without a report is an error, never a zero-issue result.
+    expect(screen.getByTestId('pulls-table')).toHaveTextContent('No result: the scan produced no report')
+    expect(screen.queryByTestId('pull-diagnostics-13')).toBeNull()
 
     await router.navigate({
       to: '/projects/$projectId/dependencies',

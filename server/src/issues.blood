@@ -51,6 +51,19 @@ pub struct PullRequestSummaryDto {
     pub new_issues: i64
     pub decoration_state: str
     pub last_error: Option<str>
+    /// True for the analysis the PR's issue list and Check Run currently reflect.
+    pub is_current: bool
+    /// `.None` for operational errors and for analyses stored before diagnostics existed.
+    pub gate: Option<GateDiagnosticsDto>
+    pub error_kind: Option<str>
+    pub scanner_version: Option<str>
+    pub profile_sha256: Option<str>
+    pub checkout_sha: Option<str>
+    pub merge_base_sha: Option<str>
+    pub identity_state: str
+    pub coverage_state: str
+    pub coverage_scaled_100: Option<i64>
+    pub new_coverage_scaled_100: Option<i64>
 }
 
 @derive(Eq, Show, std.Json)
@@ -71,6 +84,8 @@ pub struct IssueDetailDto {
     pub end_col: u32
     pub effort_minutes: u32
     pub is_new: bool
+    /// Latest human verdict. It outlives `status`, which becomes `fixed` once the finding is gone.
+    pub reviewed_as: Option<str>
     pub snippet: redline_core.shared.SourceSnippet
     pub taint_steps: Vec<redline_core.shared.TaintStep>
 }
@@ -101,6 +116,15 @@ pub struct IssueFilterParams {
     pub lang: Option<str>
     pub rule: Option<str>
     pub search: Option<str>
+}
+
+/// Reads stored gate diagnostics. Rows written before migration 0004 hold a different shape and
+/// decode to `.None`.
+pub fn decode_gate_diagnostics(raw: str) -> Option<GateDiagnosticsDto> {
+    match try std.json.decode<GateDiagnosticsDto>(raw) {
+        .Ok(g) => .Some(g)
+        .Err(_) => .None
+    }
 }
 
 priv fn load_analysis_metric_map(
@@ -277,9 +301,13 @@ LIMIT 20
     }))
 }
 
+pub const DEFAULT_PULLS_LIMIT: u64 = 50
+pub const MAX_PULLS_LIMIT: u64 = 1000
+
 pub fn list_project_pulls_pg(
     mut conn: pg.Conn,
     project_key: str,
+    limit: u64,
 ) -> Result<Vec<PullRequestSummaryDto>, str> needs { std.sys.Net, std.sys.Poll } {
     let pp: [pg.Param; 1] = [pg.Param.text(project_key)]
     let pqr = match try conn.query("SELECT id FROM projects WHERE key = $1", pp, 0, .None) {
@@ -289,16 +317,22 @@ pub fn list_project_pulls_pg(
     if pqr.rows.is_empty() { return .Ok([]) }
     let pid = cell_i64(pqr, 0, 0) ?? 0
 
-    let ap: [pg.Param; 1] = [pg.Param.text("$pid")]
+    let ap: [pg.Param; 2] = [
+        pg.Param.text("$pid"),
+        pg.Param.text("${std.num.clamp<u64>(limit, 1, MAX_PULLS_LIMIT)}"),
+    ]
     let qr = match try conn.query(
         """
 SELECT a.id, a.pull_request, COALESCE(a.pull_request_base, 'main'), COALESCE(a.head_sha, a.commit_sha),
-       a.gate_state, a.incomplete_files, COALESCE(gd.state, 'not_posted'), gd.last_error
+       a.gate_state, a.incomplete_files, COALESCE(gd.state, 'not_posted'), gd.last_error,
+       COALESCE(b.latest_analysis_id = a.id, false), a.gate_json::text, a.error_kind, a.scanner_version,
+       a.profile_sha256, a.checkout_sha, a.merge_base_sha, a.identity_state, a.coverage_state
 FROM analyses a
 LEFT JOIN github_decorations gd ON gd.analysis_id = a.id
+LEFT JOIN branches b ON b.project_id = a.project_id AND b.name = a.branch
 WHERE a.project_id = $1::bigint AND a.pull_request IS NOT NULL
 ORDER BY a.id DESC
-LIMIT 50
+LIMIT $2::bigint
 """,
         ap,
         0,
@@ -324,6 +358,17 @@ LIMIT 50
             new_issues: new_iss
             decoration_state: cell_str(qr, r, 6) ?? "not_posted"
             last_error: cell_str(qr, r, 7)
+            is_current: cell_bool(qr, r, 8)
+            gate: decode_gate_diagnostics(cell_str(qr, r, 9) ?? "")
+            error_kind: cell_str(qr, r, 10)
+            scanner_version: cell_str(qr, r, 11)
+            profile_sha256: cell_str(qr, r, 12)
+            checkout_sha: cell_str(qr, r, 13)
+            merge_base_sha: cell_str(qr, r, 14)
+            identity_state: cell_str(qr, r, 15) ?? "unreported"
+            coverage_state: cell_str(qr, r, 16) ?? "unknown"
+            coverage_scaled_100: mmap.lookup("coverage")
+            new_coverage_scaled_100: mmap.lookup("new_coverage")
         })
     }
     .Ok(out)
@@ -352,7 +397,8 @@ pub fn list_project_issues_pg(
     let qr = match try conn.query(
         """
 SELECT id, fingerprint, rule_id, severity, category, status, reason, assignee,
-       message, path, line, col, end_line, end_col, effort_minutes, is_new, snippet::text
+       message, path, line, col, end_line, end_col, effort_minutes, is_new, snippet::text,
+       (SELECT e.new_value FROM issue_events e WHERE e.issue_id = issues.id AND e.field = 'status' ORDER BY e.id DESC LIMIT 1)
 FROM issues
 WHERE project_id = $1::bigint AND branch = $2
 ORDER BY path ASC, line ASC, col ASC, rule_id ASC
@@ -450,6 +496,7 @@ ORDER BY step_order ASC
             end_col: (cell_i64(qr, r, 13) ?? 2).to_u32()
             effort_minutes: (cell_i64(qr, r, 14) ?? 0).to_u32()
             is_new
+            reviewed_as: cell_str(qr, r, 17)
             snippet
             taint_steps: steps
         })
@@ -479,11 +526,31 @@ pub fn triage_issue_pg(
     if !target_status.is_manual_triage_target() {
         return .Err((400, "status 'fixed' is server-managed by scans and cannot be set manually"))
     }
+    if (try conn.simple_query("BEGIN")).is_err() {
+        return .Err((500, "failed starting triage transaction"))
+    }
+    let res = triage_issue_tx(
+        mut conn, project_key, issue_id, target_status, reason_opt, assignee_opt, expected_analysis_id, actor, now_epoch,
+    )
+    finish_tx(mut conn, move res)
+}
+
+priv fn triage_issue_tx(
+    mut conn: pg.Conn,
+    project_key: str,
+    issue_id: i64,
+    target_status: redline_core.shared.IssueStatus,
+    reason_opt: Option<str>,
+    assignee_opt: Option<str>,
+    expected_analysis_id: Option<i64>,
+    actor: str,
+    now_epoch: i64,
+) -> Result<(str, str), (u16, str)> needs { std.sys.Net, std.sys.Poll } {
 
     let lp: [pg.Param; 2] = [pg.Param.text("$issue_id"), pg.Param.text(project_key)]
     let iqr = match try conn.query(
         """
-SELECT i.project_id, i.branch, i.status, i.last_analysis_id
+SELECT i.project_id, i.branch
 FROM issues i
 JOIN projects p ON p.id = i.project_id
 WHERE i.id = $1::bigint AND p.key = $2
@@ -501,8 +568,16 @@ WHERE i.id = $1::bigint AND p.key = $2
 
     let project_id = cell_i64(iqr, 0, 0) ?? 0
     let branch_name = cell_str(iqr, 0, 1) ?? "main"
-    let old_status = cell_str(iqr, 0, 2) ?? "open"
-    let issue_last_aid = cell_i64(iqr, 0, 3) ?? 0
+    lock_branch_tx(mut conn, project_id, branch_name)?
+    // Re-read under the lock: an upload may have updated or removed the issue meanwhile.
+    let locked_p: [pg.Param; 1] = [pg.Param.text("$issue_id")]
+    let lqr = match try conn.query("SELECT status, last_analysis_id FROM issues WHERE id = $1::bigint", locked_p, 0, .None) {
+        .Ok(q) if !q.rows.is_empty() => q
+        .Ok(_) => return .Err((404, "issue not found"))
+        .Err(e) => return .Err((500, "issue query failed: $e"))
+    }
+    let old_status = cell_str(lqr, 0, 0) ?? "open"
+    let issue_last_aid = cell_i64(lqr, 0, 1) ?? 0
 
     let reason_p: pg.Param = match reason_opt {
         .Some(r) if !r.trim().is_empty() => pg.Param.text(r.trim())
@@ -548,18 +623,24 @@ WHERE i.id = $1::bigint AND p.key = $2
 
     // Re-evaluate Quality Gate on the branch/PR's latest analysis!
     let br_p: [pg.Param; 2] = [pg.Param.text("$project_id"), pg.Param.text(branch_name)]
-    let latest_aid_opt: Option<i64> = match try conn.query(
-        "SELECT id FROM analyses WHERE project_id = $1::bigint AND branch = $2 ORDER BY id DESC LIMIT 1",
+    let cur_qr = match try conn.query(
+        """
+SELECT a.id, a.gate_state, a.incomplete_files, a.worker_crashes
+FROM branches b JOIN analyses a ON a.id = b.latest_analysis_id
+WHERE b.project_id = $1::bigint AND b.name = $2
+""",
         br_p,
         0,
         .None,
     ) {
-        .Ok(aqr) if !aqr.rows.is_empty() => cell_i64(aqr, 0, 0)
-        _ => .None
+        .Ok(q) if !q.rows.is_empty() => q
+        _ => return .Err((500, "branch has no current analysis"))
     }
-
-    let updated_gate_str: str = "passed"
-    if latest_aid_opt is .Some(latest_aid) {
+    let latest_aid = cell_i64(cur_qr, 0, 0) ?? 0
+    let updated_gate_str = cell_str(cur_qr, 0, 1) ?? "error"
+    // An operational error has no measurements to re-evaluate; the triage decision itself is kept
+    // and applies to the next successful scan.
+    if updated_gate_str != "error" {
         // Count active (`open`, `confirmed`) bugs & vulnerabilities on `(project_id, branch_name)`
         let cnt_qr = match try conn.query(
             """
@@ -573,7 +654,7 @@ GROUP BY category, is_new
             .None,
         ) {
             .Ok(q) => q
-            .Err(_) => return .Ok((target_status.as_str(), "passed"))
+            .Err(_) => return .Err((500, "failed counting active issues"))
         }
 
         let bugs: i64 = 0
@@ -627,37 +708,21 @@ GROUP BY category, is_new
                 }
             }
         }
-        let ap_one: [pg.Param; 1] = [pg.Param.text("$latest_aid")]
-        let (inc_f, cr_f): (u64, u64) = match try conn.query(
-            "SELECT incomplete_files, worker_crashes FROM analyses WHERE id = $1::bigint",
-            ap_one,
-            0,
-            .None,
+        let gate = match evaluate_server_gate_pg(
+            mut conn,
+            project_id,
+            mvec.view_of(),
+            (cell_i64(cur_qr, 0, 2) ?? 0).to_u64(),
+            (cell_i64(cur_qr, 0, 3) ?? 0).to_u64(),
         ) {
-            .Ok(aq) if !aq.rows.is_empty() => ((cell_i64(aq, 0, 0) ?? 0).to_u64(), (cell_i64(aq, 0, 1) ?? 0).to_u64())
-            _ => (0, 0)
+            .Ok(g) => g
+            .Err(m) => return .Err((500, m))
         }
-        let pp_one: [pg.Param; 1] = [pg.Param.text("$project_id")]
-        let conds: Vec<redline_core.shared.Condition> = match try conn.query(
-            "SELECT conditions_json FROM quality_gates WHERE project_id = $1::bigint",
-            pp_one,
-            0,
-            .None,
-        ) {
-            .Ok(gq) if !gq.rows.is_empty() => {
-                match try std.json.decode<Vec<redline_core.shared.Condition>>(cell_str(gq, 0, 0) ?? "[]") {
-                    .Ok(cs) => cs
-                    .Err(_) => redline_core.domain.ScanConfig.default_config().gate_conditions
-                }
-            }
-            _ => redline_core.domain.ScanConfig.default_config().gate_conditions
-        }
-        let verdict = redline_core.domain.evaluate_quality_gate(mvec.view_of(), conds.view_of(), inc_f, cr_f)
-        updated_gate_str = verdict.state.as_str()
+        updated_gate_str = gate.state.clone()
 
         let gp: [pg.Param; 3] = [
             pg.Param.text(updated_gate_str),
-            pg.Param.text(std.json.encode(verdict)),
+            pg.Param.text(std.json.encode(gate)),
             pg.Param.text("$latest_aid"),
         ]
         let _ = (try conn.exec(
@@ -678,7 +743,7 @@ GROUP BY category, is_new
             let _ = (try conn.exec(
                 """
 UPDATE github_decorations
-SET state = 'pending', next_at_epoch = $1::bigint, attempts = 0
+SET state = 'pending', next_at_epoch = $1::bigint, attempts = 0, revision = revision + 1, queued_at = now()
 WHERE analysis_id = $2::bigint AND state IN ('posted', 'pending', 'failed')
 """,
                 dp,

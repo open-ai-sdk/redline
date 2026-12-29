@@ -1,0 +1,17 @@
+# Release overlay: runs published linux/amd64 images pinned by digest and never builds locally.
+#   docker compose --env-file release.env -f deploy/compose.yaml -f deploy/compose.release.yaml up -d
+# `release.env` ships with every release and sets both images as name@sha256:digest.
+services:
+  redline-web:
+    build: !reset null
+    image: ${REDLINE_WEB_IMAGE:?set to the released name@sha256 digest}
+    platform: linux/amd64
+
+  redline-server:
+    build: !reset null
+    image: ${REDLINE_SERVER_IMAGE:?set to the released name@sha256 digest}
+    platform: linux/amd64
+
+  redline-migrate:
+    image: ${REDLINE_SERVER_IMAGE:?set to the released name@sha256 digest}
+    platform: linux/amd64

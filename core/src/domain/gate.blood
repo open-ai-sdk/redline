@@ -9,6 +9,9 @@
 ///    GitHub Check Run `neutral` and CLI exit `0` + warning by default, or exit `1` when
 ///    `--fail-on-incomplete` / `scan.fail_on_incomplete = true`).
 /// 4. Otherwise -> `GateState.Passed`.
+///
+/// `explain_quality_gate` additionally reports, for every configured condition, the observed value
+/// and why a condition was omitted, so a passing gate never hides a condition nobody evaluated.
 namespace redline_core.domain
 
 pub const MIN_NEW_LINES_FOR_DENSITY_GATE_SCALED: i64 = 2000
@@ -29,24 +32,79 @@ priv fn requires_minimum_new_lines(metric: redline_core.shared.Metric) -> bool {
     metric is .NewCoverage | .NewDuplicatedLines | .NewDuplicatedLinesDensity
 }
 
+/// Outcome of one configured condition. `outcome` is `passed`, `violated`, or `omitted`; `reason`
+/// is set only for `omitted` (`small_change`, `coverage_missing`, `no_new_coverable_lines`,
+/// `metric_missing`).
+@derive(Eq, Show, std.Json)
+pub struct ConditionDiagnostic {
+    pub metric: str
+    pub op: str
+    pub threshold_scaled_100: i64
+    pub observed_scaled_100: Option<i64>
+    pub outcome: str
+    pub reason: Option<str>
+}
+
+pub struct GateEvaluation {
+    pub verdict: redline_core.shared.GateVerdict
+    pub conditions: Vec<ConditionDiagnostic>
+}
+
+priv fn omitted_reason(
+    metrics: [redline_core.shared.MetricValue],
+    metric: redline_core.shared.Metric,
+    observed: Option<i64>,
+    small_change: bool,
+) -> Option<str> {
+    if observed.is_none() {
+        if metric is .Coverage | .NewCoverage {
+            return .Some(if lookup_metric_scaled(metrics, .Coverage).is_none() {
+                "coverage_missing"
+            } else {
+                "no_new_coverable_lines"
+            })
+        }
+        return .Some("metric_missing")
+    }
+    if small_change && requires_minimum_new_lines(metric) { .Some("small_change") } else { .None }
+}
+
 pub fn evaluate_quality_gate(
     metrics: [redline_core.shared.MetricValue],
     conditions: [redline_core.shared.Condition],
     incomplete_files: u64,
     worker_crashes: u64,
 ) -> redline_core.shared.GateVerdict {
-    let new_lines_scaled = lookup_metric_scaled(metrics, .NewLines) ?? 0
+    explain_quality_gate(metrics, conditions, incomplete_files, worker_crashes).verdict
+}
+
+pub fn explain_quality_gate(
+    metrics: [redline_core.shared.MetricValue],
+    conditions: [redline_core.shared.Condition],
+    incomplete_files: u64,
+    worker_crashes: u64,
+) -> GateEvaluation {
+    let small_change = (lookup_metric_scaled(metrics, .NewLines) ?? 0) < MIN_NEW_LINES_FOR_DENSITY_GATE_SCALED
     let failed: Vec<redline_core.shared.Condition> = []
+    let explained: Vec<ConditionDiagnostic> = Vec.with_capacity(conditions.len())
 
     for cond in conditions {
-        if requires_minimum_new_lines(cond.metric) && new_lines_scaled < MIN_NEW_LINES_FOR_DENSITY_GATE_SCALED {
-            continue
-        }
-        let .Some(actual) = lookup_metric_scaled(metrics, cond.metric) else { continue }
-        let breached: bool = match cond.op {
+        let observed = lookup_metric_scaled(metrics, cond.metric)
+        let reason = omitted_reason(metrics, cond.metric, observed, small_change)
+        let actual = observed ?? 0
+        let breached: bool = reason.is_none() && (match cond.op {
             .Gt => actual > cond.threshold_scaled_100
             .Lt => actual < cond.threshold_scaled_100
-        }
+        })
+        let outcome: str = if reason.is_some() { "omitted" } else if breached { "violated" } else { "passed" }
+        explained.push(ConditionDiagnostic {
+            metric: cond.metric.key()
+            op: match cond.op { .Gt => "gt", .Lt => "lt" }
+            threshold_scaled_100: cond.threshold_scaled_100
+            observed_scaled_100: observed
+            outcome
+            reason
+        })
         if breached {
             failed.push(cond)
         }
@@ -60,9 +118,12 @@ pub fn evaluate_quality_gate(
         .Passed
     }
 
-    redline_core.shared.GateVerdict {
-        state
-        failed_conditions: failed
+    GateEvaluation {
+        verdict: redline_core.shared.GateVerdict {
+            state
+            failed_conditions: failed
+        }
+        conditions: explained
     }
 }
 

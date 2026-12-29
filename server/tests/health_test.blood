@@ -10,7 +10,7 @@ priv fn response_text(resp: http.Response) -> str fails { std.Malformed } {
 }
 
 test "/healthz returns 200 and /readyz returns 503 when DB is down" {
-    provide { ReadinessProbe.Unhealthy, ServerHttpApp, http.Call.Loopback } {
+    provide { ReadinessProbe.Fixed(.DbUnavailable), ServerHttpApp, http.Call.Loopback } {
         let health = http.call(.Get, "/healthz")
         assert health.status == 200
         let hp = std.json.decode<HealthPayload>(response_text(health)?)?
@@ -24,8 +24,35 @@ test "/healthz returns 200 and /readyz returns 503 when DB is down" {
     }
 }
 
+test "/readyz reports an unmigrated or foreign schema as 503, not ready" {
+    provide { ReadinessProbe.Fixed(.SchemaPending), ServerHttpApp, http.Call.Loopback } {
+        let r = http.call(.Get, "/readyz")
+        assert r.status == 503
+        assert std.json.decode<HealthPayload>(response_text(r)?)?.status == "schema_pending"
+    }
+    provide { ReadinessProbe.Fixed(.SchemaMismatch), ServerHttpApp, http.Call.Loopback } {
+        let r = http.call(.Get, "/readyz")
+        assert r.status == 503
+        assert std.json.decode<HealthPayload>(response_text(r)?)?.status == "schema_mismatch"
+    }
+}
+
+test "public origin and database password injection reject ambiguous configuration" {
+    assert normalize_public_origin("https://Redline.Internal:443/", false) == .Ok("https://redline.internal")
+    assert normalize_public_origin("https://localhost:8443", false) == .Ok("https://localhost:8443")
+    assert normalize_public_origin("http://localhost:5173", true) == .Ok("http://localhost:5173")
+    assert normalize_public_origin("http://localhost:5173", false).is_err()
+    assert normalize_public_origin("https://redline.internal/app", false).is_err()
+    assert normalize_public_origin("https://user@redline.internal", false).is_err()
+    assert normalize_public_origin("https://", false).is_err()
+
+    assert inject_database_password("postgres://app@db:5432/redline", "p@s:s") == .Ok("postgres://app:p%40s%3As@db:5432/redline")
+    assert inject_database_password("postgres://app:old@db/redline", "new").is_err()
+    assert inject_database_password("postgres://db/redline", "new").is_err()
+}
+
 test "/readyz returns 200 when DB readiness probe succeeds" {
-    provide { ReadinessProbe.Healthy, ServerHttpApp, http.Call.Loopback } {
+    provide { ReadinessProbe.Fixed(.Ready), ServerHttpApp, http.Call.Loopback } {
         let ready = http.call(.Get, "/readyz")
         assert ready.status == 200
         let rp = std.json.decode<HealthPayload>(response_text(ready)?)?

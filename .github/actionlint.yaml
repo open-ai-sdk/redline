@@ -1,0 +1,4 @@
+# Labels of self-hosted runners used by the reusable workflows.
+self-hosted-runner:
+  labels:
+    - redline-uploader

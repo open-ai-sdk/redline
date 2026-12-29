@@ -558,6 +558,7 @@ pub enum WarningKind {
     WorkerCrashed
     MalformedLockfile
     MalformedCoverage
+    CoverageUnmatched
 }
 
 @derive(Eq, Show, std.Json)

@@ -40,6 +40,10 @@ blood build redline_server.main -o target/redline-server
 
 # SolidJS + TanStack Router web UI verification
 cd web && bun install --frozen-lockfile && bun run typecheck && bun run test && bun run build
+
+# Needs Docker: server suite on PostgreSQL 17, then the whole stack end to end
+sh scripts/test-live-db.sh
+sh scripts/smoke-stack.sh
 ```
 
 ## Quick Start (Docker Compose Stack)
@@ -48,8 +52,8 @@ cd web && bun install --frozen-lockfile && bun run typecheck && bun run test && 
 sh scripts/setup-dev.sh
 docker compose -f deploy/compose.yaml up -d --build
 
-curl -kfsS https://localhost:8443/healthz
-curl -kfsS https://localhost:8443/readyz
+docker compose -f deploy/compose.yaml exec -T caddy cat /data/caddy/pki/authorities/local/root.crt > redline-ca.crt
+curl -fsS --cacert redline-ca.crt https://localhost:8443/readyz
 
 ./target/redline scan . --format sarif --output redline.sarif
 ./target/redline sbom . --format cyclonedx --output sbom.cdx.json
@@ -59,7 +63,10 @@ curl -kfsS https://localhost:8443/readyz
 
 - [`docs/usage.md`](docs/usage.md) — CLI commands, exit codes, `--cache`, `--jobs`, `--new-code`, baselines, SBOMs, and split fork-PR CI
 - [`docs/rules.md`](docs/rules.md) — 174 built-in rules, cross-file taint, suppressions, and custom TOML 1.0 rule authoring
-- [`docs/server.md`](docs/server.md) — Docker Compose + Caddy TLS deployment, GitHub App RS256 setup, secret rotation, and PostgreSQL 17 backup/restore
+- [`docs/server.md`](docs/server.md) — Docker Compose + Caddy TLS deployment, settings, database roles, GitHub App setup, and secret rotation
+- [`docs/operations.md`](docs/operations.md) — Checks, recovery, backup and restore, upgrades
+- [`docs/compatibility.md`](docs/compatibility.md) — What stays stable between releases, and how to verify a release
+- [`docs/pilot.md`](docs/pilot.md) — Onboarding repositories to the advisory pilot and measuring it
 - [`docs/security.md`](docs/security.md) — Threat model, worker isolation boundaries, fork-PR untrusted upload posture, and Blood `v0.0.22` residual risks
 - [`docs/api-contract.json`](docs/api-contract.json) — Frozen REST API, enum, deep-link, and CSRF contract shared between `redline-server` and `web/`
 - [`docs/grammars/`](docs/grammars/) & [`docs/adr/`](docs/adr/) — Language grammar specifications (`kotlin`, `dart`, `swift`) and Architecture Decision Records

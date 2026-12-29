@@ -9,7 +9,9 @@
 ///    when bound, else rejected HTTP `422` (never storing foreign repository data).
 /// 5. **Idempotent transactional ingest under `pg_advisory_xact_lock`**: preserves human triage
 ///    (`confirmed`, `accepted`, `false_positive`), marks absent issues `fixed`, matches OSV advisories,
-///    re-evaluates server Quality Gate, and fences older PR decorations as `superseded`!
+///    re-evaluates server Quality Gate, and fences older PR decorations as `superseded`.
+/// 6. **Run ordering**: a PR result carrying a lower GitHub run ID than one already stored is kept for
+///    the record but never changes findings, the current analysis, or a Check Run of the newer head.
 namespace redline_server
 
 pub const MAX_ISSUES_PER_UPLOAD: u64 = 50_000
@@ -147,6 +149,305 @@ priv fn branch_lock_subkey(branch_key: str) -> i32 {
     (redline_core.shared.fnv1a_str(branch_key) & 0x7fff_ffffu64).to_i32()
 }
 
+/// Serializes ingest, failure notices, and triage per `(project, branch)` inside the open transaction.
+pub fn lock_branch_tx(
+    mut conn: pg.Conn,
+    project_id: i64,
+    branch_key: str,
+) -> Result<(), (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let sub_k = branch_lock_subkey(branch_key)
+    let lock_p: [pg.Param; 2] = [pg.Param.text("${project_id.to_i32()}"), pg.Param.text("$sub_k")]
+    if (try conn.query("SELECT pg_advisory_xact_lock($1::integer, $2::integer)", lock_p, 0, .None)).is_err() {
+        return .Err((500, "failed acquiring pg_advisory_xact_lock"))
+    }
+    .Ok(())
+}
+
+/// Commits, or rolls back and reports the failure. PostgreSQL answers `COMMIT` on an aborted
+/// transaction with a silent rollback, so the transaction is probed first.
+pub fn finish_tx<T>(mut conn: pg.Conn, move res: Result<T, (u16, str)>) -> Result<T, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    if res.is_err() {
+        let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+        return res
+    }
+    if (try conn.simple_query("SELECT 1")).is_err() || (try conn.simple_query("COMMIT")).is_err() {
+        let _ = (try conn.simple_query("ROLLBACK")).is_ok()
+        return .Err((500, "database rejected the change; nothing was stored"))
+    }
+    res
+}
+
+/// Resolves (creating on first use) the project row and checks the repository binding.
+priv fn open_project_tx(
+    mut conn: pg.Conn,
+    project_key: str,
+    repository: Option<str>,
+) -> Result<(i64, Option<str>), (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let ins: [pg.Param; 2] = [pg.Param.text(project_key), pg.Param.text(project_key)]
+    if (try conn.exec(
+        "INSERT INTO projects (key, name) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+        ins, 0, .None,
+    )).is_err() {
+        return .Err((500, "failed resolving project row"))
+    }
+    let p: [pg.Param; 1] = [pg.Param.text(project_key)]
+    let qr = match try conn.query(
+        "SELECT p.id, b.repository FROM projects p LEFT JOIN github_repo_bindings b ON b.project_id = p.id WHERE p.key = $1",
+        p, 0, .None,
+    ) {
+        .Ok(q) if !q.rows.is_empty() => q
+        _ => return .Err((500, "failed resolving project row"))
+    }
+    let project_id = cell_i64(qr, 0, 0) ?? 0
+    let bound = cell_str(qr, 0, 1)
+    if bound is .Some(bound_repo) && repository is .Some(sent_repo) {
+        if redline_core.shared.to_ascii_lowercase_str(sent_repo) != redline_core.shared.to_ascii_lowercase_str(bound_repo) {
+            return .Err((422, "upload repository '$sent_repo' does not match project binding '$bound_repo'"))
+        }
+    }
+    .Ok((project_id, bound))
+}
+
+/// True when a different head of the same PR already has a result from a later workflow run. An
+/// upload without a run ID cannot prove that it is newer, so it is stale once ordered results exist.
+priv fn is_stale_run_tx(
+    mut conn: pg.Conn,
+    project_id: i64,
+    branch_key: str,
+    commit_sha: str,
+    run_id: Option<u64>,
+) -> Result<bool, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let p: [pg.Param; 4] = [
+        pg.Param.text("$project_id"), pg.Param.text(branch_key), pg.Param.text(commit_sha), pg.Param.text("${run_id ?? 0}"),
+    ]
+    match try conn.query(
+        "SELECT EXISTS (SELECT 1 FROM analyses WHERE project_id = $1::bigint AND branch = $2 AND commit_sha <> $3 AND run_id > $4::bigint)",
+        p, 0, .None,
+    ) {
+        .Ok(q) => .Ok(cell_bool(q, 0, 0))
+        .Err(_) => .Err((500, "failed checking run order"))
+    }
+}
+
+priv fn set_current_analysis_tx(
+    mut conn: pg.Conn,
+    project_id: i64,
+    branch_key: str,
+    pr: Option<redline_core.shared.UploadPullRequest>,
+    analysis_id: i64,
+) -> Result<(), (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let (num_p, base_p): (pg.Param, pg.Param) = match pr {
+        .Some(p) => (pg.Param.text("${p.number}"), pg.Param.text(p.base))
+        .None => (pg.Param.null(), pg.Param.null())
+    }
+    let p: [pg.Param; 6] = [
+        pg.Param.text("$project_id"),
+        pg.Param.text(branch_key),
+        pg.Param.text(pg.encode_bool(pr.is_some())),
+        num_p,
+        base_p,
+        pg.Param.text("$analysis_id"),
+    ]
+    if (try conn.exec(
+        """
+INSERT INTO branches (project_id, name, is_pull_request, pull_request_number, pull_request_base, latest_analysis_id, updated_at)
+VALUES ($1::bigint, $2, $3::boolean, $4::bigint, $5, $6::bigint, now())
+ON CONFLICT (project_id, name) DO UPDATE SET
+  pull_request_base = EXCLUDED.pull_request_base,
+  latest_analysis_id = EXCLUDED.latest_analysis_id,
+  updated_at = now()
+""",
+        p, 0, .None,
+    )).is_err() {
+        return .Err((500, "failed updating branch tracking row"))
+    }
+    .Ok(())
+}
+
+/// Queues the outbound Check Run for `analysis_id` and supersedes pending decorations of older heads.
+/// A stale result is recorded as `superseded` and leaves every other decoration untouched.
+priv fn queue_decoration_tx(
+    mut conn: pg.Conn,
+    project_id: i64,
+    analysis_id: i64,
+    pr: redline_core.shared.UploadPullRequest,
+    target_repo: str,
+    stale: bool,
+    now_epoch: i64,
+) -> Result<str, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    if !stale {
+        let sup: [pg.Param; 3] = [
+            pg.Param.text("$project_id"), pg.Param.text("${pr.number}"), pg.Param.text("$analysis_id"),
+        ]
+        if (try conn.exec(
+            """
+UPDATE github_decorations
+SET state = 'superseded'
+WHERE project_id = $1::bigint AND pull_request = $2::bigint AND analysis_id <> $3::bigint AND state = 'pending'
+""",
+            sup, 0, .None,
+        )).is_err() {
+            return .Err((500, "failed superseding older decorations"))
+        }
+    }
+    let head_sha = pr.head_sha ?? ""
+    let (state, err_p): (str, pg.Param) = if stale {
+        ("superseded", pg.Param.null())
+    } else if target_repo.is_empty() || head_sha.is_empty() {
+        ("not_posted", pg.Param.text("missing repository binding or pull_request.head_sha"))
+    } else {
+        ("pending", pg.Param.null())
+    }
+    let p: [pg.Param; 8] = [
+        pg.Param.text("$analysis_id"),
+        pg.Param.text("$project_id"),
+        pg.Param.text("${pr.number}"),
+        pg.Param.text(target_repo),
+        pg.Param.text(head_sha),
+        pg.Param.text(state),
+        pg.Param.text("$now_epoch"),
+        err_p,
+    ]
+    // On conflict the Check Run ID survives, so a re-run updates the existing check.
+    if (try conn.exec(
+        """
+INSERT INTO github_decorations (analysis_id, project_id, pull_request, repository, head_sha, state, next_at_epoch, last_error)
+VALUES ($1::bigint, $2::bigint, $3::bigint, $4, $5, $6, $7::bigint, $8)
+ON CONFLICT (analysis_id) DO UPDATE SET
+  repository = EXCLUDED.repository,
+  head_sha = EXCLUDED.head_sha,
+  state = EXCLUDED.state,
+  next_at_epoch = EXCLUDED.next_at_epoch,
+  last_error = EXCLUDED.last_error,
+  attempts = 0,
+  revision = github_decorations.revision + 1,
+  queued_at = now()
+""",
+        p, 0, .None,
+    )).is_err() {
+        return .Err((500, "failed queueing GitHub decoration"))
+    }
+    .Ok(state)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScanFailureResultDto {
+    pub recorded: bool
+    pub reason: str
+    pub analysis_id: Option<i64>
+}
+
+/// Records that a PR head has no usable scan result (`POST /api/v1/scan-failures`). A head that
+/// already has a real result keeps it, and an older run never replaces a newer head.
+pub fn record_scan_failure_pg(
+    mut conn: pg.Conn,
+    principal: AuthPrincipal,
+    json_bytes: [u8],
+    now_epoch: i64,
+) -> Result<ScanFailureResultDto, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let rep = match redline_core.shared.decode_scan_failure_strict(json_bytes) {
+        .Ok(r) => r
+        .Err(m) => return .Err((400, m))
+    }
+    if !principal.can_upload_project(rep.project) {
+        return .Err((403, "API token is not authorized to upload to project '${rep.project}'"))
+    }
+    if (try conn.simple_query("BEGIN")).is_err() {
+        return .Err((500, "failed starting transaction"))
+    }
+    let res = record_scan_failure_tx(mut conn, rep, .None, now_epoch)
+    finish_tx(mut conn, move res)
+}
+
+/// Writes the error row. `mismatched` carries the checkout commit when the report described another
+/// commit than the head.
+priv fn record_scan_failure_tx(
+    mut conn: pg.Conn,
+    rep: redline_core.shared.ScanFailureReport,
+    mismatched: Option<str>,
+    now_epoch: i64,
+) -> Result<ScanFailureResultDto, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let pr = rep.pull_request.clone()
+    let head_sha = pr.head_sha ?? ""
+    let repo = rep.pull_request.repository.clone() ?? ""
+    let (project_id, bound) = open_project_tx(mut conn, rep.project, pr.repository)?
+    let branch_key = redline_core.shared.pull_request_branch_key(pr.number)
+    lock_branch_tx(mut conn, project_id, branch_key)?
+    if is_stale_run_tx(mut conn, project_id, branch_key, head_sha, pr.run_id)? {
+        return .Ok(ScanFailureResultDto { recorded: false, reason: "superseded", analysis_id: .None })
+    }
+
+    let run_id_p: pg.Param = match pr.run_id {
+        .Some(r) => pg.Param.text("$r")
+        .None => pg.Param.null()
+    }
+    let p: [pg.Param; 11] = [
+        pg.Param.text("$project_id"),
+        pg.Param.text(branch_key),
+        pg.Param.text(head_sha),
+        pg.Param.text("${pr.number}"),
+        pg.Param.text(pr.base),
+        pg.Param.text(repo),
+        run_id_p,
+        pg.Param.text("${pr.run_attempt ?? 1}"),
+        pg.Param.text(rep.kind),
+        opt_text_param(mismatched),
+        pg.Param.text(if mismatched.is_some() { "mismatched" } else { "unreported" }),
+    ]
+    // The WHERE clause keeps a real result and never lets an older run replace a newer error.
+    let qr = match try conn.query(
+        """
+INSERT INTO analyses (
+  project_id, branch, commit_sha, pull_request, pull_request_base, head_sha, repository,
+  dependencies_recorded, gate_state, gate_json, run_id, run_attempt, error_kind, checkout_sha, identity_state
+) VALUES (
+  $1::bigint, $2, $3, $4::bigint, $5, $3, $6, false, 'error', '{}'::jsonb, $7::bigint, $8::bigint, $9, $10, $11
+) ON CONFLICT (project_id, branch, commit_sha) DO UPDATE SET
+  run_id = EXCLUDED.run_id,
+  run_attempt = EXCLUDED.run_attempt,
+  error_kind = EXCLUDED.error_kind,
+  checkout_sha = EXCLUDED.checkout_sha,
+  identity_state = EXCLUDED.identity_state,
+  received_at = now(),
+  received_epoch = EXTRACT(EPOCH FROM now())::bigint
+WHERE analyses.gate_state = 'error'
+  AND (COALESCE(EXCLUDED.run_id, 0), EXCLUDED.run_attempt) >= (COALESCE(analyses.run_id, 0), analyses.run_attempt)
+RETURNING id
+""",
+        p, 0, .None,
+    ) {
+        .Ok(q) => q
+        .Err(_) => return .Err((500, "failed recording scan failure"))
+    }
+    if qr.rows.is_empty() {
+        return .Ok(ScanFailureResultDto { recorded: false, reason: "already_recorded", analysis_id: .None })
+    }
+    let analysis_id = cell_i64(qr, 0, 0) ?? 0
+    set_current_analysis_tx(mut conn, project_id, branch_key, .Some(pr.clone()), analysis_id)?
+    let _ = queue_decoration_tx(mut conn, project_id, analysis_id, pr, bound ?? repo, false, now_epoch)?
+    .Ok(ScanFailureResultDto { recorded: true, reason: rep.kind.clone(), analysis_id: .Some(analysis_id) })
+}
+
+priv fn opt_text_param(v: Option<str>) -> pg.Param {
+    match v {
+        .Some(s) => pg.Param.text(s)
+        .None => pg.Param.null()
+    }
+}
+
+/// `reported` only when a coverage metric exists; otherwise says why it is missing.
+priv fn coverage_state_of(report: redline_core.shared.Report) -> str {
+    for mv in report.metrics {
+        if mv.metric is .Coverage { return "reported" }
+    }
+    let state: str = "not_reported"
+    for w in report.warnings {
+        if w.kind is .MalformedCoverage { return "malformed" }
+        if w.kind is .CoverageUnmatched { state = "unmatched" }
+    }
+    state
+}
+
 /// Validates and ingests a decompressed `UploadPayload` JSON buffer inside a PostgreSQL transaction.
 pub fn ingest_upload_json_pg(
     mut conn: pg.Conn,
@@ -163,29 +464,23 @@ pub fn ingest_upload_json_pg(
         return .Err((403, "API token is not authorized to upload to project '${payload.project}'"))
     }
 
-    // Begin serializable/advisory-locked ingest transaction
+    // Begin advisory-locked ingest transaction
     if (try conn.simple_query("BEGIN")).is_err() {
         return .Err((500, "failed starting ingest transaction"))
     }
+    let res = ingest_payload_tx(mut conn, principal, move payload, now_epoch)
+    finish_tx(mut conn, move res)
+}
 
-    // Ensure project exists (first upload auto-creates project + default gate)
-    let pk_param: [pg.Param; 2] = [pg.Param.text(payload.project), pg.Param.text(payload.project)]
-    let _ = (try conn.exec(
-        "INSERT INTO projects (key, name) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
-        pk_param,
-        0,
-        .None,
-    )).is_ok()
-
-    let p_lookup: [pg.Param; 1] = [pg.Param.text(payload.project)]
-    let pqr = match try conn.query("SELECT id, main_branch FROM projects WHERE key = $1", p_lookup, 0, .None) {
-        .Ok(q) if !q.rows.is_empty() => q
-        _ => {
-            let _ = (try conn.simple_query("ROLLBACK")).is_ok()
-            return .Err((500, "failed resolving project row"))
-        }
-    }
-    let project_id = cell_i64(pqr, 0, 0) ?? 0
+priv fn ingest_payload_tx(
+    mut conn: pg.Conn,
+    principal: AuthPrincipal,
+    move payload: redline_core.shared.UploadPayload,
+    now_epoch: i64,
+) -> Result<IngestResultDto, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    // First upload auto-creates the project. A repository that differs from the binding is rejected
+    // before anything else is stored.
+    let (project_id, bound_repo_opt) = open_project_tx(mut conn, payload.project, payload.repository)?
 
     // Determine effective branch tracking key (`pr:<number>` for PRs vs `payload.branch` for branches)
     let effective_branch: str = match payload.pull_request {
@@ -193,33 +488,8 @@ pub fn ingest_upload_json_pg(
         .None => payload.branch.clone()
     }
 
-    // Acquire transaction-scoped advisory lock per `(project_id, effective_branch)`!
-    let sub_k = branch_lock_subkey(effective_branch)
-    let lock_p: [pg.Param; 2] = [pg.Param.text("${project_id.to_i32()}"), pg.Param.text("$sub_k")]
-    if (try conn.query("SELECT pg_advisory_xact_lock($1::integer, $2::integer)", lock_p, 0, .None)).is_err() {
-        let _ = (try conn.simple_query("ROLLBACK")).is_ok()
-        return .Err((500, "failed acquiring pg_advisory_xact_lock"))
-    }
-
-    // Check `github_repo_bindings` BEFORE storing anything: reject mismatched lowercase `owner/name`!
+    lock_branch_tx(mut conn, project_id, effective_branch)?
     let bp: [pg.Param; 1] = [pg.Param.text("$project_id")]
-    let bound_repo_opt: Option<str> = match try conn.query(
-        "SELECT repository FROM github_repo_bindings WHERE project_id = $1::bigint",
-        bp,
-        0,
-        .None,
-    ) {
-        .Ok(bqr) if !bqr.rows.is_empty() => cell_str(bqr, 0, 0)
-        _ => .None
-    }
-    if bound_repo_opt is .Some(bound_repo) {
-        if payload.repository is .Some(up_repo) {
-            if redline_core.shared.to_ascii_lowercase_str(up_repo) != redline_core.shared.to_ascii_lowercase_str(bound_repo) {
-                let _ = (try conn.simple_query("ROLLBACK")).is_ok()
-                return .Err((422, "upload repository '$up_repo' does not match project binding '$bound_repo'"))
-            }
-        }
-    }
 
     // Load registered custom rule IDs for validation
     let custom_ids: Set<str> = Set.new()
@@ -231,37 +501,100 @@ pub fn ingest_upload_json_pg(
         }
     }
     if validate_upload_rules_and_spans(payload, custom_ids) is .Err(v_err) {
-        let _ = (try conn.simple_query("ROLLBACK")).is_ok()
         return .Err((400, v_err))
     }
 
-    // Idempotency check: if `(project_id, effective_branch, commit_sha)` already exists, return it cleanly!
+    let (run_id, run_attempt): (Option<u64>, u64) = match payload.pull_request {
+        .Some(pr) => (pr.run_id, pr.run_attempt ?? 1)
+        .None => (.None, 1)
+    }
+
+    // Replay check: an identical commit returns its stored result, unless that row is only an
+    // operational error or this upload comes from a later attempt of the workflow run.
     let dup_p: [pg.Param; 3] = [
         pg.Param.text("$project_id"),
         pg.Param.text(effective_branch),
         pg.Param.text(payload.commit),
     ]
-    if (try conn.query(
-        "SELECT id, gate_state FROM analyses WHERE project_id = $1::bigint AND branch = $2 AND commit_sha = $3",
+    let dqr = match try conn.query(
+        """
+SELECT a.id, a.gate_state, a.run_id, a.run_attempt, d.state
+FROM analyses a LEFT JOIN github_decorations d ON d.analysis_id = a.id
+WHERE a.project_id = $1::bigint AND a.branch = $2 AND a.commit_sha = $3
+""",
         dup_p,
         0,
         .None,
-    )) is .Ok(dqr) && !dqr.rows.is_empty() {
-        let existing_id = cell_i64(dqr, 0, 0) ?? 0
-        let existing_gate = cell_str(dqr, 0, 1) ?? "passed"
-        let _ = (try conn.simple_query("COMMIT")).is_ok()
+    ) {
+        .Ok(q) => q
+        .Err(_) => return .Err((500, "failed checking for an existing analysis"))
+    }
+    if !dqr.rows.is_empty() {
+        let existing_gate = cell_str(dqr, 0, 1) ?? "error"
+        let newer_attempt = match (run_id, cell_i64(dqr, 0, 2)) {
+            (.Some(rid), .Some(old_rid)) => {
+                let new_rid = rid.to_i64()
+                new_rid > old_rid || (new_rid == old_rid && run_attempt.to_i64() > (cell_i64(dqr, 0, 3) ?? 1))
+            }
+            // A row stored before run IDs existed is upgraded by the first ordered upload.
+            (.Some(_), .None) => true
+            _ => false
+        }
+        if existing_gate != "error" && !newer_attempt {
+            return .Ok(IngestResultDto {
+                analysis_id: cell_i64(dqr, 0, 0) ?? 0
+                project: payload.project
+                branch: effective_branch
+                commit: payload.commit
+                gate_state: existing_gate
+                deduplicated: true
+                decoration_state: cell_str(dqr, 0, 4)
+            })
+        }
+    }
+    let stale = is_stale_run_tx(mut conn, project_id, effective_branch, payload.commit, run_id)?
+
+    let subject_sha: str = match payload.pull_request {
+        .Some(pr) => pr.head_sha.clone() ?? payload.commit.clone()
+        .None => payload.commit.clone()
+    }
+    let identity_state: str = match payload.scan_identity {
+        .Some(id) => match id.describes(subject_sha) {
+            .Some(true) => "matched"
+            .Some(false) => "mismatched"
+            .None => "unreported"
+        }
+        .None => "unreported"
+    }
+    // A report about another commit is not a result for this one. Its findings must not reach the
+    // issue list, where a clean report would mark real findings as fixed.
+    if identity_state == "mismatched" {
+        let checkout: str = match payload.scan_identity {
+            .Some(id) => id.checkout_sha.clone() ?? "unknown"
+            .None => "unknown"
+        }
+        let .Some(pr) = payload.pull_request.clone() else {
+            return .Err((422, "report was produced from commit '$checkout', not '$subject_sha'"))
+        }
+        let failure = redline_core.shared.ScanFailureReport {
+            project: payload.project.clone()
+            kind: "checkout_mismatch"
+            pull_request: pr
+        }
+        let recorded = record_scan_failure_tx(mut conn, failure, .Some(checkout), now_epoch)?
+        let decoration: str = if recorded.recorded { "pending" } else { recorded.reason }
         return .Ok(IngestResultDto {
-            analysis_id: existing_id
+            analysis_id: recorded.analysis_id ?? 0
             project: payload.project
             branch: effective_branch
             commit: payload.commit
-            gate_state: existing_gate
-            deduplicated: true
-            decoration_state: .None
+            gate_state: "error"
+            deduplicated: false
+            decoration_state: .Some(decoration)
         })
     }
 
-    // Insert placeholder analysis row first to get `analysis_id`
+    // Write the analysis row first to get `analysis_id`; its gate is filled in once metrics are known.
     let pr_num_param: pg.Param = match payload.pull_request {
         .Some(pr) => pg.Param.text("${pr.number}")
         .None => pg.Param.null()
@@ -290,7 +623,15 @@ pub fn ingest_upload_json_pg(
         .None => pg.Param.null()
     }
 
-    let ins_a_params: [pg.Param; 17] = [
+    let (profile_p, checkout_p, merge_base_p): (pg.Param, pg.Param, pg.Param) = match payload.scan_identity {
+        .Some(id) => (pg.Param.text(id.profile_sha256), opt_text_param(id.checkout_sha), opt_text_param(id.merge_base_sha))
+        .None => (pg.Param.null(), pg.Param.null(), pg.Param.null())
+    }
+    let run_id_p: pg.Param = match run_id {
+        .Some(r) => pg.Param.text("$r")
+        .None => pg.Param.null()
+    }
+    let ins_a_params: [pg.Param; 24] = [
         pg.Param.text("$project_id"),
         pg.Param.text(effective_branch),
         pg.Param.text(payload.commit),
@@ -305,64 +646,78 @@ pub fn ingest_upload_json_pg(
         pg.Param.text("${payload.report.skipped_files}"),
         pg.Param.text("${payload.report.worker_crashes}"),
         pg.Param.text(payload.report.gate.state.as_str()),
-        pg.Param.text(std.json.encode(payload.report.gate)),
         pg.Param.text(std.json.encode(payload.report.warnings)),
         tok_param,
+        run_id_p,
+        pg.Param.text("$run_attempt"),
+        pg.Param.text(payload.report.redline_version),
+        profile_p,
+        checkout_p,
+        merge_base_p,
+        pg.Param.text(identity_state),
+        pg.Param.text(coverage_state_of(payload.report)),
     ]
     let a_ins_qr = match try conn.query(
         """
 INSERT INTO analyses (
   project_id, branch, commit_sha, version, pull_request, pull_request_base, head_sha, repository,
   dependencies_recorded, files_scanned, incomplete_files, skipped_files, worker_crashes,
-  gate_state, gate_json, warnings_json, token_id
+  gate_state, gate_json, warnings_json, token_id,
+  run_id, run_attempt, scanner_version, profile_sha256, checkout_sha, merge_base_sha,
+  identity_state, coverage_state
 ) VALUES (
   $1::bigint, $2, $3, $4, $5::bigint, $6, $7, $8,
   $9::boolean, $10::bigint, $11::bigint, $12::bigint, $13::bigint,
-  $14, $15::jsonb, $16::jsonb, $17::bigint
-) RETURNING id
+  $14, '{}'::jsonb, $15::jsonb, $16::bigint,
+  $17::bigint, $18::bigint, $19, $20, $21, $22, $23, $24
+) ON CONFLICT (project_id, branch, commit_sha) DO UPDATE SET
+  version = EXCLUDED.version,
+  pull_request_base = EXCLUDED.pull_request_base,
+  head_sha = EXCLUDED.head_sha,
+  repository = EXCLUDED.repository,
+  dependencies_recorded = EXCLUDED.dependencies_recorded,
+  files_scanned = EXCLUDED.files_scanned,
+  incomplete_files = EXCLUDED.incomplete_files,
+  skipped_files = EXCLUDED.skipped_files,
+  worker_crashes = EXCLUDED.worker_crashes,
+  gate_state = EXCLUDED.gate_state,
+  gate_json = EXCLUDED.gate_json,
+  warnings_json = EXCLUDED.warnings_json,
+  token_id = EXCLUDED.token_id,
+  run_id = GREATEST(analyses.run_id, EXCLUDED.run_id),
+  run_attempt = CASE
+    WHEN analyses.run_id > EXCLUDED.run_id THEN analyses.run_attempt
+    WHEN analyses.run_id = EXCLUDED.run_id THEN GREATEST(analyses.run_attempt, EXCLUDED.run_attempt)
+    ELSE EXCLUDED.run_attempt END,
+  scanner_version = EXCLUDED.scanner_version,
+  profile_sha256 = EXCLUDED.profile_sha256,
+  checkout_sha = EXCLUDED.checkout_sha,
+  merge_base_sha = EXCLUDED.merge_base_sha,
+  identity_state = EXCLUDED.identity_state,
+  coverage_state = EXCLUDED.coverage_state,
+  error_kind = NULL,
+  received_at = now(),
+  received_epoch = EXTRACT(EPOCH FROM now())::bigint
+RETURNING id
 """,
         ins_a_params,
         0,
         .None,
     ) {
         .Ok(q) if !q.rows.is_empty() => q
-        _ => {
-            let _ = (try conn.simple_query("ROLLBACK")).is_ok()
-            return .Err((500, "failed inserting analysis row"))
-        }
+        _ => return .Err((500, "failed inserting analysis row"))
     }
     let analysis_id = cell_i64(a_ins_qr, 0, 0) ?? 0
 
-    // Upsert `branches` tracking row
-    let is_pr = payload.pull_request.is_some()
-    let br_pr_num: pg.Param = match payload.pull_request {
-        .Some(pr) => pg.Param.text("${pr.number}")
-        .None => pg.Param.null()
+    // A re-run replaces the previous attempt's measurements.
+    let clear_p: [pg.Param; 1] = [pg.Param.text("$analysis_id")]
+    if (try conn.exec("DELETE FROM metrics WHERE analysis_id = $1::bigint", clear_p, 0, .None)).is_err()
+        || (try conn.exec("DELETE FROM dependencies WHERE analysis_id = $1::bigint", clear_p, 0, .None)).is_err() {
+        return .Err((500, "failed clearing previous attempt"))
     }
-    let br_pr_base: pg.Param = match payload.pull_request {
-        .Some(pr) => pg.Param.text(pr.base)
-        .None => pg.Param.null()
+    if !stale {
+        set_current_analysis_tx(mut conn, project_id, effective_branch, payload.pull_request, analysis_id)?
     }
-    let br_p: [pg.Param; 6] = [
-        pg.Param.text("$project_id"),
-        pg.Param.text(effective_branch),
-        pg.Param.text(pg.encode_bool(is_pr)),
-        br_pr_num,
-        br_pr_base,
-        pg.Param.text("$analysis_id"),
-    ]
-    let _ = (try conn.exec(
-        """
-INSERT INTO branches (project_id, name, is_pull_request, pull_request_number, pull_request_base, latest_analysis_id, updated_at)
-VALUES ($1::bigint, $2, $3::boolean, $4::bigint, $5, $6::bigint, now())
-ON CONFLICT (project_id, name) DO UPDATE SET
-  latest_analysis_id = EXCLUDED.latest_analysis_id,
-  updated_at = now()
-""",
-        br_p,
-        0,
-        .None,
-    )).is_ok()
 
     // Reconcile issues on `(project_id, effective_branch)`:
     // Load existing issues by `fingerprint -> (id, status)`
@@ -401,6 +756,15 @@ ON CONFLICT (project_id, name) DO UPDATE SET
             }
             .None => "open"
         }
+
+        // Only `open` and `confirmed` issues count toward active metrics and the Quality Gate.
+        if preserved_status_str == "open" || preserved_status_str == "confirmed" {
+            let copy_iss = iss.clone()
+            copy_iss.status = redline_core.shared.IssueStatus.from_str(preserved_status_str) ?? .Open
+            effective_issues_for_gate.push(copy_iss)
+        }
+        // Findings of an older push must not overwrite the current head's issue list.
+        if stale { continue }
 
         let ip: [pg.Param; 17] = [
             pg.Param.text("$project_id"),
@@ -453,10 +817,7 @@ RETURNING id
             .None,
         ) {
             .Ok(q) if !q.rows.is_empty() => q
-            _ => {
-                let _ = (try conn.simple_query("ROLLBACK")).is_ok()
-                return .Err((500, "failed upserting issue row"))
-            }
+            _ => return .Err((500, "failed upserting issue row"))
         }
         let db_issue_id = cell_i64(iss_qr, 0, 0) ?? 0
 
@@ -487,18 +848,11 @@ VALUES ($1::bigint, $2::integer, $3, $4::integer, $5::integer, $6::integer, $7::
                 .None,
             )).is_ok()
         }
-
-        // Only `open` and `confirmed` issues count toward active metrics & Quality Gate (`accepted` and `false_positive` are excluded!)
-        if preserved_status_str == "open" || preserved_status_str == "confirmed" {
-            let copy_iss = iss.clone()
-            copy_iss.status = redline_core.shared.IssueStatus.from_str(preserved_status_str) ?? .Open
-            effective_issues_for_gate.push(copy_iss)
-        }
     }
 
     // Mark open/confirmed issues that disappeared in this scan as `fixed`!
     for prev_fp in existing_issues.keys_view() {
-        if !seen_fps.contains(prev_fp) {
+        if !stale && !seen_fps.contains(prev_fp) {
             if existing_issues.lookup(prev_fp) is .Some((old_id, old_st)) {
                 if old_st == "open" || old_st == "confirmed" {
                     let fp_fix: [pg.Param; 2] = [pg.Param.text("$analysis_id"), pg.Param.text("$old_id")]
@@ -712,102 +1066,36 @@ INSERT INTO dependencies (
         )).is_ok()
     }
 
-    // Load project's server-side `quality_gates` conditions (if configured) else default conditions
-    let gate_conds: Vec<redline_core.shared.Condition> = match try conn.query(
-        "SELECT conditions_json FROM quality_gates WHERE project_id = $1::bigint",
-        bp,
-        0,
-        .None,
-    ) {
-        .Ok(gqr) if !gqr.rows.is_empty() => {
-            let cjson = cell_str(gqr, 0, 0) ?? "[]"
-            match try std.json.decode<Vec<redline_core.shared.Condition>>(cjson) {
-                .Ok(cs) => cs
-                .Err(_) => redline_core.domain.ScanConfig.default_config().gate_conditions
-            }
-        }
-        _ => redline_core.domain.ScanConfig.default_config().gate_conditions
-    }
-
-    let final_verdict = redline_core.domain.evaluate_quality_gate(
+    let gate = match evaluate_server_gate_pg(
+        mut conn,
+        project_id,
         updated_metrics.view_of(),
-        gate_conds.view_of(),
         payload.report.incomplete_files,
         payload.report.worker_crashes,
-    )
-
+    ) {
+        .Ok(g) => g
+        .Err(m) => return .Err((500, m))
+    }
     let up_gate_p: [pg.Param; 3] = [
-        pg.Param.text(final_verdict.state.as_str()),
-        pg.Param.text(std.json.encode(final_verdict)),
+        pg.Param.text(gate.state),
+        pg.Param.text(std.json.encode(gate)),
         pg.Param.text("$analysis_id"),
     ]
-    let _ = (try conn.exec(
+    if (try conn.exec(
         "UPDATE analyses SET gate_state = $1, gate_json = $2::jsonb WHERE id = $3::bigint",
         up_gate_p,
         0,
         .None,
-    )).is_ok()
-
-    // Queue outbound GitHub PR decoration AND atomically mark any older pending PR decorations `superseded`!
-    let decoration_state_opt: Option<str> = .None
-    if payload.pull_request is .Some(pr) {
-        // Monotonic fencing: supersede any older pending decoration for `(project_id, pr.number)`!
-        let sup_p: [pg.Param; 3] = [
-            pg.Param.text("$project_id"),
-            pg.Param.text("${pr.number}"),
-            pg.Param.text("$analysis_id"),
-        ]
-        let _ = (try conn.exec(
-            """
-UPDATE github_decorations
-SET state = 'superseded'
-WHERE project_id = $1::bigint
-  AND pull_request = $2::bigint
-  AND analysis_id < $3::bigint
-  AND state = 'pending'
-""",
-            sup_p,
-            0,
-            .None,
-        )).is_ok()
-
-        let target_repo = bound_repo_opt ?? (pr.repository ?? (payload.repository ?? ""))
-        let head_sha = pr.head_sha ?? ""
-        let init_dec_state: str = if target_repo.is_empty() || head_sha.is_empty() {
-            "not_posted"
-        } else {
-            "pending"
-        }
-        let init_err: pg.Param = if init_dec_state == "not_posted" {
-            pg.Param.text("missing repository binding or pull_request.head_sha")
-        } else {
-            pg.Param.null()
-        }
-        let dec_p: [pg.Param; 8] = [
-            pg.Param.text("$analysis_id"),
-            pg.Param.text("$project_id"),
-            pg.Param.text("${pr.number}"),
-            pg.Param.text(target_repo),
-            pg.Param.text(head_sha),
-            pg.Param.text(init_dec_state),
-            pg.Param.text("$now_epoch"),
-            init_err,
-        ]
-        let _ = (try conn.exec(
-            """
-INSERT INTO github_decorations (analysis_id, project_id, pull_request, repository, head_sha, state, next_at_epoch, last_error)
-VALUES ($1::bigint, $2::bigint, $3::bigint, $4, $5, $6, $7::bigint, $8)
-""",
-            dec_p,
-            0,
-            .None,
-        )).is_ok()
-        decoration_state_opt = .Some(init_dec_state)
+    )).is_err() {
+        return .Err((500, "failed storing quality gate result"))
     }
 
-    if (try conn.simple_query("COMMIT")).is_err() {
-        let _ = (try conn.simple_query("ROLLBACK")).is_ok()
-        return .Err((500, "failed committing ingest transaction"))
+    let decoration_state_opt: Option<str> = match payload.pull_request {
+        .Some(pr) => {
+            let target_repo: str = bound_repo_opt.clone() ?? (pr.repository.clone() ?? "")
+            .Some(queue_decoration_tx(mut conn, project_id, analysis_id, pr, target_repo, stale, now_epoch)?)
+        }
+        .None => .None
     }
 
     .Ok(IngestResultDto {
@@ -815,7 +1103,7 @@ VALUES ($1::bigint, $2::bigint, $3::bigint, $4, $5, $6, $7::bigint, $8)
         project: payload.project
         branch: effective_branch
         commit: payload.commit
-        gate_state: final_verdict.state.as_str()
+        gate_state: gate.state
         deduplicated: false
         decoration_state: decoration_state_opt
     })

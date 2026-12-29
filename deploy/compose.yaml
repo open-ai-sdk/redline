@@ -1,13 +1,22 @@
 # Hardened Redline self-hosted stack: Caddy TLS + redline-web + redline-server + PostgreSQL 17.
 # Initialize secrets first with:
 #   sh scripts/setup-dev.sh
+#
+# Settings (docs/server.md is the reference):
+#   REDLINE_DOMAIN, REDLINE_HTTPS_PORT  public origin; the server's REDLINE_PUBLIC_URL is derived here
+#   REDLINE_BIND_ADDR                   host address of the HTTPS listener (default loopback)
+#   REDLINE_GITHUB_APP_ID               enables GitHub decoration
+#   REDLINE_SECRETS_DIR                 directory holding the secret files (default ./secrets)
+#
+# Startup order: db -> db-roles (creates the runtime role) -> redline-migrate (schema owner, exits)
+# -> redline-server (runtime role, no DDL). A failed step keeps the server from starting.
 name: redline
 
 services:
   caddy:
     image: caddy:2.9-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0
     ports:
-      - "127.0.0.1:${REDLINE_HTTPS_PORT:-8443}:443"
+      - "${REDLINE_BIND_ADDR:-127.0.0.1}:${REDLINE_HTTPS_PORT:-8443}:443"
     environment:
       REDLINE_DOMAIN: ${REDLINE_DOMAIN:-localhost}
     volumes:
@@ -40,29 +49,73 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.server
+      target: server
     image: ${REDLINE_SERVER_IMAGE:-redline-server:local}
     environment:
       REDLINE_PORT: "9000"
-      DATABASE_URL: postgres://redline@db:5432/redline?sslmode=disable
-      DATABASE_PASSWORD_FILE: /run/secrets/db_password
+      REDLINE_PUBLIC_URL: https://${REDLINE_DOMAIN:-localhost}:${REDLINE_HTTPS_PORT:-8443}
+      DATABASE_URL: postgres://redline_app@db:5432/redline?sslmode=disable
+      DATABASE_PASSWORD_FILE: /run/secrets/db_app_password
       REDLINE_API_TOKEN_FILE: /run/secrets/redline_token
-      REDLINE_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+      REDLINE_GITHUB_APP_ID: ${REDLINE_GITHUB_APP_ID:-}
       REDLINE_GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_private_key
     volumes:
       - advisories_data:/var/lib/redline/advisories:ro
     secrets:
-      - db_password
+      - db_app_password
       - redline_token
-      - admin_password
       - github_app_private_key
+    depends_on:
+      redline-migrate:
+        condition: service_completed_successfully
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    # Unexposed on host: reachable only through Caddy on the compose network.
+
+  redline-migrate:
+    image: ${REDLINE_SERVER_IMAGE:-redline-server:local}
+    # Built by the redline-server service; never pulled separately.
+    pull_policy: missing
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://redline@db:5432/redline?sslmode=disable
+      DATABASE_PASSWORD_FILE: /run/secrets/db_password
+      REDLINE_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+    secrets:
+      - db_password
+      - admin_password
+    depends_on:
+      db-roles:
+        condition: service_completed_successfully
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
+  db-roles:
+    image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    user: postgres
+    entrypoint: ["sh", "/roles/apply-roles.sh"]
+    environment:
+      PGHOST: db
+      PGUSER: redline
+      PGDATABASE: redline
+      PGPASSWORD_FILE: /run/secrets/db_password
+      APP_PASSWORD_FILE: /run/secrets/db_app_password
+    volumes:
+      - ./db:/roles:ro
+    secrets:
+      - db_password
+      - db_app_password
     depends_on:
       db:
         condition: service_healthy
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    restart: unless-stopped
-    # Unexposed on host: reachable only through Caddy on the compose network.
+    restart: "no"
 
   db:
     image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
@@ -75,7 +128,8 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "redline", "-d", "redline"]
+      # Over TCP: during first initialization the image runs a temporary server on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "redline", "-d", "redline"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -85,13 +139,15 @@ services:
 
 secrets:
   db_password:
-    file: ./secrets/db_password
+    file: ${REDLINE_SECRETS_DIR:-./secrets}/db_password
+  db_app_password:
+    file: ${REDLINE_SECRETS_DIR:-./secrets}/db_app_password
   redline_token:
-    file: ./secrets/redline_token
+    file: ${REDLINE_SECRETS_DIR:-./secrets}/redline_token
   admin_password:
-    file: ./secrets/admin_password
+    file: ${REDLINE_SECRETS_DIR:-./secrets}/admin_password
   github_app_private_key:
-    file: ./secrets/github_app_private_key
+    file: ${REDLINE_SECRETS_DIR:-./secrets}/github_app_private_key
 
 volumes:
   pgdata:

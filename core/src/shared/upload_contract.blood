@@ -7,6 +7,10 @@
 namespace redline_core.shared
 
 pub const MAX_PULL_REQUEST_NUMBER: u64 = 1_000_000_000
+pub const MAX_RUN_ID: u64 = 9_007_199_254_740_991
+priv const PULL_REQUEST_FIELDS: [str; 7] = [
+    "number", "base", "head", "head_sha", "repository", "run_id", "run_attempt",
+]
 pub const MAX_UPLOAD_UNCOMPRESSED_BYTES: u64 = 67_108_864
 pub const MAX_UPLOAD_COMPRESSED_BYTES: u64 = 16_777_216
 
@@ -17,6 +21,40 @@ pub struct UploadPullRequest {
     pub head: str
     pub head_sha: Option<str>
     pub repository: Option<str>
+    /// GitHub Actions run that produced the scan. Run IDs increase per push, and a re-run keeps its
+    /// ID with a higher attempt, so the server can reject results for an older push.
+    pub run_id: Option<u64>
+    pub run_attempt: Option<u64>
+}
+
+/// What the scanner itself saw. Reported by the (untrusted) scan job, never used for routing.
+@derive(Eq, Show, std.Json)
+pub struct ScanIdentity {
+    pub checkout_sha: Option<str>
+    pub checkout_parents: Vec<str>
+    pub merge_base_sha: Option<str>
+    pub profile_sha256: str
+}
+
+pub fn ScanIdentity.describes(identity: ScanIdentity, commit: str) -> Option<bool> {
+    let .Some(checkout) = identity.checkout_sha else { return .None }
+    if checkout.starts_with(commit) { return .Some(true) }
+    for p in identity.checkout_parents {
+        if p.starts_with(commit) { return .Some(true) }
+    }
+    .Some(false)
+}
+
+/// Trusted-job notice that a PR head produced no usable scan result (`POST /api/v1/scan-failures`).
+@derive(Eq, Show, std.Json)
+pub struct ScanFailureReport {
+    pub project: str
+    pub kind: str
+    pub pull_request: UploadPullRequest
+}
+
+pub fn is_scan_failure_kind(kind: str) -> bool {
+    kind == "scan_failed" || kind == "artifact_missing" || kind == "upload_failed"
 }
 
 @derive(Eq, Show, std.Json)
@@ -28,6 +66,7 @@ pub struct UploadPayload {
     pub repository: Option<str>
     pub pull_request: Option<UploadPullRequest>
     pub dependencies_recorded: bool
+    pub scan_identity: Option<ScanIdentity>
     pub report: Report
 }
 
@@ -188,6 +227,92 @@ pub fn validate_safe_relative_path(path: str) -> Result<(), str> {
     .Ok(())
 }
 
+/// Validates PR routing metadata, normalizing `head_sha` and `repository` to lowercase.
+pub fn normalize_pull_request(
+    pr: UploadPullRequest,
+    fallback_repository: Option<str>,
+) -> Result<UploadPullRequest, str> {
+    if pr.number == 0 || pr.number > MAX_PULL_REQUEST_NUMBER {
+        return .Err("invalid pull_request.number '${pr.number}'")
+    }
+    validate_branch_name(pr.base)?
+    validate_branch_name(pr.head)?
+    let norm_head_sha: Option<str> = match pr.head_sha {
+        .Some(hs) => .Some(validate_exact_commit_oid(hs)?)
+        .None => .None
+    }
+    let norm_repo: Option<str> = match pr.repository {
+        .Some(rr) => .Some(validate_repo_slug(rr)?)
+        .None => fallback_repository.clone()
+    }
+    if (pr.run_id ?? 1) == 0 || (pr.run_id ?? 1) > MAX_RUN_ID || (pr.run_attempt ?? 1) == 0 || (pr.run_attempt ?? 1) > MAX_RUN_ID {
+        return .Err("invalid pull_request.run_id or run_attempt")
+    }
+    .Ok(UploadPullRequest {
+        number: pr.number
+        base: pr.base.clone()
+        head: pr.head.clone()
+        head_sha: norm_head_sha
+        repository: norm_repo
+        run_id: pr.run_id
+        run_attempt: pr.run_attempt
+    })
+}
+
+priv fn normalize_scan_identity(identity: ScanIdentity) -> Result<ScanIdentity, str> {
+    let checkout: Option<str> = match identity.checkout_sha {
+        .Some(s) => .Some(validate_exact_commit_oid(s)?)
+        .None => .None
+    }
+    let base: Option<str> = match identity.merge_base_sha {
+        .Some(s) => .Some(validate_exact_commit_oid(s)?)
+        .None => .None
+    }
+    if identity.checkout_parents.len() > 8 {
+        return .Err("scan_identity.checkout_parents exceeds 8 entries")
+    }
+    let parents: Vec<str> = []
+    for p in identity.checkout_parents { parents.push(validate_exact_commit_oid(p)?) }
+    if identity.profile_sha256.len() != 64 {
+        return .Err("scan_identity.profile_sha256 must be 64 hex characters")
+    }
+    .Ok(ScanIdentity {
+        checkout_sha: checkout
+        checkout_parents: parents
+        merge_base_sha: base
+        profile_sha256: validate_exact_commit_oid(identity.profile_sha256)?
+    })
+}
+
+/// Strictly decodes and validates a `ScanFailureReport`. Head SHA, repository, and run ID are
+/// mandatory because the notice is only useful when it can be correlated.
+pub fn decode_scan_failure_strict(json_bytes: [u8]) -> Result<ScanFailureReport, str> {
+    if json_bytes.len() > 65_536 {
+        return .Err("scan failure report exceeds 64 KiB")
+    }
+    let root = std.json.Cursor.new(json_bytes)
+    let top_allowed: [str; 3] = ["project", "kind", "pull_request"]
+    verify_object_fields(root, "ScanFailureReport", top_allowed)?
+    let .Ok(pr_cur) = try root.field("pull_request") else {
+        return .Err("ScanFailureReport missing required 'pull_request' object")
+    }
+    let pr_allowed = PULL_REQUEST_FIELDS
+    verify_object_fields(pr_cur, "ScanFailureReport.pull_request", pr_allowed)?
+    let decoded = match try std.json.decode_bytes<ScanFailureReport>(json_bytes) {
+        .Ok(d) => d
+        .Err(b) => return .Err("failed decoding ScanFailureReport JSON: ${b.format_in(json_bytes)}")
+    }
+    validate_project_key(decoded.project)?
+    if !is_scan_failure_kind(decoded.kind) {
+        return .Err("invalid scan failure kind '${decoded.kind}'")
+    }
+    let pr = normalize_pull_request(decoded.pull_request, .None)?
+    if pr.head_sha.is_none() || pr.repository.is_none() || pr.run_id.is_none() {
+        return .Err("scan failure report requires pull_request head_sha, repository, and run_id")
+    }
+    .Ok(ScanFailureReport { project: decoded.project, kind: decoded.kind, pull_request: pr })
+}
+
 /// Validates all metadata fields and embedded file paths of an `UploadPayload`, normalizing
 /// `commit`, `head_sha`, and `repository` to lowercase.
 pub fn validate_and_normalize_upload_payload(move payload: UploadPayload) -> Result<UploadPayload, str> {
@@ -202,30 +327,14 @@ pub fn validate_and_normalize_upload_payload(move payload: UploadPayload) -> Res
         payload.repository = .Some(validate_repo_slug(r)?)
     }
     if payload.pull_request is .Some(pr) {
-        if pr.number == 0 || pr.number > MAX_PULL_REQUEST_NUMBER {
-            return .Err("invalid pull_request.number '${pr.number}'")
-        }
-        validate_branch_name(pr.base)?
-        validate_branch_name(pr.head)?
-        let norm_head_sha: Option<str> = match pr.head_sha {
-            .Some(hs) => .Some(validate_exact_commit_oid(hs)?)
-            .None => .None
-        }
-        let norm_pr_repo: Option<str> = match pr.repository {
-            .Some(rr) => .Some(validate_repo_slug(rr)?)
-            .None => payload.repository.clone()
-        }
-        if payload.repository.is_none() && norm_pr_repo.is_some() {
-            payload.repository = norm_pr_repo.clone()
-        }
-        let next_pr = UploadPullRequest {
-            number: pr.number
-            base: pr.base.clone()
-            head: pr.head.clone()
-            head_sha: norm_head_sha
-            repository: norm_pr_repo
+        let next_pr = normalize_pull_request(pr, payload.repository)?
+        if payload.repository.is_none() && next_pr.repository.is_some() {
+            payload.repository = next_pr.repository.clone()
         }
         payload.pull_request = .Some(next_pr)
+    }
+    if payload.scan_identity is .Some(identity) {
+        payload.scan_identity = .Some(normalize_scan_identity(identity)?)
     }
 
     if payload.report.schema_version != 1 {
@@ -313,7 +422,7 @@ pub fn decode_upload_payload_strict(json_bytes: [u8]) -> Result<UploadPayload, s
         return .Err("upload JSON exceeds ${MAX_UPLOAD_UNCOMPRESSED_BYTES} byte limit")
     }
     let root = std.json.Cursor.new(json_bytes)
-    let top_allowed: [str; 8] = [
+    let top_allowed: [str; 9] = [
         "project",
         "branch",
         "commit",
@@ -321,6 +430,7 @@ pub fn decode_upload_payload_strict(json_bytes: [u8]) -> Result<UploadPayload, s
         "repository",
         "pull_request",
         "dependencies_recorded",
+        "scan_identity",
         "report",
     ]
     verify_object_fields(root, "UploadPayload", top_allowed)?
@@ -328,8 +438,14 @@ pub fn decode_upload_payload_strict(json_bytes: [u8]) -> Result<UploadPayload, s
     if (try root.opt_field("pull_request")) is .Ok(.Some(pr_cur)) {
         let pr_kind = (try pr_cur.kind()).unwrap_or(.Null)
         if !(pr_kind is .Null) {
-            let pr_allowed: [str; 5] = ["number", "base", "head", "head_sha", "repository"]
+            let pr_allowed = PULL_REQUEST_FIELDS
             verify_object_fields(pr_cur, "UploadPayload.pull_request", pr_allowed)?
+        }
+    }
+    if (try root.opt_field("scan_identity")) is .Ok(.Some(id_cur)) {
+        if !(((try id_cur.kind()).unwrap_or(.Null)) is .Null) {
+            let id_allowed: [str; 4] = ["checkout_sha", "checkout_parents", "merge_base_sha", "profile_sha256"]
+            verify_object_fields(id_cur, "UploadPayload.scan_identity", id_allowed)?
         }
     }
 

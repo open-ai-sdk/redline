@@ -38,12 +38,18 @@ pub fn CoverageMap.lookup_file(cov: CoverageMap, rel_path: str) -> Option<Map<u3
         return .Some(exact)
     }
     let needle = "/$rel_path"
+    let matched: Option<str> = .None
     for k in cov.files.keys_view() {
         if k.ends_with(needle) {
-            return cov.files.lookup(k)
+            // Two report entries end in the same relative path: attributing either would be a guess.
+            if matched.is_some() { return .None }
+            matched = .Some(k.clone())
         }
     }
-    .None
+    match matched {
+        .Some(k) => cov.files.lookup(k)
+        .None => .None
+    }
 }
 
 priv fn try_parse_u64(s: str) -> Option<u64> {

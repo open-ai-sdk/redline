@@ -9,10 +9,15 @@ name: Redline Pull Request Upload (Privileged workflow_run)
 # 2. Fork PR scan artifacts are untrusted data: `redline upload --saved` enforces bounded
 #    gunzip, recursive `deny_unknown_fields`, and UNCONDITIONALLY OVERWRITES `project`,
 #    `branch`, `commit`, `version`, `repository`, and `pull_request` from trusted GitHub
-#    event values resolved below.
+#    event values resolved below. The report's findings remain the PR author's claim.
 # 3. ZERO `${{ }}` expression interpolation inside `run:` shell blocks (all values pass
 #    exclusively through `env:` to eliminate script injection).
 # 4. Fails closed (`core.setFailed`) if pull request resolution fails.
+# 5. Runs only in the dedicated uploader runner group. The group must be restricted to this workflow,
+#    otherwise a pull request could request it; labels alone are no boundary (docs/pilot.md).
+#
+# A scan without a usable report is sent to the server as an operational error, so the PR head shows
+# "No result" instead of nothing. A result for an outdated head is skipped.
 on:
   workflow_call:
     inputs:
@@ -32,6 +37,10 @@ on:
         description: "Expected SHA-256 hex digest of the redline binary"
         type: string
         required: true
+      runner-group:
+        description: "Organization runner group restricted to this workflow"
+        type: string
+        default: redline-uploader
     secrets:
       REDLINE_TOKEN:
         description: "Project-scoped Redline analysis token (rlp_...)"
@@ -43,12 +52,22 @@ jobs:
   upload:
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-24.04
+      github.event.workflow_run.conclusion != 'skipped'
+    runs-on:
+      group: ${{ inputs.runner-group }}
+      labels: [self-hosted, linux, x64, redline-uploader]
     timeout-minutes: 15
     permissions:
       actions: read
       pull-requests: read
+    env:
+      REDLINE_SERVER_URL: ${{ inputs.server-url }}
+      REDLINE_PROJECT: ${{ inputs.project }}
+      PR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      PR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      REPO_SLUG: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
     steps:
       - name: Resolve trusted pull request metadata from GitHub API (fail-closed)
         id: pr
@@ -56,33 +75,64 @@ jobs:
         with:
           script: |
             const run = context.payload.workflow_run
-            let pr = (run.pull_requests || []).find((p) => p.head && p.head.sha === run.head_sha)
-            const owner = run.head_repository && run.head_repository.owner ? run.head_repository.owner.login : ''
-            if (!pr && owner) {
-              const { data } = await github.rest.pulls.list({
-                ...context.repo,
-                state: 'open',
-                head: `${owner}:${run.head_branch}`,
-                per_page: 30,
-              })
-              pr = data.find((p) => p.head && p.head.sha === run.head_sha)
-            }
-            if (!pr) {
-              core.setFailed(`Fail-closed: unable to resolve open pull request for head SHA ${run.head_sha}`)
+            const owner = run.head_repository?.owner?.login
+            if (!owner) {
+              core.setFailed('Fail-closed: workflow run has no head repository')
               return
             }
-            core.setOutput('number', String(pr.number))
-            core.setOutput('base', String(pr.base.ref))
+            // The event names the PR for same-repository runs. Fork runs carry none, so fall back to
+            // the head branch, which also finds PRs whose head has moved on since this run.
+            const linked = (run.pull_requests || []).filter((p) => p.base.repo.id === context.payload.repository.id)
+            const data = linked.length > 0
+              ? await Promise.all(linked.map(async (p) =>
+                  (await github.rest.pulls.get({ ...context.repo, pull_number: p.number })).data))
+              : (await github.rest.pulls.list({
+                  ...context.repo,
+                  state: 'all',
+                  head: `${owner}:${run.head_branch}`,
+                  sort: 'updated',
+                  direction: 'desc',
+                  per_page: 100,
+                })).data
+            const open = data.filter((p) => p.state === 'open')
+            const current = open.filter((p) => p.head.sha === run.head_sha)
+            if (current.length > 1) {
+              core.setFailed(`Fail-closed: head ${run.head_sha} belongs to ${current.length} open pull requests`)
+              return
+            }
+            if (current.length === 1) {
+              core.setOutput('state', 'current')
+              core.setOutput('number', String(current[0].number))
+              core.setOutput('base', String(current[0].base.ref))
+              return
+            }
+            if (open.length > 0) {
+              core.setOutput('state', 'superseded')
+              core.notice(`Skipped: ${run.head_sha} is no longer the head of the pull request`)
+              return
+            }
+            if (data.length > 0) {
+              core.setOutput('state', 'closed')
+              core.notice(`Skipped: the pull request for ${run.head_branch} is closed`)
+              return
+            }
+            core.setFailed(`Fail-closed: unable to resolve a pull request for head SHA ${run.head_sha}`)
 
+      # The report decides, not the run's conclusion: failing tests in the same run do not
+      # invalidate a completed scan, and a failed scan uploads no report.
       - name: Download untrusted scan artifact into isolated temp directory
+        id: artifact
+        if: steps.pr.outputs.state == 'current'
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: redline-upload
+          name: redline-upload-${{ github.event.workflow_run.run_attempt }}
           path: ${{ runner.temp }}/redline-upload-untrusted
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
 
       - name: Download and verify Redline CLI binary
+        if: steps.pr.outputs.state == 'current'
         env:
           REDLINE_BIN_URL: ${{ inputs.redline-binary-url }}
           REDLINE_BIN_SHA256: ${{ inputs.redline-binary-sha256 }}
@@ -94,15 +144,12 @@ jobs:
           chmod 0755 "${RUNNER_TEMP}/bin/redline"
 
       - name: Validate artifact file safety and upload with trusted event overrides
+        id: upload
+        if: steps.artifact.outcome == 'success'
         env:
           REDLINE_TOKEN: ${{ secrets.REDLINE_TOKEN }}
-          REDLINE_SERVER_URL: ${{ inputs.server-url }}
-          REDLINE_PROJECT: ${{ inputs.project }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           PR_BASE_REF: ${{ steps.pr.outputs.base }}
-          PR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          PR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          REPO_SLUG: ${{ github.repository }}
         run: |
           set -eu
           artifact_file="${RUNNER_TEMP}/redline-upload-untrusted/redline-upload.json.gz"
@@ -113,6 +160,7 @@ jobs:
           "${RUNNER_TEMP}/bin/redline" upload \
             --saved "${artifact_file}" \
             --url "${REDLINE_SERVER_URL}" \
+            --allow-private-network \
             --project "${REDLINE_PROJECT}" \
             --branch "${PR_HEAD_BRANCH}" \
             --commit "${PR_HEAD_SHA}" \
@@ -120,4 +168,40 @@ jobs:
             --pull-request "${PR_NUMBER}" \
             --pull-request-base "${PR_BASE_REF}" \
             --pull-request-head "${PR_HEAD_BRANCH}" \
-            --pull-request-head-sha "${PR_HEAD_SHA}" || [ "$?" -eq 1 ]
+            --pull-request-head-sha "${PR_HEAD_SHA}" \
+            --run-id "${RUN_ID}" \
+            --run-attempt "${RUN_ATTEMPT}" || [ "$?" -eq 1 ]
+
+      - name: Report a head without a usable result
+        if: always() && steps.pr.outputs.state == 'current' && steps.upload.outcome != 'success'
+        env:
+          REDLINE_TOKEN: ${{ secrets.REDLINE_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_BASE_REF: ${{ steps.pr.outputs.base }}
+          SCAN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          ARTIFACT_OUTCOME: ${{ steps.artifact.outcome }}
+        run: |
+          set -eu
+          if [ "${ARTIFACT_OUTCOME}" = "success" ]; then
+            kind=upload_failed
+          elif [ "${SCAN_CONCLUSION}" = "success" ]; then
+            kind=artifact_missing
+          else
+            kind=scan_failed
+          fi
+          "${RUNNER_TEMP}/bin/redline" report-failure \
+            --kind "${kind}" \
+            --url "${REDLINE_SERVER_URL}" \
+            --allow-private-network \
+            --project "${REDLINE_PROJECT}" \
+            --repository "${REPO_SLUG}" \
+            --pull-request "${PR_NUMBER}" \
+            --pull-request-base "${PR_BASE_REF}" \
+            --pull-request-head "${PR_HEAD_BRANCH}" \
+            --pull-request-head-sha "${PR_HEAD_SHA}" \
+            --run-id "${RUN_ID}" \
+            --run-attempt "${RUN_ATTEMPT}"
+
+      - name: Remove downloaded files from the persistent runner
+        if: always()
+        run: rm -rf "${RUNNER_TEMP:?}/redline-upload-untrusted" "${RUNNER_TEMP:?}/bin"

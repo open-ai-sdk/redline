@@ -1,0 +1,172 @@
+/// `redline rules test`: checks custom TOML rules against annotated source fixtures using the same
+/// per-file analysis as `redline scan`.
+///
+/// Fixtures are ordinary source files. A comment line annotates the next non-annotation line:
+/// - `// redline-match: acme/my-rule`    the rule must report that line
+/// - `// redline-no-match: acme/my-rule` the rule must not report that line
+///
+/// A finding from a rule under test on an unannotated line is also a mismatch, so a rule that
+/// matches too broadly fails.
+namespace redline_cli
+
+const MATCH_MARK: str = "redline-match:"
+const NO_MATCH_MARK: str = "redline-no-match:"
+
+priv struct FixtureExpectation {
+    pub rule_id: str
+    pub line: u32
+    pub must_match: bool
+}
+
+priv fn annotation_rule_id(line: str, mark: str) -> Option<str> {
+    let .Ok(at) = try line.find(mark) else { return .None }
+    let rest_v: view str = line[at + mark.len()..line.len()]
+    let rest = rest_v.trim()
+    let id = rest.split(" ")[0].trim()
+    if id.is_empty() { .None } else { .Some(id) }
+}
+
+priv fn parse_fixture_expectations(source: str) -> Vec<FixtureExpectation> {
+    let out: Vec<FixtureExpectation> = []
+    let pending: Vec<(str, bool)> = []
+    let line_no: u32 = 0
+    for line in source.lines() {
+        line_no += 1
+        if annotation_rule_id(line, NO_MATCH_MARK) is .Some(id) {
+            pending.push((id, false))
+            continue
+        }
+        if annotation_rule_id(line, MATCH_MARK) is .Some(id) {
+            pending.push((id, true))
+            continue
+        }
+        for (id, must_match) in pending {
+            out.push(FixtureExpectation { rule_id: id.clone(), line: line_no, must_match })
+        }
+        pending.clear()
+    }
+    out
+}
+
+/// Runs `redline rules test --rules <file.toml> <fixture>...`. Exit `0` when every expectation holds,
+/// `1` on any mismatch, `2` on usage or input errors.
+pub fn run_rules_command(tail: [str]) -> CliOutcome needs { std.sys.Fs } {
+    if tail.is_empty() || tail[0] != "test" {
+        return err_outcome("usage: redline rules test --rules <file.toml> <fixture>...")
+    }
+    let rules_path: Option<str> = .None
+    let fixtures: Vec<str> = []
+    let i: u64 = 1
+    while i < tail.len() {
+        let a = tail[i]
+        if a == "--rules" {
+            if i + 1 >= tail.len() { return err_outcome("--rules requires a TOML file path") }
+            rules_path = .Some(tail[i + 1].clone())
+            i += 2
+        } else if a.starts_with("-") {
+            return err_outcome("unknown rules test option '$a'")
+        } else {
+            fixtures.push(a.clone())
+            i += 1
+        }
+    }
+    let .Some(rules_p) = rules_path else { return err_outcome("rules test requires --rules <file.toml>") }
+    if fixtures.is_empty() { return err_outcome("rules test requires at least one fixture file") }
+
+    let toml_text = match read_text_file(rules_p, redline_core.domain.rules.MAX_CUSTOM_RULE_TOML_BYTES + 1) {
+        .Ok(t) => t
+        .Err(m) => return err_outcome(m)
+    }
+    let rules = match try redline_core.domain.rules.parse_declarative_rules_toml(toml_text) {
+        .Ok(r) => r
+        .Err(e) => return err_outcome("invalid custom rules in '$rules_p': $e")
+    }
+    let unproven: Map<str, bool> = Map.new()
+    for r in rules { unproven.insert(r.meta.id.clone(), true) }
+
+    let cfg = redline_core.domain.ScanConfig.default_config()
+    let out = std.bytes.Bytes.new()
+    let checked: u64 = 0
+    let mismatches: u64 = 0
+    for path in fixtures {
+        let source = match read_text_file(path, cfg.max_file_bytes) {
+            .Ok(t) => t
+            .Err(m) => return err_outcome(m)
+        }
+        let .Some(lang) = redline_core.shared.Lang.from_path(path) else {
+            return err_outcome("fixture '$path' has no supported source extension")
+        }
+        let expected = parse_fixture_expectations(source)
+        for e in expected {
+            if unproven.lookup(e.rule_id).is_none() {
+                return err_outcome("fixture '$path' names unknown rule '${e.rule_id}'")
+            }
+        }
+        let resp = redline_core.app.analyze_file_dto(redline_core.app.WorkerRequest {
+            schema_version: redline_core.app.WORKER_DTO_SCHEMA_VERSION
+            rel_path: path.clone()
+            lang
+            raw_source: source
+            config_hash: ""
+            max_file_bytes: cfg.max_file_bytes
+            max_nesting_depth: cfg.max_nesting_depth
+            file_timeout_ms: cfg.file_timeout_ms
+            max_parameters: cfg.max_parameters
+            max_cognitive_complexity: cfg.max_cognitive_complexity
+            disabled_rules: []
+            custom_rules_toml: toml_text.clone()
+        })
+        if resp.incomplete {
+            return err_outcome("fixture '$path' could not be fully analyzed")
+        }
+        let safe_path = redline_cli.report.terminal_safe(path)
+        for e in expected {
+            checked += 1
+            let hit = for iss in resp.issues {
+                if iss.rule_id == e.rule_id && iss.line == e.line { break true }
+            } else {
+                false
+            }
+            if e.must_match && hit { unproven.insert(e.rule_id.clone(), false) }
+            if hit != e.must_match {
+                mismatches += 1
+                let want: str = if e.must_match { "expected a match, found none" } else { "expected no match, found one" }
+                out.push_str("FAIL $safe_path:${e.line} ${e.rule_id}: $want\n")
+            }
+        }
+        for iss in resp.issues {
+            if unproven.lookup(iss.rule_id).is_none() { continue }
+            let annotated = for e in expected {
+                if e.rule_id == iss.rule_id && e.line == iss.line { break true }
+            } else {
+                false
+            }
+            if !annotated {
+                mismatches += 1
+                out.push_str("FAIL $safe_path:${iss.line} ${iss.rule_id}: unexpected match on an unannotated line\n")
+            }
+        }
+    }
+    for r in rules {
+        if unproven.lookup(r.meta.id) ?? true {
+            mismatches += 1
+            out.push_str("FAIL ${r.meta.id}: no fixture line proves that this rule matches\n")
+        }
+    }
+    out.push_str("rules test: ${rules.len()} rule(s), $checked expectation(s), $mismatches mismatch(es)\n")
+    CliOutcome {
+        code: if mismatches > 0 { redline_core.domain.EXIT_GATE_FAILED } else { redline_core.domain.EXIT_OK }
+        stdout: out.to_str() ?? ""
+        stderr: ""
+    }
+}
+
+priv fn read_text_file(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) else {
+        return .Err("cannot read '$path' (missing, symlink, or too large)")
+    }
+    match try bytes.to_str() {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("'$path' is not valid UTF-8")
+    }
+}

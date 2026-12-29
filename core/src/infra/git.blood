@@ -405,6 +405,26 @@ priv fn fetch_blobs_cat_file_batch(
     .Ok(result)
 }
 
+/// Commit actually checked out in `scan_dir`, with its parents. GitHub's `pull_request` checkout is
+/// a synthetic merge commit whose parents are the base and the PR head, so parents are needed to tell
+/// whether a report describes a given head. Returns `.None` when `scan_dir` is not a readable checkout.
+pub fn load_checkout_commits(
+    scan_dir: str,
+    git_timeout_secs: u64,
+) -> Option<(str, Vec<str>)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if verify_safe_dot_git(scan_dir).is_err() { return .None }
+    let args: [str; 5] = ["rev-list", "--parents", "--max-count=1", "--end-of-options", "HEAD"]
+    let .Ok(raw) = run_git_text(scan_dir, git_timeout_secs, args, 4096) else { return .None }
+    let oids = raw.trim().split(" ")
+    if oids.len() > 9 { return .None }
+    for oid in oids {
+        if !is_hex_oid(oid) { return .None }
+    }
+    let parents: Vec<str> = []
+    for i in 1..oids.len() { parents.push(oids[i].clone()) }
+    .Some((oids[0].clone(), parents))
+}
+
 /// Reads merge-base file contents for `wanted_rel_paths` under `scan_target_dir` using git object
 /// reads exclusively.
 pub fn load_git_base_snapshot(

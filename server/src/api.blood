@@ -117,6 +117,16 @@ priv fn parse_query_map(raw_query: [u8]) -> Map<str, str> {
     out
 }
 
+/// Keeps untrusted text on one bounded, printable log line.
+priv fn log_safe(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(s.len(), 256))
+    for i in 0..std.num.min<u64>(s.len(), 256) {
+        let b = s.byte(i)
+        out.push_byte(if b < 0x20 || b >= 0x7f || b == '"' { '?' } else { b })
+    }
+    out.to_str() ?? ""
+}
+
 priv fn hex_nibble(b: u8) -> Option<u8> {
     if b >= '0' && b <= '9' { return .Some(b - '0') }
     if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
@@ -164,11 +174,9 @@ pub layer ServerHttpApp: http.App needs { ReadinessProbe } {
                 blood_commit: redline_core.BLOOD_TOOLCHAIN_COMMIT
             })
             2 => {
-                let ready = ReadinessProbe.db_ready()
-                let code: u16 = if ready { 200 } else { 503 }
-                let label: str = if ready { "ready" } else { "db_unavailable" }
-                http.Response.json(code, HealthPayload {
-                    status: label
+                let ready = ReadinessProbe.state()
+                http.Response.json(if ready == .Ready { 200 } else { 503 }, HealthPayload {
+                    status: ready.as_str()
                     version: redline_core.REDLINE_VERSION
                     blood_commit: redline_core.BLOOD_TOOLCHAIN_COMMIT
                 })
@@ -189,6 +197,7 @@ pub layer RedlineApiApp(move cfg: ServerConfig): http.App
         std.sys.Clock,
         std.sys.Random,
         std.sys.TlsRoots,
+        std.sys.Stdio,
     } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", 1)?
@@ -202,6 +211,8 @@ pub layer RedlineApiApp(move cfg: ServerConfig): http.App
         // Upload ingest & rule sync
         b.add(.Post, "/api/v1/uploads", 20)?
         b.add(.Get, "/api/v1/projects/{key}/rules", 21)?
+        b.add(.Post, "/api/v1/scan-failures", 22)?
+        b.add(.Get, "/api/v1/ops/status", 23)?
 
         // Projects, overview, PRs, issues, dependencies
         b.add(.Get, "/api/v1/projects", 30)?
@@ -236,9 +247,9 @@ pub layer RedlineApiApp(move cfg: ServerConfig): http.App
             })
         }
         if rid == 2 {
-            let ready = ReadinessProbe.db_ready()
-            return http.Response.json(if ready { 200 } else { 503 }, HealthPayload {
-                status: if ready { "ready" } else { "db_unavailable" }
+            let ready = ReadinessProbe.state()
+            return http.Response.json(if ready == .Ready { 200 } else { 503 }, HealthPayload {
+                status: ready.as_str()
                 version: redline_core.REDLINE_VERSION
                 blood_commit: redline_core.BLOOD_TOOLCHAIN_COMMIT
             })
@@ -331,6 +342,7 @@ pub layer RedlineApiApp(move cfg: ServerConfig): http.App
                 .Ok(bytes) => bytes
                 .Err((st_code, msg)) => {
                     conn.close()
+                    std.sys.Stdio.eprintln("redline-server event=ingest_rejected status=$st_code stage=decompress error=\"$msg\"")
                     return http.Response.error_json(st_code, "upload_rejected", msg)
                 }
             }
@@ -338,7 +350,23 @@ pub layer RedlineApiApp(move cfg: ServerConfig): http.App
             conn.close()
             return match ing_res {
                 .Ok(dto) => http.Response.json(201, dto)
-                .Err((st_code, msg)) => http.Response.error_json(st_code, "ingest_error", msg)
+                .Err((st_code, msg)) => {
+                    std.sys.Stdio.eprintln("redline-server event=ingest_rejected status=$st_code stage=ingest error=\"${log_safe(msg)}\"")
+                    http.Response.error_json(st_code, "ingest_error", msg)
+                }
+            }
+        }
+
+        // `POST /api/v1/scan-failures`: the trusted upload job reports a head without a usable result
+        if rid == 22 {
+            let res = record_scan_failure_pg(mut conn, principal, req.body_bytes(), now_epoch)
+            conn.close()
+            return match res {
+                .Ok(dto) => http.Response.json(201, dto)
+                .Err((st_code, msg)) => {
+                    std.sys.Stdio.eprintln("redline-server event=scan_failure_rejected status=$st_code error=\"${log_safe(msg)}\"")
+                    http.Response.error_json(st_code, "scan_failure_error", msg)
+                }
             }
         }
 
@@ -361,6 +389,15 @@ pub layer RedlineApiApp(move cfg: ServerConfig): http.App
         if !principal.can_read_and_triage() {
             conn.close()
             return http.Response.error_json(403, "forbidden", "analysis-only token cannot read or triage UI resources")
+        }
+
+        if rid == 23 {
+            let res = load_ops_status_pg(mut conn)
+            conn.close()
+            return match res {
+                .Ok(dto) => http.Response.json(200, dto)
+                .Err(m) => http.Response.error_json(500, "db_error", m)
+            }
         }
 
         if rid == 30 {
@@ -430,7 +467,11 @@ pub layer RedlineApiApp(move cfg: ServerConfig): http.App
 
         if rid == 33 {
             let pkey = req.param(0) ?? ""
-            let res = list_project_pulls_pg(mut conn, pkey)
+            let limit: Option<u64> = match parse_query_map(req.query()).lookup("limit") {
+                .Some(ls) => try { std.num.parse_u64(ls)? }
+                .None => .None
+            }
+            let res = list_project_pulls_pg(mut conn, pkey, limit ?? DEFAULT_PULLS_LIMIT)
             conn.close()
             return match res {
                 .Ok(list) => http.Response.json(200, list)

@@ -64,6 +64,24 @@ pattern = "fetch($URL)"       # AST pattern (`eval($X)`, `$EL.innerHTML = $V`, `
 # regex = "fetch\\("          # Optional linear-time `pkg/regex` source-line matcher
 ```
 
+### Testing Custom Rules
+
+`redline rules test` runs the scanner's own matcher on annotated source files. A comment annotates the next line:
+
+```ts
+// redline-match: acme/ban-raw-fetch
+fetch(url);
+
+// redline-no-match: acme/ban-raw-fetch
+apiClient.request(url);
+```
+
+```sh
+redline rules test --rules rules/custom.toml rules/fixtures/*.ts
+```
+
+It exits `1` if an expected match is missing, a forbidden match occurs, a tested rule matches an unannotated line, or a rule in the file has no matching fixture line. Several annotations can precede one line. Usage errors and unreadable files exit `2`.
+
 ### Server Rule Sync (`--pull-rules`) vs Split Fork-PR CI
 
 - **Trusted branch / internal PR builds** with `REDLINE_TOKEN` can pass `--pull-rules --project <key> --url <https://redline.example>` to merge server-configured disabled rules and custom TOML rules at scan time.

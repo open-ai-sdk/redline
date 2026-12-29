@@ -1,0 +1,198 @@
+name: Redline Release
+
+# Tag `vX.Y.Z-rc.N` publishes a verified candidate (GitHub prerelease). Tag `vX.Y.Z` additionally
+# promotes it after the published artifacts pass the smoke again.
+#
+# The CLI and both images are built once, from the tag, without write permissions. Only `publish`
+# and `promote` can write, and they never build or run repository code from another ref.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the tag matches the source version and is on main
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^pub const REDLINE_VERSION: str = "\(.*\)"$/\1/p' core/src/lib.blood)"
+          base="${TAG#v}"
+          [ "${base%%-*}" = "${version}" ] || { echo "tag ${TAG} does not match source version ${version}" >&2; exit 1; }
+          git merge-base --is-ancestor "${GITHUB_SHA}" origin/main || { echo "tag ${TAG} is not on main" >&2; exit 1; }
+
+      - name: Build CLI and images once for linux/amd64
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker build --platform linux/amd64 -f deploy/Dockerfile.server --target cli --output dist .
+          mv dist/redline dist/redline-linux-x86_64
+          docker build --platform linux/amd64 -f deploy/Dockerfile.server --target server -t redline-server:candidate .
+          docker build --platform linux/amd64 -f web/Dockerfile -t redline-web:candidate .
+          docker save redline-server:candidate redline-web:candidate | gzip > dist/images.tar.gz
+
+      - name: Bundle deployment files from the same tag
+        run: |
+          set -euo pipefail
+          # No environment-specific files: secrets and release.env are never part of the bundle.
+          tar -czf dist/redline-deploy.tar.gz deploy/compose.yaml deploy/compose.release.yaml deploy/Caddyfile \
+            deploy/db scripts docs/server.md docs/operations.md docs/compatibility.md docs/pilot.md docs/examples
+
+      - name: Hand the candidate to later jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate
+          path: dist
+          retention-days: 7
+
+  verify-candidate:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate
+          path: dist
+
+      - name: Smoke the candidate without rebuilding it
+        env:
+          SMOKE_BACKUP_CHECK: "1"
+          REDLINE_SERVER_IMAGE: redline-server:candidate
+          REDLINE_WEB_IMAGE: redline-web:candidate
+          REDLINE_CLI_BIN: dist/redline-linux-x86_64
+        run: |
+          set -euo pipefail
+          docker load -i dist/images.tar.gz
+          sh scripts/smoke-stack.sh --release
+
+  publish:
+    needs: verify-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    outputs:
+      server: ${{ steps.push.outputs.server }}
+      web: ${{ steps.push.outputs.web }}
+      cli-sha256: ${{ steps.push.outputs.cli }}
+    steps:
+      - name: Download candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate
+          path: dist
+
+      - name: Push the verified images and record digests
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          docker load -i dist/images.tar.gz
+          printf '%s' "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          for name in server web; do
+            image="ghcr.io/${OWNER,,}/redline-${name}"
+            docker tag "redline-${name}:candidate" "${image}:${TAG}"
+            docker push "${image}:${TAG}"
+            digest="$(docker inspect --format '{{index .RepoDigests 0}}' "${image}:${TAG}")"
+            [[ "${digest}" =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]
+            printf '%s=%s\n' "${name}" "${digest}" >> "${GITHUB_OUTPUT}"
+            printf 'REDLINE_%s_IMAGE=%s\n' "${name^^}" "${digest}" >> dist/release.env
+          done
+          docker logout ghcr.io
+          cli="$(sha256sum dist/redline-linux-x86_64 | cut -d' ' -f1)"
+          printf 'cli=%s\n' "${cli}" >> "${GITHUB_OUTPUT}"
+
+      - name: Create the prerelease with checksums and inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVER: ${{ steps.push.outputs.server }}
+          WEB: ${{ steps.push.outputs.web }}
+          CLI: ${{ steps.push.outputs.cli }}
+        run: |
+          set -euo pipefail
+          cd dist
+          jq -n --arg tag "${TAG}" --arg commit "${GITHUB_SHA}" --arg cli "${CLI}" --arg server "${SERVER}" --arg web "${WEB}" \
+            '{tag: $tag, commit: $commit, platform: "linux/amd64", cli_sha256: $cli, server_image: $server, web_image: $web, workflow_ref: $commit}' \
+            > inventory.json
+          sha256sum redline-linux-x86_64 redline-deploy.tar.gz release.env inventory.json > SHA256SUMS
+          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --prerelease --title "Redline ${TAG}" \
+            --notes "Pre-alpha release for internal advisory use. Artifacts are linux/amd64 only. Verify downloads with SHA256SUMS; see docs/compatibility.md." \
+            redline-linux-x86_64 redline-deploy.tar.gz release.env inventory.json SHA256SUMS
+
+  # A consumer's view: a fresh runner with nothing but the public release and registry digests.
+  verify-published:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Download release assets, reject tampering, and smoke the published digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_CLI: ${{ needs.publish.outputs.cli-sha256 }}
+          EXPECTED_SERVER: ${{ needs.publish.outputs.server }}
+          SMOKE_BACKUP_CHECK: "1"
+        run: |
+          set -euo pipefail
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir release
+          cd release
+          sha256sum -c SHA256SUMS
+          printf '%s  redline-linux-x86_64\n' "${EXPECTED_CLI}" | sha256sum -c -
+          grep -Fxq "REDLINE_SERVER_IMAGE=${EXPECTED_SERVER}" release.env
+          cp redline-linux-x86_64 tampered && printf x >> tampered
+          if printf '%s  tampered\n' "${EXPECTED_CLI}" | sha256sum -c - 2>/dev/null; then
+            echo "a modified binary passed checksum verification" >&2
+            exit 1
+          fi
+          tar -xzf redline-deploy.tar.gz
+          printf '%s' "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          set -a
+          . ./release.env
+          set +a
+          REDLINE_CLI_BIN="${PWD}/redline-linux-x86_64" sh scripts/smoke-stack.sh --release
+
+  promote:
+    needs: verify-published
+    if: ${{ !contains(github.ref_name, '-rc.') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Promote the verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --prerelease=false --latest

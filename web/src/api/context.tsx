@@ -90,5 +90,6 @@ export function useRedlineApp(): RedlineAppContextValue {
 export function gateBadgeClass(state: GateState): string {
   if (state === 'passed') return 'badge badge-ok'
   if (state === 'partial') return 'badge badge-warn'
+  if (state === 'error') return 'badge badge-neutral'
   return 'badge badge-crit'
 }

@@ -1,0 +1,28 @@
+name: Set up pinned Blood toolchain
+description: Installs the Linux x86_64 Blood release recorded in .blood-version after verifying its SHA-256.
+
+runs:
+  using: composite
+  steps:
+    - name: Install SHA-256 verified Blood toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="$(sed -n 1p .blood-version)"
+        sha256="$(sed -n 's/^linux-x86_64-sha256=//p' .blood-version)"
+        [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "${sha256}" =~ ^[0-9a-f]{64}$ ]]
+        # The server image pins the same toolchain independently; the two must not drift.
+        grep -Fxq "ARG BLOOD_VERSION=${version}" deploy/Dockerfile.server
+        grep -Fxq "ARG BLOOD_SHA256_X86_64=${sha256}" deploy/Dockerfile.server
+
+        archive="blood-${version}-linux-x86_64.tar.gz"
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
+          "https://github.com/anomalyco/blood/releases/download/v${version}/${archive}" \
+          -o "${RUNNER_TEMP}/${archive}"
+        printf '%s  %s\n' "${sha256}" "${RUNNER_TEMP}/${archive}" | sha256sum -c -
+        mkdir -p "${HOME}/.local/blood"
+        tar -xzf "${RUNNER_TEMP}/${archive}" -C "${HOME}/.local/blood"
+        rm -f "${RUNNER_TEMP}/${archive}"
+        printf '%s\n' "${HOME}/.local/blood" >> "${GITHUB_PATH}"
+        printf 'BLOOD_CPU=generic\n' >> "${GITHUB_ENV}"
+        "${HOME}/.local/blood/blood" --version

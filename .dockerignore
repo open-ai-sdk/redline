@@ -1,0 +1,14 @@
+# Build contexts are the repository root. Keep secrets and local build output out of them.
+.git
+.blood
+target
+deploy/secrets
+web/node_modules
+web/dist
+web/.vite
+web/.tanstack
+**/.env*
+**/*.pem
+**/*.key
+**/*.dump
+**/.DS_Store

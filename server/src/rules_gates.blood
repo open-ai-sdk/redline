@@ -56,6 +56,67 @@ pub struct ProjectSettingsViewDto {
     pub tokens: Vec<ApiTokenViewDto>
 }
 
+/// Server-side gate result for one analysis, stored in `analyses.gate_json` and shown unchanged in
+/// the Check Run and dashboard. `complete` is independent of `state`: a scan can both violate a
+/// condition and be partial.
+@derive(Eq, Show, std.Json)
+pub struct GateDiagnosticsDto {
+    pub state: str
+    pub complete: bool
+    pub incomplete_files: u64
+    pub worker_crashes: u64
+    pub fail_on_incomplete: bool
+    pub conditions: Vec<redline_core.domain.ConditionDiagnostic>
+}
+
+/// Evaluates the project's current server policy (or the built-in default) over `metrics`.
+pub fn evaluate_server_gate_pg(
+    mut conn: pg.Conn,
+    project_id: i64,
+    metrics: [redline_core.shared.MetricValue],
+    incomplete_files: u64,
+    worker_crashes: u64,
+) -> Result<GateDiagnosticsDto, str> needs { std.sys.Net, std.sys.Poll } {
+    let p: [pg.Param; 1] = [pg.Param.text("$project_id")]
+    let qr = match try conn.query(
+        "SELECT conditions_json::text, fail_on_incomplete FROM quality_gates WHERE project_id = $1::bigint",
+        p,
+        0,
+        .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("failed loading quality gate: $e")
+    }
+    let conditions = redline_core.domain.ScanConfig.default_config().gate_conditions
+    let fail_on_incomplete = false
+    if !qr.rows.is_empty() {
+        conditions = match try std.json.decode<Vec<redline_core.shared.Condition>>(cell_str(qr, 0, 0) ?? "") {
+            .Ok(cs) => cs
+            .Err(_) => return .Err("stored quality gate conditions are unreadable")
+        }
+        fail_on_incomplete = cell_bool(qr, 0, 1)
+    }
+    let evaluation = redline_core.domain.explain_quality_gate(
+        metrics,
+        conditions.view_of(),
+        incomplete_files,
+        worker_crashes,
+    )
+    let state: str = if (evaluation.verdict.state is .Partial) && fail_on_incomplete {
+        "failed"
+    } else {
+        evaluation.verdict.state.as_str()
+    }
+    .Ok(GateDiagnosticsDto {
+        state
+        complete: incomplete_files == 0 && worker_crashes == 0
+        incomplete_files
+        worker_crashes
+        fail_on_incomplete
+        conditions: evaluation.conditions
+    })
+}
+
 priv fn resolve_or_error_project_id(mut conn: pg.Conn, project_key: str) -> Result<i64, (u16, str)> needs { std.sys.Net, std.sys.Poll } {
     if redline_core.shared.validate_project_key(project_key) is .Err(m) {
         return .Err((400, m))
