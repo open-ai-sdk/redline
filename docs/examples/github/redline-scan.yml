@@ -1,0 +1,39 @@
+# Copy to .github/workflows/redline-scan.yml in the scanned repository.
+# Runs pull request code, so it has no secrets and uses GitHub-hosted runners only.
+# Use the project key created in the dashboard; take the other REPLACE_ values from inventory.json.
+name: Redline Scan
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: redline-scan-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Example coverage producer. Reuse the existing test job instead if there is one.
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: npm ci && npx vitest run --coverage --coverage.reporter=lcovonly
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: coverage/lcov.info
+
+  redline:
+    needs: coverage
+    if: always() # scan even when tests fail; coverage is then reported as missing
+    uses: open-ai-sdk/redline/.github/workflows/redline-scan-pr.yml@REPLACE_WITH_WORKFLOW_REF
+    with:
+      project: REPLACE_WITH_PROJECT_KEY
+      redline-binary-url: https://github.com/open-ai-sdk/redline/releases/download/REPLACE_WITH_TAG/redline-linux-x86_64
+      redline-binary-sha256: REPLACE_WITH_CLI_SHA256
+      coverage-artifact: coverage
+      coverage-files: lcov.info

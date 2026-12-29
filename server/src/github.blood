@@ -537,15 +537,6 @@ pub fn escape_github_markdown(raw: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Maps `GateState` (`passed` / `failed` / `partial`) to GitHub Check Run `conclusion`.
-pub fn github_conclusion_for_gate(state: redline_core.shared.GateState) -> str {
-    match state {
-        .Passed => "success"
-        .Failed => "failure"
-        .Partial => "neutral"
-    }
-}
-
 /// Builds the canonical Phase 4 <-> Phase 5 deep-link URL into `redline-web`'s filtered PR issues page.
 pub fn build_pr_issues_deeplink(
     public_base_url: str,
@@ -566,40 +557,135 @@ pub fn build_pr_issues_deeplink(
     }
 }
 
+/// Everything a Check Run and PR comment say about one analysis.
+pub struct PrDecorationView {
+    pub project_key: str
+    pub pr_number: u64
+    pub repository: str
+    pub head_sha: str
+    /// `passed`, `failed`, `partial`, or `error`.
+    pub state: str
+    pub error_kind: Option<str>
+    pub run_id: Option<i64>
+    pub gate: Option<GateDiagnosticsDto>
+    pub checkout_sha: Option<str>
+    pub merge_base_sha: Option<str>
+    pub scanner_version: Option<str>
+    pub profile_sha256: Option<str>
+    pub coverage_state: str
+    pub coverage_scaled_100: Option<i64>
+    pub new_bugs: i64
+    pub new_vulns: i64
+    pub new_smells: i64
+}
+
+/// Check Run conclusion and title. Only a result for this head can conclude `success` or `failure`;
+/// an operational error is always `neutral`.
+pub fn pr_decoration_verdict(v: PrDecorationView) -> (str, str) {
+    if v.state == "error" {
+        let title: str = match v.error_kind ?? "" {
+            "artifact_missing" => "No result: the scan produced no report"
+            "upload_failed" => "No result: the report could not be uploaded"
+            "checkout_mismatch" => "No result: the scan checked out a different commit"
+            _ => "No result: the scan did not finish"
+        }
+        return ("neutral", title)
+    }
+    let suffix: str = match v.gate {
+        .Some(g) if !g.complete => " (partial scan)"
+        _ => ""
+    }
+    if v.state == "failed" { return ("failure", "Quality gate failed$suffix") }
+    if v.state == "partial" { return ("neutral", "No violations found, but the scan is partial") }
+    if v.state == "passed" { return ("success", "Quality gate passed$suffix") }
+    ("neutral", "Unknown gate state")
+}
+
+priv fn short_oid(sha: str) -> str {
+    if sha.len() <= 10 { return sha.clone() }
+    let sv: view str = sha[0..10]
+    sv.to_owned()
+}
+
+priv fn format_metric_value(metric: str, scaled_100: i64) -> str {
+    let abs = if scaled_100 < 0 { -scaled_100 } else { scaled_100 }
+    let frac = abs % 100
+    let num: str = if frac == 0 { "${abs / 100}" } else if frac < 10 { "${abs / 100}.0$frac" } else { "${abs / 100}.$frac" }
+    let signed: str = if scaled_100 < 0 { "-$num" } else { num }
+    if metric == "coverage" || metric == "new_coverage" || metric.ends_with("_density") { "$signed%" } else { signed }
+}
+
+priv fn omitted_reason_text(reason: str) -> str {
+    match reason {
+        "small_change" => "not evaluated: fewer than 20 new lines"
+        "coverage_missing" => "not evaluated: no usable coverage report"
+        "no_new_coverable_lines" => "not evaluated: no new coverable lines"
+        _ => "not evaluated: metric not reported"
+    }
+}
+
 /// Renders the idempotent PR summary Markdown comment prefixed with `<!-- redline:project=<key> -->`.
-pub fn render_pr_decoration_markdown(
-    project_key: str,
-    pr_number: u64,
-    head_sha: str,
-    gate_state: redline_core.shared.GateState,
-    incomplete_files: u64,
-    new_bugs: i64,
-    new_vulns: i64,
-    new_smells: i64,
-    public_base_url: str,
-) -> str {
-    let safe_proj = escape_github_markdown(project_key)
-    let badge: str = match gate_state {
-        .Passed => "PASSED"
-        .Failed => "FAILED"
-        .Partial => "PARTIAL (neutral)"
-    }
-    let short_sha: str = if head_sha.len() >= 7 {
-        let sv: view str = head_sha[0..7]
-        sv.to_owned()
-    } else {
-        head_sha.clone()
-    }
-    let deeplink = build_pr_issues_deeplink(public_base_url, project_key, pr_number, .None)
-    let out = std.bytes.Bytes.with_capacity(512)
+pub fn render_pr_decoration_markdown(v: PrDecorationView, public_base_url: str) -> str {
+    let (_, title) = pr_decoration_verdict(v)
+    let out = std.bytes.Bytes.with_capacity(1024)
     // Marker uses validated `[A-Za-z0-9._-]` `project_key`; all untrusted content below is escaped.
-    out.push_str("<!-- redline:project=$project_key -->\n")
-    out.push_str("### Redline Quality Gate: **$badge**\n\n")
-    out.push_str("- **Project:** `$safe_proj` (PR #$pr_number @ `$short_sha`)\n")
-    out.push_str("- **New Bugs:** $new_bugs | **New Vulnerabilities:** $new_vulns | **New Code Smells:** $new_smells\n")
-    if incomplete_files > 0 {
-        out.push_str("- **Incomplete Files:** $incomplete_files (Check Run marked `neutral`)\n")
+    out.push_str("<!-- redline:project=${v.project_key} -->\n")
+    out.push_str("### Redline (advisory): $title\n\n")
+    out.push_str("- **Project:** `${escape_github_markdown(v.project_key)}` (PR #${v.pr_number} @ `${short_oid(v.head_sha)}`)\n")
+
+    if v.state == "error" {
+        out.push_str("- This is an operational error, not a scan verdict. No findings were changed.\n")
+        if v.checkout_sha is .Some(sha) {
+            out.push_str("- The scan ran on `${escape_github_markdown(short_oid(sha))}`, which is neither this head nor a merge of it.\n")
+        }
+        if v.run_id is .Some(rid) {
+            out.push_str("- [Workflow run](https://github.com/${v.repository}/actions/runs/$rid)\n")
+        }
+        return out.to_str() ?? ""
     }
+
+    out.push_str("- **New Bugs:** ${v.new_bugs} | **New Vulnerabilities:** ${v.new_vulns} | **New Code Smells:** ${v.new_smells}\n")
+    let coverage: str = match v.coverage_scaled_100 {
+        .Some(c) => format_metric_value("coverage", c)
+        .None => match v.coverage_state {
+            "malformed" => "missing (report could not be read)"
+            "unmatched" => "missing (report paths match no scanned file)"
+            _ => "missing (no report supplied)"
+        }
+    }
+    out.push_str("- **Coverage:** $coverage\n")
+
+    if v.gate is .Some(g) {
+        if g.complete {
+            out.push_str("- **Completeness:** complete\n")
+        } else {
+            out.push_str("- **Completeness:** partial (${g.incomplete_files} incomplete file(s), ${g.worker_crashes} worker crash(es))\n")
+        }
+        if g.fail_on_incomplete && !g.complete {
+            out.push_str("- Project policy fails the gate on partial scans.\n")
+        }
+        if !g.conditions.is_empty() {
+            out.push_str("\n| Condition fails when | Observed | Result |\n|---|---|---|\n")
+            for c in g.conditions {
+                let op: str = if c.op == "gt" { "&gt;" } else { "&lt;" }
+                let observed: str = match c.observed_scaled_100 {
+                    .Some(o) => format_metric_value(c.metric, o)
+                    .None => "-"
+                }
+                let result: str = match c.reason {
+                    .Some(r) => omitted_reason_text(r)
+                    .None => c.outcome.clone()
+                }
+                out.push_str("| ${c.metric} $op ${format_metric_value(c.metric, c.threshold_scaled_100)} | $observed | $result |\n")
+            }
+        }
+    }
+
+    let scanner = escape_github_markdown(v.scanner_version ?? "unknown")
+    let profile = escape_github_markdown(short_oid(v.profile_sha256 ?? "unknown"))
+    let base = escape_github_markdown(short_oid(v.merge_base_sha ?? "unknown"))
+    out.push_str("\nScanner `$scanner`, profile `$profile`, merge base `$base`. Reported by the PR's own workflow and not independently verified.\n")
+    let deeplink = build_pr_issues_deeplink(public_base_url, v.project_key, v.pr_number, .None)
     out.push_str("\n[View filtered PR issues in Redline]($deeplink)\n")
     out.to_str() ?? ""
 }
@@ -628,6 +714,8 @@ priv struct GhCheckRunPayload {
     pub status: str
     pub conclusion: str
     pub details_url: str
+    /// Lets a retry find a Check Run whose creation response was lost.
+    pub external_id: str
     pub output: GhCheckOutput
 }
 
@@ -636,17 +724,152 @@ priv struct GhCommentBody {
     pub body: str
 }
 
+priv fn send_github(
+    move req: http.ClientRequest,
+    token: str,
+    what: str,
+) -> Result<(u16, Vec<u8>), str> needs { http.Client } {
+    let r1 = match try req.with_bearer(token) {
+        .Ok(r) => r
+        .Err(_) => return .Err("invalid token header")
+    }
+    let r2 = match try r1.with_header("Accept", "application/vnd.github+json") {
+        .Ok(r) => r
+        .Err(_) => return .Err("header error")
+    }
+    let r3 = match try r2.with_header("User-Agent", "redline-server") {
+        .Ok(r) => r
+        .Err(_) => return .Err("header error")
+    }
+    match try http.Client.execute(r3) {
+        .Ok(resp) => .Ok((resp.status, resp.body))
+        .Err(e) => .Err("GitHub $what failed: ${e.describe()}")
+    }
+}
+
+/// Finds this project's Check Run on `head_sha` by `external_id`. Runs created before migration 0004
+/// have no external ID; one created by this App is adopted instead of posting a second check.
+priv fn find_check_run_http(
+    repo_api: str,
+    head_sha: str,
+    external_id: str,
+    app_id: str,
+    token: str,
+) -> Result<Option<i64>, str> needs { http.Client } {
+    let req = http.ClientRequest.get("$repo_api/commits/$head_sha/check-runs?check_name=redline&per_page=100")
+        .with_max_response_bytes(2_097_152)
+    let (status, body) = send_github(move req, token, "check-runs lookup")?
+    if status != 200 { return .Err("GitHub check-runs lookup returned HTTP $status") }
+    let root = std.json.Cursor.new(body.view_of())
+    let .Ok(iter) = try root.field("check_runs") else {
+        return .Err("GitHub check-runs lookup returned an unexpected body")
+    }
+    let legacy: Option<i64> = .None
+    while (try iter.next_elem()) is .Ok(.Some(el)) {
+        let .Ok(.Some(id)) = try el.opt_i64("id") else { continue }
+        let ext = match try el.opt_str("external_id") {
+            .Ok(.Some(s)) => s
+            _ => ""
+        }
+        if ext != external_id && !ext.is_empty() { continue }
+        if ext == external_id { return .Ok(.Some(id)) }
+        let owner_app: i64 = match try el.field("app") {
+            .Ok(app) => match try app.opt_i64("id") {
+                .Ok(.Some(n)) => n
+                _ => 0
+            }
+            .Err(_) => 0
+        }
+        if "$owner_app" == app_id && legacy.is_none() { legacy = .Some(id) }
+    }
+    .Ok(legacy)
+}
+
+/// Identifies an annotation by what a reader sees; GitHub gives annotations no ID.
+priv fn annotation_key(path: str, start_line: i64, title: str, message: str) -> str {
+    let parts: Vec<str> = [path.clone(), "$start_line", title.clone(), message.clone()]
+    std.json.encode(parts)
+}
+
+/// Keys of the annotations a Check Run already shows.
+priv fn list_annotation_keys_http(
+    repo_api: str,
+    check_run_id: i64,
+    token: str,
+) -> Result<Set<str>, str> needs { http.Client } {
+    let keys: Set<str> = Set.new()
+    let page: u64 = 1
+    while page <= 10 {
+        let req = http.ClientRequest.get("$repo_api/check-runs/$check_run_id/annotations?per_page=100&page=$page")
+            .with_max_response_bytes(8_388_608)
+        let (status, body) = send_github(move req, token, "check annotations lookup")?
+        if status != 200 { return .Err("GitHub check annotations lookup returned HTTP $status") }
+        let iter = std.json.Cursor.new(body.view_of())
+        if !(((try iter.kind()).unwrap_or(.Null)) is .Array) {
+            return .Err("GitHub check annotations lookup returned an unexpected body")
+        }
+        let seen: u64 = 0
+        while (try iter.next_elem()) is .Ok(.Some(el)) {
+            seen += 1
+            let path = (try el.opt_str("path")).unwrap_or(.None) ?? ""
+            let line = (try el.opt_i64("start_line")).unwrap_or(.None) ?? 0
+            let title = (try el.opt_str("title")).unwrap_or(.None) ?? ""
+            let message = (try el.opt_str("message")).unwrap_or(.None) ?? ""
+            let _ = keys.insert(annotation_key(path, line, title, message))
+        }
+        if seen < 100 { break }
+        page += 1
+    }
+    .Ok(keys)
+}
+
+/// Finds the PR summary comment carrying `marker`.
+priv fn find_comment_http(
+    repo_api: str,
+    pr_num: i64,
+    marker: str,
+    token: str,
+) -> Result<Option<i64>, str> needs { http.Client } {
+    let page: u64 = 1
+    while page <= 10 {
+        let req = http.ClientRequest.get("$repo_api/issues/$pr_num/comments?per_page=100&page=$page")
+            .with_max_response_bytes(8_388_608)
+        let (status, body) = send_github(move req, token, "PR comment lookup")?
+        // Treating a failed lookup as "no comment yet" would post a duplicate.
+        if status != 200 { return .Err("GitHub PR comment lookup returned HTTP $status") }
+        let iter = std.json.Cursor.new(body.view_of())
+        if !(((try iter.kind()).unwrap_or(.Null)) is .Array) {
+            return .Err("GitHub PR comment lookup returned an unexpected body")
+        }
+        let seen: u64 = 0
+        while (try iter.next_elem()) is .Ok(.Some(el)) {
+            seen += 1
+            let body_s = match try el.opt_str("body") {
+                .Ok(.Some(b)) => b
+                _ => ""
+            }
+            if body_s.starts_with(marker) {
+                if (try el.opt_i64("id")) is .Ok(.Some(cid)) { return .Ok(.Some(cid)) }
+            }
+        }
+        if seen < 100 { break }
+        page += 1
+    }
+    .Ok(.None)
+}
+
 /// Verifies monotonic `superseded` fencing in PostgreSQL: returns `true` ONLY if `analysis_id` is
-/// still the latest analysis for `(project_id, pull_request)` AND its decoration row is not `superseded`.
+/// the PR's current analysis (`branches.latest_analysis_id`) AND its decoration is not `superseded`.
 pub fn is_latest_unsuperseded_pr_analysis_pg(
     mut conn: pg.Conn,
     project_id: i64,
     pr_number: i64,
     analysis_id: i64,
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
-    let p: [pg.Param; 2] = [pg.Param.text("$project_id"), pg.Param.text("$pr_number")]
+    let branch_key = redline_core.shared.pull_request_branch_key(pr_number.to_u64())
+    let p: [pg.Param; 2] = [pg.Param.text("$project_id"), pg.Param.text(branch_key)]
     let .Ok(qr) = try conn.query(
-        "SELECT MAX(id) FROM analyses WHERE project_id = $1::bigint AND pull_request = $2::bigint",
+        "SELECT latest_analysis_id FROM branches WHERE project_id = $1::bigint AND name = $2",
         p,
         0,
         .None,
@@ -766,7 +989,15 @@ pub fn deliver_pr_decoration_once(
     let aqr = match try conn.query(
         """
 SELECT d.project_id, p.key, d.pull_request, d.repository, d.head_sha, d.state,
-       a.gate_state, a.incomplete_files, b.installation_id
+       a.gate_state, a.gate_json::text, b.installation_id,
+       d.revision, d.check_run_id,
+       (SELECT o.comment_id FROM github_decorations o
+        WHERE o.project_id = d.project_id AND o.pull_request = d.pull_request AND o.repository = d.repository
+          AND o.comment_id IS NOT NULL
+        ORDER BY o.analysis_id DESC LIMIT 1),
+       a.error_kind, a.run_id, a.checkout_sha, a.merge_base_sha,
+       a.scanner_version, a.profile_sha256, a.coverage_state,
+       (SELECT m.value_scaled_100 FROM metrics m WHERE m.analysis_id = a.id AND m.metric_key = 'coverage')
 FROM github_decorations d
 JOIN analyses a ON a.id = d.analysis_id
 JOIN projects p ON p.id = d.project_id
@@ -790,9 +1021,11 @@ WHERE d.analysis_id = $1::bigint
     let repo = cell_str(aqr, 0, 3) ?? ""
     let head_sha = cell_str(aqr, 0, 4) ?? ""
     let cur_state = cell_str(aqr, 0, 5) ?? ""
-    let gate_str = cell_str(aqr, 0, 6) ?? "passed"
-    let incomplete_files = (cell_i64(aqr, 0, 7) ?? 0).to_u64()
+    let gate_str = cell_str(aqr, 0, 6) ?? "error"
     let install_id_opt = cell_i64(aqr, 0, 8)
+    let revision = cell_i64(aqr, 0, 9) ?? 0
+    let known_check_run = cell_i64(aqr, 0, 10)
+    let known_comment = cell_i64(aqr, 0, 11)
 
     if cur_state == "superseded" {
         return .Ok("superseded")
@@ -880,14 +1113,6 @@ ORDER BY path, line, rule_id
         }
     }
 
-    let gate_enum: redline_core.shared.GateState = if gate_str == "failed" {
-        .Failed
-    } else if gate_str == "partial" {
-        .Partial
-    } else {
-        .Passed
-    }
-
     // Resolve cached installation token or mint fresh RS256 App JWT & exchange!
     let cached_tok: Option<str> = match install_id_opt {
         .Some(iid) => token_cache.get_valid(iid, now_epoch)
@@ -918,19 +1143,34 @@ ORDER BY path, line, rule_id
         return .Ok("superseded")
     }
 
-    let summary_md = render_pr_decoration_markdown(
-        project_key,
-        pr_num.to_u64(),
-        head_sha,
-        gate_enum,
-        incomplete_files,
-        new_bugs,
-        new_vulns,
-        new_smells,
-        cfg.public_base_url,
-    )
-    let conclusion = github_conclusion_for_gate(gate_enum)
-    let details_url = build_pr_issues_deeplink(cfg.public_base_url, project_key, pr_num.to_u64(), .None)
+    let view_model = PrDecorationView {
+        project_key: project_key.clone()
+        pr_number: pr_num.to_u64()
+        repository: repo.clone()
+        head_sha: head_sha.clone()
+        state: gate_str.clone()
+        error_kind: cell_str(aqr, 0, 12)
+        run_id: cell_i64(aqr, 0, 13)
+        gate: decode_gate_diagnostics(cell_str(aqr, 0, 7) ?? "")
+        checkout_sha: cell_str(aqr, 0, 14)
+        merge_base_sha: cell_str(aqr, 0, 15)
+        scanner_version: cell_str(aqr, 0, 16)
+        profile_sha256: cell_str(aqr, 0, 17)
+        coverage_state: cell_str(aqr, 0, 18) ?? "unknown"
+        coverage_scaled_100: cell_i64(aqr, 0, 19)
+        new_bugs
+        new_vulns
+        new_smells
+    }
+    let summary_md = render_pr_decoration_markdown(view_model, cfg.public_base_url)
+    let (conclusion, title) = pr_decoration_verdict(view_model)
+    // Findings stored for the PR belong to its last real scan, so an error links to the overview.
+    let has_result = gate_str != "error"
+    let details_url: str = if has_result {
+        build_pr_issues_deeplink(cfg.public_base_url, project_key, pr_num.to_u64(), .None)
+    } else {
+        "${cfg.public_base_url}/projects/$project_key/pulls"
+    }
 
     let base_api: str = if cfg.github_api_url.ends_with("/") {
         let sv: view str = cfg.github_api_url[0..cfg.github_api_url.len() - 1]
@@ -939,114 +1179,132 @@ ORDER BY path, line, rule_id
         cfg.github_api_url.clone()
     }
 
-    // 1. POST Check Run on `head_sha`
+    let repo_api = "$base_api/repos/$repo"
+    let external_id = "redline:$project_key"
+
+    // 1. Create or update the single Check Run on `head_sha`.
+    let existing_check: Option<i64> = match known_check_run {
+        .Some(id) => .Some(id)
+        .None => match find_check_run_http(repo_api, head_sha, external_id, app_id, install_token) {
+            .Ok(found) => found
+            .Err(m) => {
+                // A cached token may have been revoked; force a fresh exchange on the retry.
+                token_cache.invalidate(resolved_install_id)
+                return .Err(m)
+            }
+        }
+    }
+    // GitHub appends annotations on update. Only those the check does not show yet are sent, so a
+    // re-run adds its new findings and a retry after a lost response repeats nothing.
+    let to_send: Vec<GhCheckAnnotation> = []
+    if has_result && !annotations.is_empty() {
+        let shown: Set<str> = match existing_check {
+            .Some(id) => list_annotation_keys_http(repo_api, id, install_token)?
+            .None => Set.new()
+        }
+        for an in annotations {
+            if !shown.contains(annotation_key(an.path, an.start_line.to_i64(), an.title, an.message)) {
+                to_send.push(an.clone())
+            }
+        }
+    }
     let cr_payload = GhCheckRunPayload {
         name: "redline"
         head_sha: head_sha.clone()
         status: "completed"
         conclusion: conclusion.clone()
         details_url
+        external_id: external_id.clone()
         output: GhCheckOutput {
-            title: "Redline Quality Gate: ${gate_enum.as_str()}"
+            title
             summary: summary_md.clone()
-            annotations
+            annotations: to_send
         }
     }
-    let cr_req0 = http.ClientRequest.post("$base_api/repos/$repo/check-runs")
-        .with_json(cr_payload)
-        .with_max_response_bytes(65_536)
-    let cr_req1 = match try cr_req0.with_bearer(install_token) {
-        .Ok(r) => r
-        .Err(_) => return .Err("invalid token header")
+    let cr_req = match existing_check {
+        .Some(id) => http.ClientRequest.patch("$repo_api/check-runs/$id")
+        .None => http.ClientRequest.post("$repo_api/check-runs")
     }
-    let cr_req2 = match try cr_req1.with_header("Accept", "application/vnd.github+json") {
-        .Ok(r) => r
-        .Err(_) => return .Err("header error")
-    }
-    let cr_req = match try cr_req2.with_header("User-Agent", "redline-server") {
-        .Ok(r) => r
-        .Err(_) => return .Err("header error")
-    }
-    let cr_resp = match try http.Client.execute(cr_req) {
-        .Ok(r) => r
-        .Err(e) => return .Err("GitHub check-runs POST failed: ${e.describe()}")
-    }
-    if cr_resp.status == 401 {
+    let (cr_status, cr_body) = send_github(
+        cr_req.with_json(cr_payload).with_max_response_bytes(2_097_152),
+        install_token,
+        "check-runs update",
+    )?
+    if cr_status == 401 {
         token_cache.invalidate(resolved_install_id)
         return .Err("GitHub installation token returned 401 (invalidated cache for retry)")
     }
-    if cr_resp.status < 200 || cr_resp.status >= 300 {
-        return .Err("GitHub check-runs returned HTTP ${cr_resp.status}")
+    if cr_status < 200 || cr_status >= 300 {
+        return .Err("GitHub check-runs returned HTTP $cr_status")
     }
-
-    // 2. Find existing `<!-- redline:project=<key> -->` comment on PR to PATCH in place, else POST one!
-    let marker = "<!-- redline:project=$project_key -->"
-    let list_req0 = http.ClientRequest.get("$base_api/repos/$repo/issues/$pr_num/comments?per_page=100")
-        .with_max_response_bytes(524_288)
-    let list_req1 = match try list_req0.with_bearer(install_token) {
-        .Ok(r) => r
-        .Err(_) => return .Err("invalid token header")
-    }
-    let list_req = match try list_req1.with_header("User-Agent", "redline-server") {
-        .Ok(r) => r
-        .Err(_) => return .Err("header error")
-    }
-    let existing_comment_id: Option<i64> = match try http.Client.execute(list_req) {
-        .Ok(lresp) if lresp.status == 200 => {
-            let arr = std.json.Cursor.new(lresp.body.view_of())
-            let found_id: Option<i64> = .None
-            if ((try arr.kind()).unwrap_or(.Null)) is .Array {
-                let iter = arr
-                while (try iter.next_elem()) is .Ok(.Some(el)) {
-                    let body_s = match try el.opt_str("body") {
-                        .Ok(.Some(b)) => b
-                        _ => ""
-                    }
-                    if body_s.contains(marker) {
-                        if (try el.opt_i64("id")) is .Ok(.Some(cid)) {
-                            found_id = .Some(cid)
-                            break
-                        }
-                    }
-                }
-            }
-            found_id
+    let check_run_id: i64 = match existing_check {
+        .Some(id) => id
+        .None => match try std.json.Cursor.new(cr_body.view_of()).opt_i64("id") {
+            .Ok(.Some(id)) => id
+            _ => return .Err("GitHub check-runs response missing 'id'")
         }
-        _ => .None
+    }
+    // Saved before the comment step so a comment failure retries against the same Check Run.
+    let saved_p: [pg.Param; 2] = [pg.Param.text("$check_run_id"), pg.Param.text("$analysis_id")]
+    if (try conn.exec(
+        "UPDATE github_decorations SET check_run_id = $1::bigint WHERE analysis_id = $2::bigint",
+        saved_p, 0, .None,
+    )).is_err() {
+        return .Err("failed saving Check Run ID")
     }
 
-    let comment_url: str = match existing_comment_id {
-        .Some(cid) => "$base_api/repos/$repo/issues/comments/$cid"
-        .None => "$base_api/repos/$repo/issues/$pr_num/comments"
+    // 2. Update the PR's single summary comment in place, creating it on first use.
+    let marker = "<!-- redline:project=$project_key -->"
+    let existing_comment: Option<i64> = match known_comment {
+        .Some(id) => .Some(id)
+        .None => find_comment_http(repo_api, pr_num, marker, install_token)?
     }
-    let cm_req0 = if existing_comment_id.is_some() {
-        http.ClientRequest.patch(comment_url)
-    } else {
-        http.ClientRequest.post(comment_url)
+    let cm_req = match existing_comment {
+        .Some(cid) => http.ClientRequest.patch("$repo_api/issues/comments/$cid")
+        .None => http.ClientRequest.post("$repo_api/issues/$pr_num/comments")
     }
-    let cm_req1 = cm_req0.with_json(GhCommentBody { body: summary_md }).with_max_response_bytes(65_536)
-    let cm_req2 = match try cm_req1.with_bearer(install_token) {
-        .Ok(r) => r
-        .Err(_) => return .Err("invalid token header")
+    let (cm_status, cm_body) = send_github(
+        cm_req.with_json(GhCommentBody { body: summary_md }).with_max_response_bytes(2_097_152),
+        install_token,
+        "PR comment update",
+    )?
+    if cm_status == 404 && known_comment.is_some() {
+        // Somebody deleted the comment. Forget it so the retry looks it up again.
+        let forget_p: [pg.Param; 2] = [pg.Param.text("$project_id"), pg.Param.text("$pr_num")]
+        let _ = (try conn.exec(
+            "UPDATE github_decorations SET comment_id = NULL WHERE project_id = $1::bigint AND pull_request = $2::bigint",
+            forget_p, 0, .None,
+        )).is_ok()
     }
-    let cm_req = match try cm_req2.with_header("User-Agent", "redline-server") {
-        .Ok(r) => r
-        .Err(_) => return .Err("header error")
+    if cm_status < 200 || cm_status >= 300 {
+        return .Err("GitHub PR comment returned HTTP $cm_status")
     }
-    let cm_resp = match try http.Client.execute(cm_req) {
-        .Ok(r) => r
-        .Err(e) => return .Err("GitHub PR comment update failed: ${e.describe()}")
-    }
-    if cm_resp.status < 200 || cm_resp.status >= 300 {
-        return .Err("GitHub PR comment returned HTTP ${cm_resp.status}")
+    let comment_id: Option<i64> = match existing_comment {
+        .Some(id) => .Some(id)
+        .None => match try std.json.Cursor.new(cm_body.view_of()).opt_i64("id") {
+            .Ok(id_opt) => id_opt
+            .Err(_) => .None
+        }
     }
 
-    let done_p: [pg.Param; 1] = [pg.Param.text("$analysis_id")]
-    let _ = (try conn.exec(
-        "UPDATE github_decorations SET state = 'posted', posted_at = now(), last_error = NULL WHERE analysis_id = $1::bigint AND state != 'superseded'",
-        done_p,
-        0,
-        .None,
-    )).is_ok()
+    // If triage requeued this decoration meanwhile, `revision` moved on and it stays `pending`.
+    let done_p: [pg.Param; 3] = [
+        pg.Param.text("$analysis_id"),
+        pg.Param.text("$revision"),
+        match comment_id { .Some(id) => pg.Param.text("$id"), .None => pg.Param.null() },
+    ]
+    if (try conn.exec(
+        """
+UPDATE github_decorations
+SET comment_id = COALESCE($3::bigint, comment_id),
+    state = CASE WHEN revision = $2::bigint AND state = 'pending' THEN 'posted' ELSE state END,
+    posted_at = now(),
+    last_error = NULL
+WHERE analysis_id = $1::bigint
+""",
+        done_p, 0, .None,
+    )).is_err() {
+        return .Err("failed saving decoration result")
+    }
     .Ok("posted")
 }

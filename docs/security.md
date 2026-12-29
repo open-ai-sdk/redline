@@ -23,15 +23,18 @@ Redline treats every scanned source file, lockfile, coverage report, `.gitignore
 In split GitHub Actions CI (`pull_request` `redline scan --save-upload` -> `workflow_run` `redline upload --saved`):
 
 - **Secret isolation:** Fork PR code runs solely in the unprivileged `pull_request` workflow with `REDLINE_TOKEN` absent. The privileged `workflow_run` workflow never checks out fork code.
-- **Metadata overwrite & 1:1 repo binding:** `redline upload --saved` overwrites `project`, `branch`, `commit`, `repository`, and `pull_request` fields from trusted `workflow_run` metadata, and `redline-server` enforces a strict 1:1 `(project_id, repository_slug, installation_id)` binding before posting Check Runs or PR comments.
-- **Stored-XSS & payload-bomb protection:** `redline-server` enforces a `20 MiB` compressed body cap and streaming `50 MiB` gzip decompression bomb cap, re-clamps all `SourceSnippet`s to `<= 11` lines and `<= 2 KiB` UTF-8, and serves strict CSP headers via Caddy. `redline-web` (SolidJS) renders all paths, messages, and code lines exclusively via escaped JSX text nodes (**zero `innerHTML`**).
+- **Metadata overwrite & 1:1 repo binding:** `redline upload --saved` overwrites `project`, `branch`, `commit`, `repository`, and `pull_request` (including the run ID) from trusted `workflow_run` metadata, and `redline-server` enforces a strict 1:1 `(project_id, repository_slug, installation_id)` binding before posting Check Runs or PR comments.
+- **Uploader isolation:** the upload job runs on a dedicated private runner that no `pull_request` workflow may use ([pilot.md](pilot.md#uploader-runner)). The scan job runs on a GitHub-hosted runner with neither a token nor a route to the server.
+- **Stored-XSS & payload-bomb protection:** `redline-server` enforces a `16 MiB` compressed body cap and streaming `64 MiB` gzip decompression bomb cap, re-clamps all `SourceSnippet`s to `<= 11` lines and `<= 2 KiB` UTF-8, and serves strict CSP headers via Caddy. `redline-web` (SolidJS) renders all paths, messages, and code lines exclusively via escaped JSX text nodes (**zero `innerHTML`**).
+- **Scan identity is a claim:** scanner version, profile hash, and checkout commit come from the same untrusted report. They expose honest mistakes, such as scanning the wrong commit, but do not prove what was scanned.
 - **Inherent split-CI limitation:** Because the fork `pull_request` runner produces the saved JSON report artifact, a malicious fork workflow modification could fabricate or omit findings *for its own PR `head_sha`*, potentially causing its own PR Check Run to appear green. Mitigate by requiring `CODEOWNERS` / human review on `.github/workflows/**` and running a post-merge branch scan on `main`.
 
 ## 4. Web Authentication, CSRF & RBAC
 
-- **Sessions:** `Argon2id` password hashing (`std.crypto.argon2id` with `volatile_zero` memory wipe), 256-bit CSPRNG session tokens stored only as peppered SHA-256 digests, `HttpOnly; Secure; SameSite=Strict` cookies, per-email/IP login rate throttling, and `admin` vs `member` RBAC.
-- **CSRF defense-in-depth:** Every state-changing cookie-authenticated endpoint (`POST`, `PUT`, `PATCH`, `DELETE`) requires **both** a matching `Origin` header (`REDLINE_PUBLIC_ORIGIN`) and a constant-time verified `X-Redline-CSRF` header token.
-- **CI ingest tokens:** Scoped `rlp_...` bearer tokens authenticate only CI ingest (`POST /api/v1/analyses`) and read-only rule sync (`GET /api/v1/projects/{key}/rules`), never admin/settings mutations.
+- **Sessions:** `Argon2id` password hashing (`std.crypto.argon2id` with `volatile_zero` memory wipe), 256-bit CSPRNG session tokens stored only as SHA-256 digests, `HttpOnly; Secure; SameSite=Strict` cookies, per-email/IP login rate throttling, and `admin` vs `member` RBAC.
+- **CSRF defense-in-depth:** Every state-changing cookie-authenticated endpoint (`POST`, `PUT`, `PATCH`, `DELETE`) requires **both** an `Origin` header equal to `REDLINE_PUBLIC_URL` (a missing header is rejected) and a constant-time verified `X-Redline-CSRF` header token.
+- **CI ingest tokens:** Scoped `rlp_...` bearer tokens authenticate only CI ingest (`POST /api/v1/uploads`, `POST /api/v1/scan-failures`) and read-only rule sync (`GET /api/v1/projects/{key}/rules`), never admin/settings mutations.
+- **Database privileges:** `redline-server` connects as `redline_app`, which has no DDL, role, or superuser rights. Only the one-shot `redline-migrate` container holds the owner password.
 
 ## 5. Blood `v0.0.22` Pre-Alpha Residual Risk
 

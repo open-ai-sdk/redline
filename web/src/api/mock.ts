@@ -220,10 +220,45 @@ export class MockRedlineClient implements RedlineApiClient {
         base_branch: 'main',
         head_sha: 'f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3',
         gate_state: 'failed',
-        incomplete_files: 0,
+        incomplete_files: 2,
         new_issues: 1,
         decoration_state: 'posted',
         last_error: null,
+        is_current: true,
+        gate: {
+          state: 'failed',
+          complete: false,
+          incomplete_files: 2,
+          worker_crashes: 0,
+          fail_on_incomplete: false,
+          conditions: [
+            {
+              metric: 'new_vulnerabilities',
+              op: 'gt',
+              threshold_scaled_100: 0,
+              observed_scaled_100: 100,
+              outcome: 'violated',
+              reason: null,
+            },
+            {
+              metric: 'new_coverage',
+              op: 'lt',
+              threshold_scaled_100: 8000,
+              observed_scaled_100: null,
+              outcome: 'omitted',
+              reason: 'coverage_missing',
+            },
+          ],
+        },
+        error_kind: null,
+        scanner_version: '0.1.0',
+        profile_sha256: 'ab'.repeat(32),
+        checkout_sha: 'c'.repeat(40),
+        merge_base_sha: 'd'.repeat(40),
+        identity_state: 'matched',
+        coverage_state: 'unmatched',
+        coverage_scaled_100: null,
+        new_coverage_scaled_100: null,
       },
       {
         analysis_id: 14,
@@ -235,6 +270,39 @@ export class MockRedlineClient implements RedlineApiClient {
         new_issues: 0,
         decoration_state: 'superseded',
         last_error: null,
+        is_current: false,
+        gate: null,
+        error_kind: null,
+        scanner_version: null,
+        profile_sha256: null,
+        checkout_sha: null,
+        merge_base_sha: null,
+        identity_state: 'unreported',
+        coverage_state: 'unknown',
+        coverage_scaled_100: null,
+        new_coverage_scaled_100: null,
+      },
+      {
+        analysis_id: 13,
+        pull_request: 40,
+        base_branch: 'main',
+        head_sha: '99887766554433221100aabbccddeeff99887766',
+        gate_state: 'error',
+        incomplete_files: 0,
+        new_issues: 0,
+        decoration_state: 'posted',
+        last_error: null,
+        is_current: true,
+        gate: null,
+        error_kind: 'artifact_missing',
+        scanner_version: null,
+        profile_sha256: null,
+        checkout_sha: null,
+        merge_base_sha: null,
+        identity_state: 'unreported',
+        coverage_state: 'unknown',
+        coverage_scaled_100: null,
+        new_coverage_scaled_100: null,
       },
     ]
     this.pullsByProject = new Map([
@@ -536,11 +604,23 @@ export class MockRedlineClient implements RedlineApiClient {
         (i.category === 'vulnerability' || i.category === 'bug') &&
         (i.status === 'open' || i.status === 'confirmed'),
     )
-    const nextGate: GateState = activeVulnsOrBugs.length > 0 ? 'failed' : 'passed'
-
-    const pulls = this.pullsByProject.get(projectKey) ?? []
-    if (pulls[0]) {
-      pulls[0].gate_state = nextGate
+    const pull = (this.pullsByProject.get(projectKey) ?? [])[0]
+    const nextGate: GateState =
+      activeVulnsOrBugs.length > 0 ? 'failed' : (pull?.incomplete_files ?? 0) > 0 ? 'partial' : 'passed'
+    if (pull) {
+      pull.gate_state = nextGate
+      if (pull.gate) {
+        const newVulns = activeVulnsOrBugs.filter((i) => i.category === 'vulnerability').length
+        pull.gate = {
+          ...pull.gate,
+          state: nextGate,
+          conditions: pull.gate.conditions.map((c) =>
+            c.metric === 'new_vulnerabilities'
+              ? { ...c, observed_scaled_100: newVulns * 100, outcome: newVulns > 0 ? 'violated' : 'passed' }
+              : c,
+          ),
+        }
+      }
     }
     return {
       issue_id: issueId,

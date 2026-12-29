@@ -5,7 +5,12 @@
 set -eu
 
 ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
-SECRETS_DIR="$ROOT_DIR/deploy/secrets"
+SECRETS_DIR="${REDLINE_SECRETS_DIR:-./secrets}"
+# Compose resolves relative paths from deploy/, so the files must be created there.
+case "$SECRETS_DIR" in
+    /*) ;;
+    *) SECRETS_DIR="$ROOT_DIR/deploy/${SECRETS_DIR#./}" ;;
+esac
 
 mkdir -p "$SECRETS_DIR"
 chmod 700 "$SECRETS_DIR"
@@ -26,6 +31,7 @@ gen_b64() {
 }
 
 gen_hex "$SECRETS_DIR/db_password"
+gen_hex "$SECRETS_DIR/db_app_password"
 gen_hex "$SECRETS_DIR/redline_token"
 gen_b64 "$SECRETS_DIR/admin_password" 18
 

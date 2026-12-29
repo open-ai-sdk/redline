@@ -22,6 +22,13 @@ deploy/secrets/
 *.p12
 *.pfx
 
+# Release inventory and internal CA exported from a running stack
+release.env
+redline-ca.crt
+
+# Pilot snapshots contain findings
+evidence/
+
 # Database dumps & local runtime data
 *.dump
 *.sql.gz

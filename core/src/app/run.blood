@@ -39,6 +39,7 @@ pub fn ScanRunOptions.for_target(target_path: str) -> ScanRunOptions {
 pub struct ScanRunOutput {
     pub report: redline_core.shared.Report
     pub file_responses: Vec<WorkerResponse>
+    pub merge_base_sha: Option<str>
 }
 
 pub struct PreparedSourceFile {
@@ -56,7 +57,6 @@ pub struct PreparedScanWorkspace {
     pub incomplete_files: u64
     pub skipped_files: u64
     pub cov_map: redline_core.domain.CoverageMap
-    pub has_coverage_report: bool
     pub git_snap_opt: Option<redline_core.infra.GitBaseSnapshot>
     pub file_budget_ns: u64
 }
@@ -143,6 +143,13 @@ pub fn collect_workspace_dependencies(
     .Ok((deps, warnings))
 }
 
+/// Names a coverage report in warnings. Reports usually live outside the repository, and an absolute
+/// path is rejected by the upload contract (and would leak the runner's layout).
+priv fn coverage_label(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    parts[parts.len() - 1].clone()
+}
+
 /// Phase A of a scan: validates config & custom TOML rules, walks `opts.target_path`, imports coverage
 /// and hardened git-object `new_code` snapshots, and builds `PreparedSourceFile` DTO requests.
 pub fn prepare_scan_workspace(
@@ -167,20 +174,20 @@ pub fn prepare_scan_workspace(
 
     // 1. Optional coverage import (LCOV, JaCoCo XML, Cobertura XML)
     let cov_map = redline_core.domain.CoverageMap.new()
-    let has_coverage_report = !opts.coverage_paths.is_empty()
     for cov_path in opts.coverage_paths {
+        let label = coverage_label(cov_path)
         match try std.sys.Fs.read_regular_bounded_nofollow(cov_path, redline_core.domain.MAX_COVERAGE_BYTES) {
             .Ok(b) => {
                 match try b.to_str() {
                     .Ok(txt) => {
-                        if redline_core.domain.import_coverage_text(cov_path, txt, mut cov_map) is .Some(w) {
+                        if redline_core.domain.import_coverage_text(label, txt, mut cov_map) is .Some(w) {
                             warnings.push(w)
                         }
                     }
                     .Err(_) => {
                         warnings.push(redline_core.shared.Warning {
                             kind: .MalformedCoverage
-                            path: cov_path.clone()
+                            path: label
                             message: "coverage file contained invalid UTF-8 bytes"
                         })
                     }
@@ -189,7 +196,7 @@ pub fn prepare_scan_workspace(
             .Err(_) => {
                 warnings.push(redline_core.shared.Warning {
                     kind: .MalformedCoverage
-                    path: cov_path.clone()
+                    path: label
                     message: "coverage file unreadable, symlinked, or exceeded 32 MiB cap"
                 })
             }
@@ -268,7 +275,6 @@ pub fn prepare_scan_workspace(
         incomplete_files
         skipped_files
         cov_map
-        has_coverage_report
         git_snap_opt
         file_budget_ns
     })
@@ -285,6 +291,10 @@ pub fn finalize_scan_from_responses(
     extra_incomplete: u64,
     worker_crashes: u64,
 ) -> ScanRunOutput needs { std.sys.Clock } {
+    let merge_base_sha: Option<str> = match prep.git_snap_opt {
+        .Some(snap) => .Some(snap.merge_base_sha.clone())
+        .None => .None
+    }
     let warnings = prep.warnings
     for ew in move extra_warnings { warnings.push(move ew) }
     let incomplete_files = prep.incomplete_files + extra_incomplete
@@ -377,18 +387,18 @@ pub fn finalize_scan_from_responses(
         total_cognitive += resp.metrics.cognitive_complexity.to_u64()
         total_new_lines += file_new_set.len()
 
-        if prep.has_coverage_report {
-            let file_cov_opt = prep.cov_map.lookup_file(resp.rel_path)
-            for cl in resp.coverable_lines {
-                let is_cov = match file_cov_opt {
-                    .Some(m) => m.lookup(cl) ?? false
-                    .None => false
-                }
-                coverable_lines += 1
-                if is_cov { covered_lines += 1 }
-                if file_new_set.contains(cl) {
-                    new_coverable_lines += 1
-                    if is_cov { new_covered_lines += 1 }
+        if !prep.cov_map.files.is_empty() {
+            // Only lines the coverage tool instrumented are coverable. Braces, types, and files the
+            // tool never saw have no measurement, which is different from being uncovered.
+            if prep.cov_map.lookup_file(resp.rel_path) is .Some(file_cov) {
+                for cl in resp.coverable_lines {
+                    let .Some(is_cov) = file_cov.lookup(cl) else { continue }
+                    coverable_lines += 1
+                    if is_cov { covered_lines += 1 }
+                    if file_new_set.contains(cl) {
+                        new_coverable_lines += 1
+                        if is_cov { new_covered_lines += 1 }
+                    }
                 }
             }
         }
@@ -404,6 +414,24 @@ pub fn finalize_scan_from_responses(
             tokens: resp.dup_tokens.clone()
         })
         new_lines_by_file.insert(resp.rel_path.clone(), file_new_set)
+    }
+
+    // Coverage exists only if a report measured at least one line of a scanned file. Without that it
+    // is missing: neither 0% nor 100%.
+    let has_coverage = coverable_lines > 0
+    if !has_coverage && !opts.coverage_paths.is_empty() {
+        let explained = for w in warnings {
+            if w.kind is .MalformedCoverage { break true }
+        } else {
+            false
+        }
+        if !explained {
+            warnings.push(redline_core.shared.Warning {
+                kind: .CoverageUnmatched
+                path: coverage_label(opts.coverage_paths[0])
+                message: "coverage reports measure no line of any scanned file; coverage is reported as missing"
+            })
+        }
     }
 
     // 4. Cross-file symbol index & canonically sorted bounded fixed-point taint propagation (`ADR-0027 T4`)
@@ -458,7 +486,7 @@ pub fn finalize_scan_from_responses(
             total_complexity
             total_cognitive_complexity: total_cognitive
             duplicated_lines: dup_summary.total_duplicated_lines
-            has_coverage_report: prep.has_coverage_report
+            has_coverage_report: has_coverage
             coverable_lines
             covered_lines
             new_lines: total_new_lines
@@ -498,6 +526,7 @@ pub fn finalize_scan_from_responses(
     ScanRunOutput {
         report
         file_responses
+        merge_base_sha
     }
 }
 

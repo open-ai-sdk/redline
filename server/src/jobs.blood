@@ -10,6 +10,77 @@
 ///    `sign_in_throttle`.
 namespace redline_server
 
+@derive(Eq, Show, std.Json)
+pub struct OpsStatusDto {
+    pub last_successful_analysis_epoch: Option<i64>
+    pub last_scan_error_epoch: Option<i64>
+    pub scan_errors_24h: i64
+    pub decorations_pending: i64
+    pub oldest_pending_decoration_age_secs: i64
+    pub decorations_failed: i64
+    pub last_decoration_error: Option<str>
+}
+
+/// Separates the three things an operator must tell apart: scans arriving, scans failing, and
+/// results that arrived but could not be shown on GitHub.
+pub fn load_ops_status_pg(mut conn: pg.Conn) -> Result<OpsStatusDto, str> needs { std.sys.Net, std.sys.Poll } {
+    let no_params: [pg.Param; 0] = []
+    let a = match try conn.query(
+        """
+SELECT MAX(received_epoch) FILTER (WHERE gate_state <> 'error'),
+       MAX(received_epoch) FILTER (WHERE gate_state = 'error'),
+       COUNT(*) FILTER (WHERE gate_state = 'error' AND received_epoch > EXTRACT(EPOCH FROM now())::bigint - 86400)
+FROM analyses
+""",
+        no_params, 0, .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("ops status query failed: $e")
+    }
+    // Only the current head of a PR can still need attention; failures of older heads are history.
+    let d = match try conn.query(
+        """
+SELECT COUNT(*) FILTER (WHERE d.state = 'pending'),
+       COALESCE(EXTRACT(EPOCH FROM now() - MIN(d.queued_at) FILTER (WHERE d.state = 'pending'))::bigint, 0),
+       COUNT(*) FILTER (WHERE d.state = 'failed'),
+       (ARRAY_AGG(d.last_error ORDER BY d.queued_at DESC) FILTER (WHERE d.last_error IS NOT NULL AND d.state IN ('pending', 'failed')))[1]
+FROM github_decorations d JOIN branches b ON b.latest_analysis_id = d.analysis_id
+""",
+        no_params, 0, .None,
+    ) {
+        .Ok(q) => q
+        .Err(e) => return .Err("ops status query failed: $e")
+    }
+    .Ok(OpsStatusDto {
+        last_successful_analysis_epoch: cell_i64(a, 0, 0)
+        last_scan_error_epoch: cell_i64(a, 0, 1)
+        scan_errors_24h: cell_i64(a, 0, 2) ?? 0
+        decorations_pending: cell_i64(d, 0, 0) ?? 0
+        oldest_pending_decoration_age_secs: cell_i64(d, 0, 1) ?? 0
+        decorations_failed: cell_i64(d, 0, 2) ?? 0
+        last_decoration_error: cell_str(d, 0, 3)
+    })
+}
+
+/// Requeues decorations that gave up (GitHub outage) or were never attempted because the GitHub App
+/// was not configured, limited to the current head of each PR.
+pub fn requeue_failed_decorations_pg(mut conn: pg.Conn) -> Result<i64, str> needs { std.sys.Net, std.sys.Poll } {
+    let no_params: [pg.Param; 0] = []
+    match try conn.exec(
+        """
+UPDATE github_decorations d
+SET state = 'pending', attempts = 0, next_at_epoch = 0, revision = d.revision + 1, queued_at = now()
+FROM branches b
+WHERE b.latest_analysis_id = d.analysis_id
+  AND d.state IN ('failed', 'not_posted') AND d.repository <> '' AND d.head_sha <> ''
+""",
+        no_params, 0, .None,
+    ) {
+        .Ok(n) => .Ok(n)
+        .Err(e) => .Err("requeue failed: $e")
+    }
+}
+
 pub const MAX_DECORATION_ATTEMPTS: i64 = 8
 pub const PR_RETENTION_SECS: i64 = 2_592_000
 
@@ -26,19 +97,29 @@ pub fn compute_decoration_retry_delay_secs(attempts: i64) -> i64 {
     std.num.min<i64>(delay, 3600)
 }
 
+pub const DECORATION_WORKER_LOCK_KEY: str = "2612240401"
+
 /// Processes up to `batch_limit` due `pending` GitHub decorations with `superseded` fencing.
+/// A session advisory lock allows one worker per database, so overlapping server instances cannot
+/// create duplicate checks or comments. Closing `conn` releases it.
 pub fn run_decoration_retry_job_pg(
     mut conn: pg.Conn,
     cfg: ServerConfig,
     mut token_cache: InstallationTokenCache,
     now_epoch: i64,
     batch_limit: u64,
-) -> u64 needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> u64 needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    let no_params: [pg.Param; 0] = []
+    let locked = match try conn.query("SELECT pg_try_advisory_lock($DECORATION_WORKER_LOCK_KEY)", no_params, 0, .None) {
+        .Ok(q) => cell_bool(q, 0, 0)
+        .Err(_) => false
+    }
+    if !locked { return 0 }
     let lim = if batch_limit == 0 { 10 } else { batch_limit }
     let p: [pg.Param; 2] = [pg.Param.text("$now_epoch"), pg.Param.text("$lim")]
     let .Ok(qr) = try conn.query(
         """
-SELECT analysis_id, attempts
+SELECT analysis_id, attempts, revision
 FROM github_decorations
 WHERE state = 'pending' AND next_at_epoch <= $1::bigint
 ORDER BY next_at_epoch ASC, analysis_id ASC
@@ -55,6 +136,9 @@ LIMIT $2::bigint
     for r in 0..qr.rows.len() {
         let aid = cell_i64(qr, r, 0) ?? 0
         let prev_attempts = cell_i64(qr, r, 1) ?? 0
+        // Failure updates apply only to the request that was attempted; triage or a re-run may have
+        // queued a newer one meanwhile, with its own retry budget.
+        let revision = cell_i64(qr, r, 2) ?? 0
         if aid <= 0 { continue }
         processed += 1
 
@@ -62,17 +146,19 @@ LIMIT $2::bigint
             .Ok(_) => {}
             .Err(err_msg) => {
                 let next_attempts = prev_attempts + 1
+                std.sys.Stdio.eprintln("redline-server event=decoration_failed analysis=$aid attempt=$next_attempts/$MAX_DECORATION_ATTEMPTS error=\"$err_msg\"")
                 if next_attempts >= MAX_DECORATION_ATTEMPTS {
-                    let fp: [pg.Param; 3] = [
+                    let fp: [pg.Param; 4] = [
                         pg.Param.text("$next_attempts"),
                         pg.Param.text(err_msg),
                         pg.Param.text("$aid"),
+                        pg.Param.text("$revision"),
                     ]
                     let _ = (try conn.exec(
                         """
 UPDATE github_decorations
 SET state = 'failed', attempts = $1::integer, last_error = $2
-WHERE analysis_id = $3::bigint AND state = 'pending'
+WHERE analysis_id = $3::bigint AND state = 'pending' AND revision = $4::bigint
 """,
                         fp,
                         0,
@@ -81,17 +167,18 @@ WHERE analysis_id = $3::bigint AND state = 'pending'
                 } else {
                     let wait = compute_decoration_retry_delay_secs(next_attempts)
                     let next_at = now_epoch + wait
-                    let rp: [pg.Param; 4] = [
+                    let rp: [pg.Param; 5] = [
                         pg.Param.text("$next_attempts"),
                         pg.Param.text("$next_at"),
                         pg.Param.text(err_msg),
                         pg.Param.text("$aid"),
+                        pg.Param.text("$revision"),
                     ]
                     let _ = (try conn.exec(
                         """
 UPDATE github_decorations
 SET attempts = $1::integer, next_at_epoch = $2::bigint, last_error = $3
-WHERE analysis_id = $4::bigint AND state = 'pending'
+WHERE analysis_id = $4::bigint AND state = 'pending' AND revision = $5::bigint
 """,
                         rp,
                         0,
@@ -187,7 +274,7 @@ pub fn run_all_maintenance_jobs_pg(
     cfg: ServerConfig,
     mut token_cache: InstallationTokenCache,
     now_epoch: i64,
-) -> MaintenanceStats needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> MaintenanceStats needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     let dec_n = run_decoration_retry_job_pg(mut conn, cfg, mut token_cache, now_epoch, 10)
     let pr_n = run_pr_retention_purge_pg(mut conn, now_epoch)
     let sess_n = run_session_and_throttle_cleanup_pg(mut conn, now_epoch)

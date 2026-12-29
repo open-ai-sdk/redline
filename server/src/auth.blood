@@ -152,12 +152,13 @@ pub fn extract_cookie_value(cookie_header: Option<str>, target_name: str) -> Opt
     .None
 }
 
-/// Enforces CSRF protection (`X-Redline-CSRF` constant-time match + `Origin` verification when
-/// `Origin` header is present) on every state-changing browser-session request (`POST`/`PUT`/`PATCH`/`DELETE`).
+/// Enforces CSRF protection on every state-changing browser-session request (`POST`/`PUT`/`PATCH`/
+/// `DELETE`): a constant-time `X-Redline-CSRF` match AND an `Origin` header equal to the configured
+/// public origin. Browsers send `Origin` on all of these methods, so a missing header is rejected.
 pub fn verify_csrf_and_origin(
     req: http.Request,
     principal: AuthPrincipal,
-    expected_public_base_url: str,
+    public_origin: str,
 ) -> Result<(), str> {
     if !(principal.kind is .BrowserSession) {
         // Bearer API tokens are immune to ambient browser cookie CSRF.
@@ -169,27 +170,12 @@ pub fn verify_csrf_and_origin(
     if sent_csrf.is_empty() || !std.crypto.ct_eq(sent_csrf, principal.csrf_token) {
         return .Err("invalid X-Redline-CSRF token")
     }
-    if req.header("origin") is .Some(origin_val) {
-        let clean_orig = redline_core.shared.to_ascii_lowercase_str(origin_val.trim())
-        let clean_exp = redline_core.shared.to_ascii_lowercase_str(expected_public_base_url.trim())
-        // Compare `<scheme>://<authority>` prefix
-        let exp_origin: str = if clean_exp.starts_with("https://") || clean_exp.starts_with("http://") {
-            let scheme_end: u64 = if clean_exp.starts_with("https://") { 8 } else { 7 }
-            let rest_v: view str = clean_exp[scheme_end..clean_exp.len()]
-            let rest = rest_v.to_owned()
-            match try rest.find("/") {
-                .Ok(sl) => {
-                    let ov: view str = clean_exp[0..scheme_end + sl]
-                    ov.to_owned()
-                }
-                .Err(_) => clean_exp
-            }
-        } else {
-            clean_exp
-        }
-        if !exp_origin.is_empty() && clean_orig != exp_origin {
-            return .Err("Origin header '$clean_orig' does not match '$exp_origin'")
-        }
+    let .Some(origin_val) = req.header("origin") else {
+        return .Err("missing required Origin header")
+    }
+    let sent_origin = redline_core.shared.to_ascii_lowercase_str(origin_val.trim())
+    if sent_origin != public_origin {
+        return .Err("Origin header '$sent_origin' does not match '$public_origin'")
     }
     .Ok(())
 }
@@ -206,12 +192,13 @@ pub fn compute_throttle_backoff_secs(failures: i64) -> i64 {
 }
 
 /// Bootstraps the initial `admin` user after migrations ONLY when zero users exist in `users`
-/// and `bootstrap_admin_password` is configured.
+/// and a bootstrap password is configured.
 pub fn maybe_bootstrap_admin(
     mut conn: pg.Conn,
-    cfg: ServerConfig,
+    admin_username: str,
+    admin_password: Option<str>,
 ) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    let .Some(admin_pw) = cfg.bootstrap_admin_password else {
+    let .Some(admin_pw) = admin_password else {
         return .Ok(())
     }
     let empty_p: [pg.Param; 0] = []
@@ -229,7 +216,7 @@ pub fn maybe_bootstrap_admin(
     }
     let pw_hash = hash_password_argon2id(admin_pw, salt.view_of())?
     let params: [pg.Param; 3] = [
-        pg.Param.text(cfg.bootstrap_admin_username),
+        pg.Param.text(admin_username),
         pg.Param.text("Administrator"),
         pg.Param.text(pw_hash),
     ]

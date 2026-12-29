@@ -1,7 +1,10 @@
-/// `redline-server` entry point (`serve` & `advisories import <FILE.zip>`).
-/// - `serve`: applies SQL migrations under `pg_advisory_lock`, bootstraps initial admin if zero
-///   users exist, serves `RedlineApiApp`, runs periodic background jobs (decoration retry, 30-day
-///   PR purge, session/throttle cleanup), and drains cleanly on `SIGINT` / `SIGTERM`.
+/// `redline-server` entry point (`migrate`, `serve`, `decorations retry`, `advisories import`).
+/// - `migrate`: applies SQL migrations under `pg_advisory_lock` with the schema-owner role and
+///   bootstraps the initial admin if zero users exist. This is the only command that runs DDL.
+/// - `serve`: serves `RedlineApiApp` with the unprivileged runtime role, runs periodic background
+///   jobs (decoration retry, 30-day PR purge, session/throttle cleanup), and drains cleanly on
+///   `SIGINT` / `SIGTERM`. `/readyz` stays 503 until the schema matches this binary.
+/// - `decorations retry`: requeues failed GitHub decorations for the current head of each PR.
 /// - `advisories import <FILE.zip>`: validates OSV `.zip` archive safely (zip-slip ban, entry/size/ratio
 ///   caps) and upserts advisories into PostgreSQL when `DATABASE_URL` is configured.
 namespace redline_server
@@ -11,7 +14,9 @@ pub fn server_usage() -> str {
 redline-server — self-hosted Redline API & GitHub App bot server
 
 Usage:
+  redline-server migrate
   redline-server serve [--port PORT]
+  redline-server decorations retry
   redline-server advisories import <FILE.zip>
   redline-server --version
   redline-server --help
@@ -46,28 +51,14 @@ priv fn run_serve(cli_port: u16) -> u8
         }
     }
 
-    if !cfg.database_url.is_empty() {
-        match open_pg_conn(cfg.database_url) {
-            .Ok(conn) => {
-                if run_migrations(mut conn, cfg.migrations_dir) is .Err(m) {
-                    conn.close()
-                    std.sys.Stdio.eprintln("redline-server migration error: $m")
-                    return 2
-                }
-                if maybe_bootstrap_admin(mut conn, cfg) is .Err(m) {
-                    conn.close()
-                    std.sys.Stdio.eprintln("redline-server bootstrap admin error: $m")
-                    return 2
-                }
-                conn.close()
-            }
-            .Err(m) => {
-                std.sys.Stdio.eprintln("redline-server warning: DB unavailable at startup ($m); /readyz will report 503")
-            }
+    let schema = match load_migration_files(cfg.migrations_dir) {
+        .Ok(files) => expected_schema(files.view_of())
+        .Err(m) => {
+            std.sys.Stdio.eprintln("redline-server config error: $m")
+            return 2
         }
     }
-
-    let db_url_opt: Option<str> = if cfg.database_url.is_empty() { .None } else { .Some(cfg.database_url.clone()) }
+    let db_url = cfg.database_url.clone()
     let port = cfg.listen_port
     let job_cfg = cfg.clone()
     let token_cache = InstallationTokenCache.new(128)
@@ -75,7 +66,7 @@ priv fn run_serve(cli_port: u16) -> u8
 
     let res: Option<()> = try {
         provide {
-            ReadinessProbe.PostgresLive(move db_url_opt),
+            ReadinessProbe.PostgresLive(move db_url, move schema),
             WallClock.Live,
             RedlineApiApp(move cfg),
         } {
@@ -93,7 +84,7 @@ priv fn run_serve(cli_port: u16) -> u8
             }
             http.serve_on_signals(listener, signals, opts, { _ =>
                 let now_epoch = std.sys.Clock.wall().ns / 1_000_000_000
-                if !job_cfg.database_url.is_empty() && now_epoch - last_maint_epoch >= 15 {
+                if now_epoch - last_maint_epoch >= 15 {
                     last_maint_epoch = now_epoch
                     if open_pg_conn(job_cfg.database_url) is .Ok(jconn) {
                         provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
@@ -107,6 +98,75 @@ priv fn run_serve(cli_port: u16) -> u8
         }
     }
     if res.is_some() { 0 } else { 2 }
+}
+
+priv fn run_migrate() -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
+    } {
+    match migrate_and_bootstrap() {
+        .Ok(n) => {
+            std.sys.Stdio.eprintln("redline-server: applied $n migration(s); schema is current")
+            0
+        }
+        .Err(m) => {
+            std.sys.Stdio.eprintln("redline-server migrate error: $m")
+            2
+        }
+    }
+}
+
+priv fn migrate_and_bootstrap() -> Result<u64, str>
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    } {
+    let db_url = require_database_url()?
+    let (admin_user, admin_pw) = load_bootstrap_admin()?
+    let conn = open_pg_conn(db_url)?
+    let applied = run_migrations(mut conn, resolve_migrations_dir())
+    let booted: Result<(), str> = if applied.is_ok() {
+        maybe_bootstrap_admin(mut conn, admin_user, admin_pw)
+    } else {
+        .Ok(())
+    }
+    conn.close()
+    booted?
+    applied
+}
+
+priv fn run_decorations_retry() -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
+    } {
+    let db_url = match require_database_url() {
+        .Ok(u) => u
+        .Err(m) => {
+            std.sys.Stdio.eprintln("redline-server: $m")
+            return 2
+        }
+    }
+    let conn = match open_pg_conn(db_url) {
+        .Ok(c) => c
+        .Err(m) => {
+            std.sys.Stdio.eprintln("redline-server: $m")
+            return 2
+        }
+    }
+    let res = requeue_failed_decorations_pg(mut conn)
+    conn.close()
+    match res {
+        .Ok(n) => {
+            let _ = std.sys.Stdio.write_out("requeued $n GitHub decoration(s)\n") ?? ()
+            0
+        }
+        .Err(m) => {
+            std.sys.Stdio.eprintln("redline-server: $m")
+            2
+        }
+    }
 }
 
 priv fn run_advisories_import(zip_path: str) -> u8
@@ -130,25 +190,20 @@ priv fn run_advisories_import(zip_path: str) -> u8
         }
     }
 
-    if resolve_database_url() is .Some(db_url) && !db_url.is_empty() {
-        let cfg = match load_server_config(0) {
-            .Ok(c) => c
-            .Err(m) => {
-                std.sys.Stdio.eprintln("redline-server: $m")
-                return 2
-            }
+    let db_url_opt = match resolve_database_url() {
+        .Ok(u) => u
+        .Err(m) => {
+            std.sys.Stdio.eprintln("redline-server: $m")
+            return 2
         }
+    }
+    if db_url_opt is .Some(db_url) {
         let conn = match open_pg_conn(db_url) {
             .Ok(c) => c
             .Err(m) => {
                 std.sys.Stdio.eprintln("redline-server: $m")
                 return 2
             }
-        }
-        if run_migrations(mut conn, cfg.migrations_dir) is .Err(m) {
-            conn.close()
-            std.sys.Stdio.eprintln("redline-server: $m")
-            return 2
         }
         let res = store_advisories_pg(mut conn, zip_path, parsed.view_of())
         conn.close()
@@ -182,6 +237,12 @@ pub fn main() -> u8
     if args[0] == "--version" || args[0] == "-V" || args[0] == "version" {
         let _ = std.sys.Stdio.write_out("${redline_core.version_banner()}\n") ?? ()
         return 0
+    }
+    if args[0] == "migrate" && args.len() == 1 {
+        return run_migrate()
+    }
+    if args[0] == "decorations" && args.len() == 2 && args[1] == "retry" {
+        return run_decorations_retry()
     }
     if args[0] == "serve" {
         return run_serve(parse_cli_port(args.view_of()))

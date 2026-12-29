@@ -5,9 +5,11 @@ ARG BLOOD_VERSION=0.0.22
 ARG BLOOD_SHA256_X86_64=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
 ARG BLOOD_SHA256_ARM64=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
 
+# Blood 0.0.22 needs Clang 16+; bookworm's default `clang` is 14.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates clang curl git tar && \
+    ca-certificates clang-16 lld-16 curl git libc6-dev tar && \
     rm -rf /var/lib/apt/lists/*
+ENV BLOOD_CC=/usr/bin/clang-16
 
 RUN set -eux; \
     arch="$(uname -m)"; \
@@ -40,7 +42,14 @@ RUN blood pkg fetch && \
     mkdir -p /out && \
     blood build redline_server.main -o /out/redline-server
 
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+FROM builder AS cli-builder
+RUN blood build redline_cli.main -o /out/redline
+
+# `docker build --target cli --output DIR` exports the CLI built by the same pinned toolchain.
+FROM scratch AS cli
+COPY --from=cli-builder /out/redline /redline
+
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS server
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin redline

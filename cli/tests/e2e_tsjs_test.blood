@@ -309,7 +309,7 @@ pattern = "bannedHelper($$X)"
     assert save_res.code == 0
 
     http.ClientStubCtrl.clear_requests()
-    http.ClientStubCtrl.on_post("/api/v1/uploads", 201, "{\"status\":\"accepted\"}")
+    http.ClientStubCtrl.on_post("/api/v1/uploads", 201, "{\"analysis_id\":7,\"project\":\"payments\",\"branch\":\"pr:42\",\"commit\":\"1234567890abcdef\",\"gate_state\":\"passed\",\"deduplicated\":false,\"decoration_state\":\"pending\"}")
 
     let head_sha_40 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
     let up_args: [str; 20] = [
@@ -348,6 +348,38 @@ pattern = "bannedHelper($$X)"
     assert pr.base == "main"
     assert pr.head_sha == .Some(head_sha_40)
     assert pr.repository == .Some("acmeorg/payments")
+    assert (verified.scan_identity ?? fail std.NotFound {}).profile_sha256.len() == 64
+
+    // The exit code follows the server verdict, which knows about triage and server policy.
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/api/v1/uploads", 201, "{\"analysis_id\":7,\"project\":\"payments\",\"branch\":\"pr:42\",\"commit\":\"1234567890abcdef\",\"gate_state\":\"failed\",\"deduplicated\":true,\"decoration_state\":null}")
+    let server_failed = execute_upload_command_with_client(up_args)
+    assert server_failed.code == redline_core.domain.EXIT_GATE_FAILED
+    assert server_failed.stdout.contains("already recorded")
+
+    // `report-failure` sends only trusted routing data and refuses to send without a head or run ID.
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on_post("/api/v1/scan-failures", 201, "{\"recorded\":true}")
+    let fail_args: [str; 20] = [
+        "--kind", "artifact_missing",
+        "--url", "https://redline.example.test",
+        "--token", "rl_tok_trusted_ci",
+        "--project", "payments",
+        "--repository", "AcmeOrg/Payments",
+        "--pull-request", "42",
+        "--pull-request-base", "main",
+        "--pull-request-head-sha", "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
+        "--run-id", "991",
+        "--run-attempt", "2",
+    ]
+    assert execute_report_failure_command_with_client(fail_args).code == redline_core.domain.EXIT_OK
+    assert http.ClientStubCtrl.request_count() == 1
+    assert execute_report_failure_command_with_client(fail_args[0..16]).code == redline_core.domain.EXIT_ERROR
+    let bad_kind: Vec<str> = []
+    for a in fail_args { bad_kind.push(if a == "artifact_missing" { "looks_fine" } else { a.clone() }) }
+    assert execute_report_failure_command_with_client(bad_kind.view_of()).code == redline_core.domain.EXIT_ERROR
+    assert http.ClientStubCtrl.request_count() == 1
 
     // Unknown JSON field inside `--saved` gzip MUST be rejected (`deny_unknown_fields`, exit 2)
     let evil_json = std.text.from_utf8(sent_json)?.replace(

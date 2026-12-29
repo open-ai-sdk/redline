@@ -1,0 +1,1091 @@
+/// Live PostgreSQL 17 suite (`server/tests/live_pg_test.blood`), run by `scripts/test-live-db.sh`.
+///
+/// Needs two roles on one disposable database whose name ends in `_test`:
+/// - `REDLINE_TEST_OWNER_DATABASE_URL`: schema owner, used to reset, migrate, and bootstrap.
+/// - `REDLINE_TEST_DATABASE_URL`: unprivileged runtime role, used for every server operation.
+///
+/// Without them the suite is skipped so DB-free runs stay available. `REDLINE_REQUIRE_LIVE_DB=1`
+/// turns that skip into a failure, and `live-suite: completed` proves that the suite executed.
+namespace redline_server
+
+pub layer FixedWallClock(epoch_secs: i64): WallClock {
+    fn unix_epoch_secs() -> i64 { epoch_secs }
+}
+
+priv fn make_sample_upload_payload(
+    project: str,
+    branch: str,
+    commit: str,
+    repo_opt: Option<str>,
+    pr_opt: Option<redline_core.shared.UploadPullRequest>,
+    bad_path_override: Option<str>,
+) -> redline_core.shared.UploadPayload {
+    let fpath: str = match bad_path_override {
+        .Some(p) => p.clone()
+        .None => "src/auth.ts"
+    }
+    let snip = redline_core.shared.SourceSnippet.from_source("export const x = eval(req.query.code);\n", 1, 18, 1, 38)
+    let fp = redline_core.shared.compute_fingerprint(redline_core.shared.FingerprintInput {
+        rule_id: "js/no-eval"
+        root_relative_path: "src/auth.ts"
+        raw_flagged_text: "export const x = eval(req.query.code);"
+        taint_sink_anchor: ""
+        occurrence_index: 0
+    })
+    let iss = redline_core.shared.Issue {
+        rule_id: "js/no-eval"
+        severity: .Blocker
+        category: .Vulnerability
+        status: .Open
+        message: "Avoid eval()"
+        path: fpath
+        line: 1
+        col: 18
+        end_line: 1
+        end_col: 38
+        effort_minutes: 20
+        is_new: true
+        fingerprint: fp
+        snippet: snip.clone()
+        taint_steps: [redline_core.shared.TaintStep {
+            file_path: "src/auth.ts"
+            line: 1
+            col: 23
+            end_line: 1
+            end_col: 37
+            kind: "source"
+            message: "HTTP request input"
+            snippet: snip
+        }]
+    }
+    redline_core.shared.UploadPayload {
+        project: project.clone()
+        branch: branch.clone()
+        commit: commit.clone()
+        version: .None
+        repository: match repo_opt {
+            .Some(r) => .Some(r.clone())
+            .None => .None
+        }
+        pull_request: pr_opt.clone()
+        dependencies_recorded: true
+        scan_identity: .None
+        report: redline_core.shared.Report {
+            schema_version: 1
+            redline_version: redline_core.REDLINE_VERSION
+            files_scanned: 1
+            incomplete_files: 0
+            skipped_files: 0
+            worker_crashes: 0
+            issues: [iss]
+            warnings: []
+            metrics: [
+                redline_core.shared.MetricValue { metric: .Files, value_scaled_100: 100 },
+                redline_core.shared.MetricValue { metric: .Issues, value_scaled_100: 100 },
+                redline_core.shared.MetricValue { metric: .Bugs, value_scaled_100: 0 },
+                redline_core.shared.MetricValue { metric: .Vulnerabilities, value_scaled_100: 100 },
+                redline_core.shared.MetricValue { metric: .CodeSmells, value_scaled_100: 0 },
+                redline_core.shared.MetricValue { metric: .NewLines, value_scaled_100: 100 },
+                redline_core.shared.MetricValue { metric: .NewIssues, value_scaled_100: 100 },
+                redline_core.shared.MetricValue { metric: .NewBugs, value_scaled_100: 0 },
+                redline_core.shared.MetricValue { metric: .NewVulnerabilities, value_scaled_100: 100 },
+                redline_core.shared.MetricValue { metric: .NewCodeSmells, value_scaled_100: 0 },
+            ]
+            dependencies: [
+                redline_core.shared.Dependency {
+                    ecosystem: "npm"
+                    name: "lodash"
+                    version: "4.17.15"
+                    purl: "pkg:npm/lodash@4.17.15"
+                    direct: true
+                    license: "MIT"
+                    lockfile_path: "package-lock.json"
+                },
+                redline_core.shared.Dependency {
+                    ecosystem: "npm"
+                    name: "custom-git-dep"
+                    version: "git+https://example.invalid/repo#abc"
+                    purl: "pkg:npm/custom-git-dep@0.0.0"
+                    direct: true
+                    license: "MIT"
+                    lockfile_path: "package-lock.json"
+                },
+            ]
+            gate: redline_core.shared.GateVerdict {
+                state: .Failed
+                failed_conditions: [redline_core.shared.Condition {
+                    metric: .NewVulnerabilities
+                    op: .Gt
+                    threshold_scaled_100: 0
+                }]
+            }
+        }
+    }
+}
+
+priv fn query_decoration_state_once(db_url: str, analysis_id: i64) -> str needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} {
+    let conn = match open_pg_conn(db_url) {
+        .Ok(c) => c
+        .Err(_) => return ""
+    }
+    let bp_chk: [pg.Param; 1] = [pg.Param.text("$analysis_id")]
+    let st: str = match try conn.query("SELECT state FROM github_decorations WHERE analysis_id = $1::bigint", bp_chk, 0, .None) {
+        .Ok(st_qr) => cell_str(st_qr, 0, 0) ?? ""
+        .Err(_) => ""
+    }
+    conn.close()
+    st
+}
+
+const ORIGIN: str = "https://redline.example.test"
+
+priv fn live_config(db_url: str) -> ServerConfig {
+    ServerConfig {
+        listen_port: 9000
+        database_url: db_url.clone()
+        public_base_url: ORIGIN
+        cookie_secure_tls: true
+        shared_api_token: .None
+        github_app_id: .Some("123456")
+        github_app_private_key_pem: .Some(test_rsa_2048_pem())
+        github_api_url: "https://api.github.com"
+        osv_sync_hosts_allowlist: []
+        migrations_dir: "server/migrations"
+    }
+}
+
+/// The suite drops every table, so it refuses any database not named `*_test`.
+priv fn is_disposable_db_url(db_url: str) -> bool {
+    let no_query = db_url.split("?")[0].clone()
+    no_query.ends_with("_test")
+}
+
+/// `true` when `sql` is rejected for the connection's role.
+priv fn is_denied(mut conn: pg.Conn, sql: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    (try conn.simple_query(sql)).is_err()
+}
+
+priv fn run_live_pg_server_suite(db_url: str, owner_url: str) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
+    http.Client, http.ClientStubCtrl,
+} fails { std.NotFound, std.Malformed, std.json.Bad } {
+    let mig_dir: str = if std.sys.Fs.exists("server/migrations") ?? false {
+        "server/migrations"
+    } else {
+        "migrations"
+    }
+    let cfg = live_config(db_url)
+    let member_salt: [u8; 16] = [0x11; 16]
+    let member_hash = match hash_password_argon2id("member-horse-battery-staple", member_salt) {
+        .Ok(h) => h
+        .Err(_) => fail std.NotFound {}
+    }
+
+    let schema = match load_migration_files(mig_dir) {
+        .Ok(files) => expected_schema(files.view_of())
+        .Err(_) => fail std.NotFound {}
+    }
+    let conn = match open_pg_conn(owner_url) {
+        .Ok(c) => c
+        .Err(_) => fail std.NotFound {}
+    }
+
+    // Reset schema cleanly for isolated repeatable integration test runs (no `fail`/`?` before `conn.close()`).
+    // `schema_migrations` is only emptied: deploy/db/apply-roles.sh created it with runtime-role limits.
+    let _ = (try conn.simple_query(
+        "DROP TABLE IF EXISTS github_decorations, github_repo_bindings, advisory_sync, advisories, dependency_reviews, sign_in_throttle, sessions, users, issue_events, api_tokens, quality_gates, custom_rules, rule_profiles, dependencies, metrics, taint_steps, issues, analyses, branches, projects CASCADE; DELETE FROM schema_migrations",
+    )).is_ok()
+    let state_before = schema_state_pg(mut conn, schema)
+    let applied1: u64 = match run_migrations(mut conn, mig_dir) {
+        .Ok(n) => n
+        .Err(_) => 999
+    }
+    // Re-running migrations verifies checksums and applies 0 new files
+    let applied2: u64 = match run_migrations(mut conn, mig_dir) {
+        .Ok(n) => n
+        .Err(_) => 999
+    }
+    let boot_ok = maybe_bootstrap_admin(mut conn, "admin", .Some("admin-horse-battery-staple")).is_ok()
+
+    // Also seed a `member` user + an OSV advisory for `lodash < 4.17.21`
+    let mp: [pg.Param; 2] = [pg.Param.text("alice"), pg.Param.text(member_hash)]
+    let _ = (try conn.exec(
+        "INSERT INTO users (username, display_name, role, password_hash) VALUES ($1, 'Alice Member', 'member', $2)",
+        mp, 0, .None,
+    )).is_ok()
+
+    let adv_items: [ParsedAdvisory; 1] = [ParsedAdvisory {
+        id: "GHSA-lodash-test"
+        ecosystem: "npm"
+        package_name: "lodash"
+        severity: "critical"
+        summary: "Prototype pollution in lodash"
+        introduced_version: "0"
+        fixed_version: "4.17.21"
+        raw_json: "{\"id\":\"GHSA-lodash-test\"}"
+    }]
+    let seed_adv_ok = store_advisories_pg(mut conn, "test-seed", adv_items).is_ok()
+
+    // The runtime role reads the schema state but holds no administrative or DDL privilege.
+    let app = match open_pg_conn(db_url) {
+        .Ok(c) => c
+        .Err(_) => {
+            conn.close()
+            fail std.NotFound {}
+        }
+    }
+    let state_after = schema_state_pg(mut app, schema)
+    let no_params: [pg.Param; 0] = []
+    let role_is_plain = match try app.query(
+        "SELECT NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls) FROM pg_roles WHERE rolname = current_user",
+        no_params, 0, .None,
+    ) {
+        .Ok(q) => cell_bool(q, 0, 0)
+        .Err(_) => false
+    }
+    let all_denied = is_denied(mut app, "CREATE TABLE runtime_ddl (x int)")
+        && is_denied(mut app, "CREATE ROLE runtime_made_role")
+        && is_denied(mut app, "DROP TABLE issues")
+        && is_denied(mut app, "UPDATE schema_migrations SET checksum_hex = 'x'")
+    // A schema this binary does not know is refused instead of served.
+    let _ = (try conn.simple_query("INSERT INTO schema_migrations (version, checksum_hex) VALUES ('9999_future.sql', 'x')")).is_ok()
+    let state_foreign = schema_state_pg(mut app, schema)
+    let _ = (try conn.simple_query("DELETE FROM schema_migrations WHERE version = '9999_future.sql'")).is_ok()
+    app.close()
+    conn.close()
+
+    assert state_before == .SchemaPending
+    assert state_after == .Ready
+    assert state_foreign == .SchemaMismatch
+    assert role_is_plain
+    assert all_denied
+    assert applied1 == 4
+    assert applied2 == 0
+    assert boot_ok
+    assert seed_adv_ok
+
+    let t0_epoch: i64 = 1_750_000_000
+    provide {
+        ReadinessProbe.PostgresLive(db_url.clone(), schema.clone()),
+        FixedWallClock(t0_epoch),
+        RedlineApiApp(cfg),
+    } {
+        // 1. Unauthenticated read MUST return 401
+        let unauth_get = http.call_req(http.TestReq.get("/api/v1/projects"))
+        assert unauth_get.status == 401
+
+        // 2. Unauthenticated 50 MB-equivalent gzip bomb on `POST /api/v1/uploads` MUST fail 401 BEFORE gunzip!
+        let huge_zeros = Vec.filled<u8>(262_144, 0)
+        let gz_bomb = std.compress.gzip.compress(huge_zeros.view_of())
+        let unauth_bomb = http.call_req(
+            http.TestReq.post("/api/v1/uploads")
+                .header("Content-Encoding", "gzip")
+                .body_bytes(gz_bomb.view_of()),
+        )
+        assert unauth_bomb.status == 401
+
+        // 3. Sign-in throttle: 5 bad attempts -> 401, 6th attempt -> 429!
+        for _ in 0..5u64 {
+            let bad_login = http.call_req(
+                http.TestReq.post("/api/v1/auth/login")
+                    .json(LoginRequestDto { username: "throttled_user", password: "wrong-password-123" }),
+            )
+            assert bad_login.status == 401
+        }
+        let throttled_res = http.call_req(
+            http.TestReq.post("/api/v1/auth/login")
+                .json(LoginRequestDto { username: "throttled_user", password: "wrong-password-123" }),
+        )
+        assert throttled_res.status == 429
+
+        // 4. Admin login returns `__Host-redline_session; ... HttpOnly; Secure; SameSite=Strict` + CSRF token
+        let admin_login = http.call_req(
+            http.TestReq.post("/api/v1/auth/login")
+                .json(LoginRequestDto { username: "admin", password: "admin-horse-battery-staple" }),
+        )
+        assert admin_login.status == 200
+        let admin_me = admin_login.json<SessionMeDto>()?
+        assert admin_me.role == "admin"
+        let set_cookie_hdr: str = match admin_login.header("set-cookie") {
+            .Some(v) => v.to_owned()
+            .None => ""
+        }
+        assert set_cookie_hdr.contains("__Host-redline_session=")
+        assert set_cookie_hdr.contains("SameSite=Strict")
+        assert set_cookie_hdr.contains("HttpOnly")
+        let admin_cookie = (set_cookie_hdr.split(";"))[0]
+
+        // 5. Browser session POST without `X-Redline-CSRF` header MUST return 403!
+        let no_csrf_post = http.call_req(
+            http.TestReq.post("/api/v1/projects")
+                .header("Cookie", admin_cookie)
+                .json(CreateProjectRequestDto { key: "payments", name: "Payments", main_branch: .Some("main") }),
+        )
+        assert no_csrf_post.status == 403
+
+        // A valid CSRF token with an absent or foreign `Origin` MUST return 403 too.
+        let no_origin_post = http.call_req(
+            http.TestReq.post("/api/v1/projects")
+                .header("Cookie", admin_cookie)
+                .header("X-Redline-CSRF", admin_me.csrf_token)
+                .json(CreateProjectRequestDto { key: "payments", name: "Payments", main_branch: .Some("main") }),
+        )
+        assert no_origin_post.status == 403
+        let foreign_origin_post = http.call_req(
+            http.TestReq.post("/api/v1/projects")
+                .header("Cookie", admin_cookie)
+                .header("X-Redline-CSRF", admin_me.csrf_token)
+                .header("Origin", "https://evil.example.test")
+                .json(CreateProjectRequestDto { key: "payments", name: "Payments", main_branch: .Some("main") }),
+        )
+        assert foreign_origin_post.status == 403
+
+        // With valid `X-Redline-CSRF` + matching `Origin`, admin creates project, binds repo `acme/payments`, and mints project token!
+        let create_proj = http.call_req(
+            http.TestReq.post("/api/v1/projects")
+                .header("Cookie", admin_cookie)
+                .header("X-Redline-CSRF", admin_me.csrf_token)
+                .header("Origin", "https://redline.example.test")
+                .json(CreateProjectRequestDto { key: "payments", name: "Payments", main_branch: .Some("main") }),
+        )
+        assert create_proj.status == 201
+
+        let bind_res = http.call_req(
+            http.TestReq.put("/api/v1/projects/payments/github-binding")
+                .header("Cookie", admin_cookie)
+                .header("X-Redline-CSRF", admin_me.csrf_token)
+                .header("Origin", ORIGIN)
+                .json(BindRepoRequestDto { repository: "Acme/Payments", installation_id: .Some(777) }),
+        )
+        assert bind_res.status == 200
+
+        let tok_res = http.call_req(
+            http.TestReq.post("/api/v1/tokens")
+                .header("Cookie", admin_cookie)
+                .header("X-Redline-CSRF", admin_me.csrf_token)
+                .header("Origin", ORIGIN)
+                .json(CreateTokenRequestDto {
+                    name: "ci-payments"
+                    token_type: "project_analysis"
+                    project_key: .Some("payments")
+                    expires_days: .Some(30)
+                }),
+        )
+        assert tok_res.status == 201
+        let created_tok = tok_res.json<CreatedApiTokenDto>()?
+        let ci_bearer = created_tok.plaintext_token
+
+        // 6. Member login & RBAC check: `member` attempting admin endpoints (`github-binding`, `quality-gate`, `tokens`) -> 403!
+        let mem_login = http.call_req(
+            http.TestReq.post("/api/v1/auth/login")
+                .json(LoginRequestDto { username: "alice", password: "member-horse-battery-staple" }),
+        )
+        assert mem_login.status == 200
+        let mem_me = mem_login.json<SessionMeDto>()?
+        let mem_sc: str = match mem_login.header("set-cookie") {
+            .Some(v) => v.to_owned()
+            .None => ""
+        }
+        let mem_cookie = (mem_sc.split(";"))[0]
+
+        let mem_forbid_bind = http.call_req(
+            http.TestReq.put("/api/v1/projects/payments/github-binding")
+                .header("Cookie", mem_cookie)
+                .header("X-Redline-CSRF", mem_me.csrf_token)
+                .header("Origin", ORIGIN)
+                .json(BindRepoRequestDto { repository: "evil/hijack", installation_id: .Some(1) }),
+        )
+        assert mem_forbid_bind.status == 403
+
+        let mem_forbid_tok = http.call_req(
+            http.TestReq.post("/api/v1/tokens")
+                .header("Cookie", mem_cookie)
+                .header("X-Redline-CSRF", mem_me.csrf_token)
+                .header("Origin", ORIGIN)
+                .json(CreateTokenRequestDto {
+                    name: "rogue"
+                    token_type: "global_analysis"
+                    project_key: .None
+                    expires_days: .None
+                }),
+        )
+        assert mem_forbid_tok.status == 403
+
+        // 7. Upload with `../../etc/passwd` traversal path -> HTTP 400!
+        let traversal_payload = make_sample_upload_payload("payments", "main", "1111111", .Some("acme/payments"), .None, .Some("../../etc/passwd"))
+        let traversal_gz = std.compress.gzip.compress(std.json.encode(traversal_payload))
+        let trav_res = http.call_req(
+            http.TestReq.post("/api/v1/uploads")
+                .bearer(ci_bearer)
+                .header("Content-Encoding", "gzip")
+                .body_bytes(traversal_gz.view_of()),
+        )
+        assert trav_res.status == 400
+
+        // 8. Upload with mismatched `repository` (`other/repo` vs bound `acme/payments`) -> HTTP 422!
+        let mismatch_payload = make_sample_upload_payload("payments", "main", "2222222", .Some("other/repo"), .None, .None)
+        let mismatch_gz = std.compress.gzip.compress(std.json.encode(mismatch_payload))
+        let mis_res = http.call_req(
+            http.TestReq.post("/api/v1/uploads")
+                .bearer(ci_bearer)
+                .header("Content-Encoding", "gzip")
+                .body_bytes(mismatch_gz.view_of()),
+        )
+        assert mis_res.status == 422
+
+        // 9. Valid main-branch upload + duplicate idempotent upload check!
+        let main_payload = make_sample_upload_payload("payments", "main", "abcdef123456", .Some("Acme/Payments"), .None, .None)
+        let main_gz = std.compress.gzip.compress(std.json.encode(main_payload))
+        let up_main1 = http.call_req(
+            http.TestReq.post("/api/v1/uploads")
+                .bearer(ci_bearer)
+                .header("Content-Encoding", "gzip")
+                .body_bytes(main_gz.view_of()),
+        )
+        assert up_main1.status == 201
+        let ing_main1 = up_main1.json<IngestResultDto>()?
+        assert !ing_main1.deduplicated
+        assert ing_main1.gate_state == "failed"
+
+        let up_main2 = http.call_req(
+            http.TestReq.post("/api/v1/uploads")
+                .bearer(ci_bearer)
+                .header("Content-Encoding", "gzip")
+                .body_bytes(main_gz.view_of()),
+        )
+        assert up_main2.status == 201
+        let ing_main2 = up_main2.json<IngestResultDto>()?
+        assert ing_main2.deduplicated
+        assert ing_main2.analysis_id == ing_main1.analysis_id
+
+        // Verify OSV advisory matching (`lodash@4.17.15` -> `vulnerable`, `custom-git-dep` -> `unchecked`)
+        let deps_res = http.call_req(
+            http.TestReq.get("/api/v1/projects/payments/dependencies")
+                .header("Cookie", mem_cookie),
+        )
+        assert deps_res.status == 200
+        let deps_body = deps_res.body_text()?
+        assert deps_body.contains("\"vulnerable\"")
+        assert deps_body.contains("GHSA-lodash-test")
+        assert deps_body.contains("\"unchecked\"")
+
+        // 10. Monotonic `superseded` PR race:
+        //     Upload PR #42 commit A -> pending; then upload PR #42 commit B -> A becomes `superseded`!
+        let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let pr_a = make_sample_upload_payload(
+            "payments", "feat/login", sha_a, .Some("acme/payments"),
+            .Some(redline_core.shared.UploadPullRequest {
+                number: 42
+                base: "main"
+                head: "feat/login"
+                head_sha: .Some(sha_a.clone())
+                repository: .Some("acme/payments")
+                run_id: .None
+                run_attempt: .None
+            }),
+            .None,
+        )
+        let res_a = http.call_req(
+            http.TestReq.post("/api/v1/uploads")
+                .bearer(ci_bearer)
+                .header("Content-Encoding", "gzip")
+                .body_bytes(std.compress.gzip.compress(std.json.encode(pr_a)).view_of()),
+        )
+        assert res_a.status == 201
+        let ing_a = res_a.json<IngestResultDto>()?
+
+        let pr_b = make_sample_upload_payload(
+            "payments", "feat/login", sha_b, .Some("acme/payments"),
+            .Some(redline_core.shared.UploadPullRequest {
+                number: 42
+                base: "main"
+                head: "feat/login"
+                head_sha: .Some(sha_b.clone())
+                repository: .Some("acme/payments")
+                run_id: .None
+                run_attempt: .None
+            }),
+            .None,
+        )
+        let res_b = http.call_req(
+            http.TestReq.post("/api/v1/uploads")
+                .bearer(ci_bearer)
+                .header("Content-Encoding", "gzip")
+                .body_bytes(std.compress.gzip.compress(std.json.encode(pr_b)).view_of()),
+        )
+        assert res_b.status == 201
+        let ing_b = res_b.json<IngestResultDto>()?
+        assert ing_b.analysis_id > ing_a.analysis_id
+
+        // Retry worker waking up on stale commit A MUST return `"superseded"` and send ZERO GitHub requests!
+        http.ClientStubCtrl.clear_requests()
+        let verify_conn = match open_pg_conn(db_url) {
+            .Ok(c) => c
+            .Err(_) => fail std.NotFound {}
+        }
+        let tok_cache = InstallationTokenCache.new(16)
+        let a_outcome = match deliver_pr_decoration_once(
+            mut verify_conn,
+            live_config(db_url),
+            mut tok_cache,
+            ing_a.analysis_id,
+            t0_epoch,
+        ) {
+            .Ok(s) => s
+            .Err(_) => "err"
+        }
+        assert a_outcome == "superseded"
+        assert http.ClientStubCtrl.request_count() == 0
+
+        // Stub GitHub App endpoints for commit B decoration (`access_tokens`, `check-runs`, `comments`)
+        http.ClientStubCtrl.on_post("/app/installations/777/access_tokens", 201, "{\"token\":\"ghs_install_tok_777\"}")
+        http.ClientStubCtrl.on_get("/repos/acme/payments/commits/$sha_b/check-runs", 200, "{\"total_count\":0,\"check_runs\":[]}")
+        http.ClientStubCtrl.on_post("/repos/acme/payments/check-runs", 201, "{\"id\":9001}")
+        http.ClientStubCtrl.on_patch("/repos/acme/payments/check-runs/9001", 200, "{\"id\":9001}")
+        http.ClientStubCtrl.on_get("/repos/acme/payments/issues/42/comments", 200, "[]")
+        http.ClientStubCtrl.on_post("/repos/acme/payments/issues/42/comments", 201, "{\"id\":5001}")
+        http.ClientStubCtrl.on_patch("/repos/acme/payments/issues/comments/5001", 200, "{\"id\":5001}")
+
+        // Post commit B (`failure` initially)
+        let b_outcome1 = match deliver_pr_decoration_once(
+            mut verify_conn,
+            live_config(db_url),
+            mut tok_cache,
+            ing_b.analysis_id,
+            t0_epoch,
+        ) {
+            .Ok(s) => s
+            .Err(_) => "err"
+        }
+        verify_conn.close()
+        assert b_outcome1 == "posted"
+
+        // 11. Fetch PR #42 issues via canonical deep-link query `?pr=42&newOnly=true&severity=blocker`
+        let pr_issues_res = http.call_req(
+            http.TestReq.get("/api/v1/projects/payments/issues?pr=42&newOnly=true&severity=blocker")
+                .header("Cookie", mem_cookie),
+        )
+        assert pr_issues_res.status == 200
+        let pr_issues = pr_issues_res.json<Vec<IssueDetailDto>>()?
+        assert pr_issues.len() == 1
+        let pr_issue_id = pr_issues[0].id
+
+        // Stale tab triaging commit A (`analysis_id: Some(ing_a.analysis_id)`) MUST NOT re-queue commit B as pending!
+        let stale_triage = http.call_req(
+            http.TestReq.patch("/api/v1/projects/payments/issues/$pr_issue_id")
+                .header("Cookie", mem_cookie)
+                .header("X-Redline-CSRF", mem_me.csrf_token)
+                .header("Origin", ORIGIN)
+                .json(TriageIssueRequestDto {
+                    status: "confirmed"
+                    reason: .None
+                    assignee: .Some("alice")
+                    analysis_id: .Some(ing_a.analysis_id)
+                }),
+        )
+        assert stale_triage.status == 200
+        assert query_decoration_state_once(db_url, ing_b.analysis_id) == "posted"
+
+        // Current tab marks PR #42 issue `false_positive` -> flips PR gate to `passed`, re-queues commit B,
+        // and Check Run updates to `"conclusion":"success"` on `sha_b`!
+        let fp_triage = http.call_req(
+            http.TestReq.patch("/api/v1/projects/payments/issues/$pr_issue_id")
+                .header("Cookie", mem_cookie)
+                .header("X-Redline-CSRF", mem_me.csrf_token)
+                .header("Origin", ORIGIN)
+                .json(TriageIssueRequestDto {
+                    status: "false_positive"
+                    reason: .Some("verified safe test fixture")
+                    assignee: .None
+                    analysis_id: .Some(ing_b.analysis_id)
+                }),
+        )
+        assert fp_triage.status == 200
+        let fp_dto = fp_triage.json<TriageIssueResponseDto>()?
+        assert fp_dto.gate_state == "passed"
+
+        http.ClientStubCtrl.clear_requests()
+        let verify_conn2 = match open_pg_conn(db_url) {
+            .Ok(c) => c
+            .Err(_) => fail std.NotFound {}
+        }
+        let b_outcome2 = match deliver_pr_decoration_once(
+            mut verify_conn2,
+            live_config(db_url),
+            mut tok_cache,
+            ing_b.analysis_id,
+            t0_epoch + 10,
+        ) {
+            .Ok(s) => s
+            .Err(_) => "err"
+        }
+
+        // 12. 30-day PR retention purge deletes PR #42 analyses >30 days old while preserving `main` branch!
+        let future_epoch = (std.sys.Clock.wall().ns / 1_000_000_000) + (31 * 86_400)
+        let purged_prs = run_pr_retention_purge_pg(mut verify_conn2, future_epoch)
+        let empty_p: [pg.Param; 0] = []
+        let remaining_branches: i64 = match try verify_conn2.query("SELECT COUNT(*) FROM analyses WHERE pull_request IS NULL", empty_p, 0, .None) {
+            .Ok(rem_qr) => cell_i64(rem_qr, 0, 0) ?? 0
+            .Err(_) => -1
+        }
+        verify_conn2.close()
+
+        assert b_outcome2 == "posted"
+        // The refresh reuses the installation token and updates the existing check and comment in place.
+        let gh_reqs = http.ClientStubCtrl.requests()
+        assert gh_reqs.len() == 2
+        assert gh_reqs[0].method == .Patch
+        assert gh_reqs[0].url.ends_with("/check-runs/9001")
+        assert gh_reqs[1].method == .Patch
+        assert gh_reqs[1].url.ends_with("/issues/comments/5001")
+        let check_body = request_body_text(gh_reqs[0])
+        assert check_body.contains("\"conclusion\":\"success\"")
+        assert check_body.contains(sha_b)
+        assert check_body.contains("\"annotations\":[]")
+        assert purged_prs == 2
+        assert remaining_branches == 1
+
+        run_pr_diagnostics_scenarios(db_url, ci_bearer, admin_cookie, admin_me.csrf_token)?
+    }
+}
+
+priv fn request_body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json(s) => s.clone()
+        .Text(s) => s.clone()
+        .Bytes(b) => std.text.from_utf8(b) ?? ""
+        .Empty => ""
+    }
+}
+
+priv fn repeat_sha(c: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(40)
+    for _ in 0..40u64 { out.push_str(c) }
+    out.to_str() ?? ""
+}
+
+/// Upload for PR #50 of `acme/payments` as the trusted upload job sends it.
+priv fn pr50_payload(sha: str, run_id: u64, attempt: u64) -> redline_core.shared.UploadPayload {
+    let p = make_sample_upload_payload(
+        "payments", "feat/diag", sha, .Some("acme/payments"),
+        .Some(pr50_meta(sha, run_id, attempt)),
+        .None,
+    )
+    p.scan_identity = .Some(redline_core.shared.ScanIdentity {
+        // GitHub checks out a merge commit; the PR head is one of its parents.
+        checkout_sha: .Some(repeat_sha("9"))
+        checkout_parents: [repeat_sha("8"), sha.clone()]
+        merge_base_sha: .Some(repeat_sha("8"))
+        profile_sha256: redline_core.shared.sha256_hex("profile")
+    })
+    p
+}
+
+priv fn pr50_meta(sha: str, run_id: u64, attempt: u64) -> redline_core.shared.UploadPullRequest {
+    redline_core.shared.UploadPullRequest {
+        number: 50
+        base: "main"
+        head: "feat/diag"
+        head_sha: .Some(sha.clone())
+        repository: .Some("acme/payments")
+        run_id: .Some(run_id)
+        run_attempt: .Some(attempt)
+    }
+}
+
+priv fn send_payload(payload: redline_core.shared.UploadPayload, bearer: str) -> IngestResultDto
+    needs { http.App } fails { std.json.Bad, std.Malformed } {
+    let res = http.call_req(
+        http.TestReq.post("/api/v1/uploads")
+            .bearer(bearer)
+            .header("Content-Encoding", "gzip")
+            .body_bytes(std.compress.gzip.compress(std.json.encode(payload)).view_of()),
+    )
+    assert res.status == 201
+    res.json<IngestResultDto>()?
+}
+
+priv fn send_failure(sha: str, run_id: u64, attempt: u64, kind: str, bearer: str) -> ScanFailureResultDto
+    needs { http.App } fails { std.json.Bad, std.Malformed } {
+    let res = http.call_req(
+        http.TestReq.post("/api/v1/scan-failures")
+            .bearer(bearer)
+            .json(redline_core.shared.ScanFailureReport {
+                project: "payments"
+                kind: kind.clone()
+                pull_request: pr50_meta(sha, run_id, attempt)
+            }),
+    )
+    assert res.status == 201
+    res.json<ScanFailureResultDto>()?
+}
+
+/// The analysis PR #50 currently reflects.
+priv fn current_pull(cookie: str) -> PullRequestSummaryDto needs { http.App } fails { std.NotFound, std.json.Bad, std.Malformed } {
+    let res = http.call_req(http.TestReq.get("/api/v1/projects/payments/pulls").header("Cookie", cookie))
+    assert res.status == 200
+    let pulls = res.json<Vec<PullRequestSummaryDto>>()?
+    for p in pulls {
+        if p.pull_request == 50 && p.is_current { return p.clone() }
+    }
+    fail std.NotFound {}
+}
+
+priv fn pr50_issue_status(cookie: str) -> str needs { http.App } fails { std.NotFound, std.json.Bad, std.Malformed } {
+    let res = http.call_req(http.TestReq.get("/api/v1/projects/payments/issues?pr=50").header("Cookie", cookie))
+    let issues = res.json<Vec<IssueDetailDto>>()?
+    assert issues.len() == 1
+    issues[0].status.clone()
+}
+
+/// Reviews PR #50's only finding as `confirmed`.
+priv fn confirm_pr50_issue(cookie: str, csrf: str) needs { http.App } fails { std.NotFound, std.json.Bad, std.Malformed } {
+    let res = http.call_req(http.TestReq.get("/api/v1/projects/payments/issues?pr=50").header("Cookie", cookie))
+    let issue_id = res.json<Vec<IssueDetailDto>>()?[0].id
+    let triage = http.call_req(
+        http.TestReq.patch("/api/v1/projects/payments/issues/$issue_id")
+            .header("Cookie", cookie).header("X-Redline-CSRF", csrf).header("Origin", ORIGIN)
+            .json(TriageIssueRequestDto { status: "confirmed", reason: .None, assignee: .None, analysis_id: .None }),
+    )
+    assert triage.status == 200
+}
+
+priv fn stub_github(sha: str, check_lookup: str, check_status: u16, comment_status: u16) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on_post("/app/installations/777/access_tokens", 201, "{\"token\":\"ghs_install_tok_777\"}")
+    http.ClientStubCtrl.on_get("/repos/acme/payments/commits/$sha/check-runs", 200, check_lookup)
+    http.ClientStubCtrl.on_post("/repos/acme/payments/check-runs", check_status, "{\"id\":9050}")
+    http.ClientStubCtrl.on_patch("/repos/acme/payments/check-runs/9050", check_status, "{\"id\":9050}")
+    http.ClientStubCtrl.on_get("/repos/acme/payments/check-runs/9050/annotations", 200, "[]")
+    http.ClientStubCtrl.on_get("/repos/acme/payments/issues/50/comments", 200, "[]")
+    http.ClientStubCtrl.on_post("/repos/acme/payments/issues/50/comments", comment_status, "{\"id\":5050}")
+    http.ClientStubCtrl.on_patch("/repos/acme/payments/issues/comments/5050", comment_status, "{\"id\":5050}")
+}
+
+/// Runs the background decoration worker once at `now_epoch`.
+priv fn run_worker(db_url: str, mut cache: InstallationTokenCache, now_epoch: i64) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client,
+} {
+    if open_pg_conn(db_url) is .Ok(conn) {
+        let _ = run_decoration_retry_job_pg(mut conn, live_config(db_url), mut cache, now_epoch, 10)
+        conn.close()
+    }
+}
+
+/// Counts recorded GitHub requests by method and URL suffix.
+priv fn count_requests(method: http.Method, suffix: str) -> u64 needs { http.ClientStubCtrl } {
+    let n: u64 = 0
+    for r in http.ClientStubCtrl.requests() {
+        if r.method == method && r.url.ends_with(suffix) { n += 1 }
+    }
+    n
+}
+
+const NO_CHECKS: str = "{\"total_count\":0,\"check_runs\":[]}"
+
+/// Body of the last update sent to Check Run 9050.
+priv fn last_check_patch() -> str needs { http.ClientStubCtrl } {
+    let body: str = ""
+    for r in http.ClientStubCtrl.requests() {
+        if r.method == .Patch && r.url.ends_with("/check-runs/9050") { body = request_body_text(r) }
+    }
+    body
+}
+
+priv fn run_pr_diagnostics_scenarios(db_url: str, bearer: str, cookie: str, csrf: str) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
+    http.App, http.Client, http.ClientStubCtrl,
+} fails { std.NotFound, std.Malformed, std.json.Bad } {
+    let sha_old = repeat_sha("a")
+    let sha_c = repeat_sha("c")
+    let sha_d = repeat_sha("d")
+    let sha_e = repeat_sha("e")
+    let cache = InstallationTokenCache.new(16)
+    let now: i64 = 2_000_000_000
+
+    // Server policy: coverage threshold is configured, but this PR brings no coverage report.
+    let gate_res = http.call_req(
+        http.TestReq.put("/api/v1/projects/payments/quality-gate")
+            .header("Cookie", cookie).header("X-Redline-CSRF", csrf).header("Origin", ORIGIN)
+            .json(UpdateGateRequestDto {
+                conditions: [
+                    redline_core.shared.Condition { metric: .NewVulnerabilities, op: .Gt, threshold_scaled_100: 0 },
+                    redline_core.shared.Condition { metric: .NewCoverage, op: .Lt, threshold_scaled_100: 8000 },
+                ]
+                fail_on_incomplete: false
+            }),
+    )
+    assert gate_res.status == 200
+
+    // 1. A violation and a partial scan coexist, and the skipped condition says why.
+    let c1 = pr50_payload(sha_c, 100, 1)
+    c1.report.incomplete_files = 2
+    c1.report.warnings = [redline_core.shared.Warning { kind: .MalformedCoverage, path: "lcov.info", message: "malformed" }]
+    let ing_c1 = send_payload(c1, bearer)?
+    assert ing_c1.gate_state == "failed"
+    let cur_c1 = current_pull(cookie)?
+    assert cur_c1.head_sha == sha_c
+    assert cur_c1.identity_state == "matched"
+    assert cur_c1.coverage_state == "malformed"
+    assert cur_c1.coverage_scaled_100.is_none()
+    assert cur_c1.scanner_version == .Some(redline_core.REDLINE_VERSION)
+    let gate_c1 = cur_c1.gate ?? fail std.NotFound {}
+    assert !gate_c1.complete
+    assert gate_c1.conditions[0].outcome == "violated"
+    assert gate_c1.conditions[0].observed_scaled_100 == .Some(100)
+    assert gate_c1.conditions[1].outcome == "omitted"
+    assert gate_c1.conditions[1].reason == .Some("coverage_missing")
+
+    // 2. An older push that arrives late changes neither the current head, its findings, nor its check.
+    let late = pr50_payload(sha_old, 90, 1)
+    late.report.issues = []
+    let ing_late = send_payload(late, bearer)?
+    assert ing_late.decoration_state == .Some("superseded")
+    assert current_pull(cookie)?.head_sha == sha_c
+    assert pr50_issue_status(cookie)? == "open"
+    assert query_decoration_state_once(db_url, ing_c1.analysis_id) == "pending"
+    assert send_failure(repeat_sha("f"), 91, 1, "scan_failed", bearer)?.reason == "superseded"
+
+    // 3. Replaying the same attempt is a no-op; a real result outlives a later failed attempt.
+    assert send_payload(pr50_payload(sha_c, 100, 1), bearer)?.deduplicated
+    assert send_failure(sha_c, 100, 2, "scan_failed", bearer)?.reason == "already_recorded"
+    assert current_pull(cookie)?.gate_state == "failed"
+
+    // 4. Deliver, then a successful re-run replaces the result in place and updates the same check.
+    stub_github(sha_c, NO_CHECKS, 201, 201)
+    run_worker(db_url, mut cache, now)
+    assert query_decoration_state_once(db_url, ing_c1.analysis_id) == "posted"
+    assert count_requests(.Post, "/check-runs") == 1
+    let first_checks = http.ClientStubCtrl.requests()
+    let posted_failure = for r in first_checks {
+        if r.method == .Post && r.url.ends_with("/check-runs") {
+            let body = request_body_text(r)
+            break body.contains("\"conclusion\":\"failure\"") && body.contains("(partial scan)") && body.contains(sha_c)
+        }
+    } else {
+        false
+    }
+    assert posted_failure
+    confirm_pr50_issue(cookie, csrf)?
+    let c2 = pr50_payload(sha_c, 100, 2)
+    c2.report.issues = []
+    c2.report.metrics.push(redline_core.shared.MetricValue { metric: .Coverage, value_scaled_100: 0 })
+    let ing_c2 = send_payload(c2, bearer)?
+    assert !ing_c2.deduplicated
+    assert ing_c2.analysis_id == ing_c1.analysis_id
+    assert ing_c2.gate_state == "passed"
+    assert pr50_issue_status(cookie)? == "fixed"
+    // The reviewer's verdict survives the fix, so pilot metrics can still count it.
+    let fixed_res = http.call_req(http.TestReq.get("/api/v1/projects/payments/issues?pr=50").header("Cookie", cookie))
+    assert fixed_res.json<Vec<IssueDetailDto>>()?[0].reviewed_as == .Some("confirmed")
+    let cur_c2 = current_pull(cookie)?
+    assert cur_c2.coverage_state == "reported"
+    assert cur_c2.coverage_scaled_100 == .Some(0)
+    http.ClientStubCtrl.clear_requests()
+    run_worker(db_url, mut cache, now)
+    assert count_requests(.Post, "/check-runs") == 0
+    assert count_requests(.Patch, "/check-runs/9050") == 1
+    assert count_requests(.Post, "/issues/50/comments") == 0
+
+    // 5. A new push whose scan yields nothing becomes a visible operational error for that head,
+    //    with no findings attached and no change to earlier triage state.
+    let fail_d = send_failure(sha_d, 110, 1, "artifact_missing", bearer)?
+    assert fail_d.recorded
+    let cur_d = current_pull(cookie)?
+    assert cur_d.head_sha == sha_d
+    assert cur_d.gate_state == "error"
+    assert cur_d.error_kind == .Some("artifact_missing")
+    assert cur_d.gate.is_none()
+    // The comment endpoint fails after the check is created: the retry must not create a second check.
+    stub_github(sha_d, NO_CHECKS, 201, 500)
+    run_worker(db_url, mut cache, now)
+    assert count_requests(.Post, "/check-runs") == 1
+    assert query_decoration_state_once(db_url, cur_d.analysis_id) == "pending"
+    stub_github(sha_d, NO_CHECKS, 200, 200)
+    run_worker(db_url, mut cache, now + 60)
+    assert query_decoration_state_once(db_url, cur_d.analysis_id) == "posted"
+    assert count_requests(.Post, "/check-runs") == 0
+    let err_check = http.ClientStubCtrl.requests()
+    let err_body = request_body_text(err_check[0])
+    assert err_body.contains("\"conclusion\":\"neutral\"")
+    assert err_body.contains("No result: the scan produced no report")
+
+    // 6. The result for that head finally arrives: same row, same check, real verdict.
+    let ing_d = send_payload(pr50_payload(sha_d, 110, 1), bearer)?
+    assert ing_d.analysis_id == cur_d.analysis_id
+    assert ing_d.gate_state == "failed"
+    assert current_pull(cookie)?.error_kind.is_none()
+    http.ClientStubCtrl.clear_requests()
+    run_worker(db_url, mut cache, now + 60)
+    assert count_requests(.Patch, "/check-runs/9050") == 1
+    assert count_requests(.Post, "/check-runs") == 0
+
+    // 7. GitHub stays down until retries are exhausted; the documented requeue then delivers to the
+    //    right head. The first creation response was lost, so the check is found by its external ID.
+    let wrong = pr50_payload(sha_e, 120, 1)
+    wrong.scan_identity = .Some(redline_core.shared.ScanIdentity {
+        checkout_sha: .Some(repeat_sha("7")), checkout_parents: [], merge_base_sha: .None
+        profile_sha256: redline_core.shared.sha256_hex("profile")
+    })
+    wrong.report.issues = []
+    let ing_e = send_payload(wrong, bearer)?
+    assert ing_e.gate_state == "error"
+    let cur_e = current_pull(cookie)?
+    assert cur_e.identity_state == "mismatched"
+    assert cur_e.error_kind == .Some("checkout_mismatch")
+    // A clean report about another commit must not mark this PR's findings as fixed.
+    assert pr50_issue_status(cookie)? == "open"
+    stub_github(sha_e, NO_CHECKS, 503, 503)
+    for i in 0..MAX_DECORATION_ATTEMPTS {
+        run_worker(db_url, mut cache, now + 10_000 * (i + 1))
+    }
+    assert query_decoration_state_once(db_url, ing_e.analysis_id) == "failed"
+    let ops_down = http.call_req(http.TestReq.get("/api/v1/ops/status").header("Cookie", cookie)).json<OpsStatusDto>()?
+    assert ops_down.decorations_failed == 1
+    assert ops_down.last_successful_analysis_epoch.is_some()
+    assert (ops_down.last_decoration_error ?? "").contains("503")
+
+    let requeue_conn = match open_pg_conn(db_url) {
+        .Ok(c) => c
+        .Err(_) => fail std.NotFound {}
+    }
+    let requeued = requeue_failed_decorations_pg(mut requeue_conn)
+    requeue_conn.close()
+    assert requeued == .Ok(1)
+    // A second worker holding the lock keeps this one from delivering at the same time.
+    let other_worker = match open_pg_conn(db_url) {
+        .Ok(c) => c
+        .Err(_) => fail std.NotFound {}
+    }
+    let _ = (try other_worker.simple_query("SELECT pg_advisory_lock($DECORATION_WORKER_LOCK_KEY)")).is_ok()
+    stub_github(sha_e, "{\"total_count\":1,\"check_runs\":[{\"id\":9050,\"external_id\":\"redline:payments\"}]}", 200, 200)
+    run_worker(db_url, mut cache, now + 200_000)
+    let blocked_requests = http.ClientStubCtrl.request_count()
+    other_worker.close()
+    assert blocked_requests == 0
+    run_worker(db_url, mut cache, now + 200_000)
+    assert query_decoration_state_once(db_url, ing_e.analysis_id) == "posted"
+    assert count_requests(.Post, "/check-runs") == 0
+    assert count_requests(.Patch, "/check-runs/9050") == 1
+    let mismatch_reqs = http.ClientStubCtrl.requests()
+    let neutral_for_e = for r in mismatch_reqs {
+        if r.method == .Patch && r.url.ends_with("/check-runs/9050") {
+            let body = request_body_text(r)
+            break body.contains("\"conclusion\":\"neutral\"") && body.contains(sha_e) && body.contains("different commit")
+        }
+    } else {
+        false
+    }
+    assert neutral_for_e
+
+    // The valid report recovers the head, even from an earlier attempt than a later error notice,
+    // and the run watermark stays at the newest run seen.
+    let sha_g = repeat_sha("6")
+    assert send_failure(sha_g, 140, 2, "scan_failed", bearer)?.recorded
+    assert send_failure(sha_g, 140, 1, "artifact_missing", bearer)?.reason == "already_recorded"
+    assert current_pull(cookie)?.error_kind == .Some("scan_failed")
+    assert send_payload(pr50_payload(sha_g, 130, 1), bearer)?.gate_state == "failed"
+    assert send_payload(pr50_payload(repeat_sha("5"), 135, 1), bearer)?.decoration_state == .Some("superseded")
+    // Without a run ID an upload cannot claim to be newer than ordered results.
+    let unordered = pr50_payload(repeat_sha("4"), 1, 1)
+    unordered.pull_request = .Some(redline_core.shared.UploadPullRequest {
+        number: 50, base: "main", head: "feat/diag", head_sha: .Some(repeat_sha("4"))
+        repository: .Some("acme/payments"), run_id: .None, run_attempt: .None
+    })
+    assert send_payload(unordered, bearer)?.decoration_state == .Some("superseded")
+    assert current_pull(cookie)?.head_sha == sha_g
+
+    // A check created before external IDs existed is adopted, and its annotations are not repeated.
+    let legacy_check = "{\"total_count\":1,\"check_runs\":[{\"id\":9050,\"external_id\":\"\",\"app\":{\"id\":123456}}]}"
+    let first_title = "[blocker] ${escape_github_markdown("js/no-eval")}"
+    let first_message = escape_github_markdown("Avoid eval()")
+    let shown_annotations: Vec<GhCheckAnnotation> = [GhCheckAnnotation {
+        path: "src/auth.ts", start_line: 1, end_line: 1, annotation_level: "failure"
+        title: first_title, message: first_message.clone()
+    }]
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on_get("/repos/acme/payments/check-runs/9050/annotations", 200, std.json.encode(shown_annotations))
+    http.ClientStubCtrl.on_post("/app/installations/777/access_tokens", 201, "{\"token\":\"ghs_install_tok_777\"}")
+    http.ClientStubCtrl.on_get("/repos/acme/payments/commits/$sha_g/check-runs", 200, legacy_check)
+    http.ClientStubCtrl.on_patch("/repos/acme/payments/check-runs/9050", 200, "{\"id\":9050}")
+    http.ClientStubCtrl.on_get("/repos/acme/payments/issues/50/comments", 200, "[]")
+    http.ClientStubCtrl.on_patch("/repos/acme/payments/issues/comments/5050", 200, "{\"id\":5050}")
+    run_worker(db_url, mut cache, now + 300_000)
+    assert count_requests(.Post, "/check-runs") == 0
+    assert count_requests(.Patch, "/check-runs/9050") == 1
+    assert last_check_patch().contains("\"annotations\":[]")
+
+    // The report of the newest run replaces the fallback from run 130 instead of looking like its
+    // replay, and only its additional finding is annotated.
+    let g_newest = pr50_payload(sha_g, 140, 2)
+    let second = g_newest.report.issues[0].clone()
+    second.fingerprint = redline_core.shared.sha256_hex("second finding")
+    second.message = "Second finding"
+    second.line = 2
+    second.end_line = 2
+    g_newest.report.issues.push(second)
+    assert !send_payload(g_newest.clone(), bearer)?.deduplicated
+    assert send_payload(g_newest, bearer)?.deduplicated
+    http.ClientStubCtrl.clear_requests()
+    run_worker(db_url, mut cache, now + 300_000)
+    let rerun_body = last_check_patch()
+    assert rerun_body.contains("\"message\":\"Second finding\"")
+    assert !rerun_body.contains("\"message\":\"$first_message\"")
+
+    // The PR returns to an earlier head whose scan fails. That head becomes current without a result:
+    // its old verdict does not describe the findings now listed for the PR.
+    let back = send_failure(sha_c, 160, 1, "scan_failed", bearer)?
+    assert back.recorded
+    assert back.analysis_id == .Some(ing_c1.analysis_id)
+    let cur_back = current_pull(cookie)?
+    assert cur_back.head_sha == sha_c
+    assert cur_back.gate_state == "error"
+    assert cur_back.gate.is_none()
+    assert cur_back.coverage_scaled_100.is_none()
+    assert send_payload(pr50_payload(sha_g, 155, 1), bearer)?.decoration_state == .Some("superseded")
+    assert !send_payload(pr50_payload(sha_c, 160, 2), bearer)?.deduplicated
+    assert current_pull(cookie)?.gate_state == "failed"
+
+    // A failed run on the current head keeps the result but still counts as the newest run.
+    assert send_failure(sha_c, 170, 1, "scan_failed", bearer)?.reason == "already_recorded"
+    assert current_pull(cookie)?.gate_state == "failed"
+    assert send_payload(pr50_payload(repeat_sha("3"), 165, 1), bearer)?.decoration_state == .Some("superseded")
+    assert current_pull(cookie)?.head_sha == sha_c
+
+    // An analysis replaced in place counts as recent although its ID is old.
+    let age_conn = match open_pg_conn(db_url) {
+        .Ok(c) => c
+        .Err(_) => fail std.NotFound {}
+    }
+    let _ = (try age_conn.simple_query("UPDATE analyses SET received_epoch = received_epoch - 100 WHERE commit_sha <> '$sha_c'")).is_ok()
+    age_conn.close()
+    let newest_pull = http.call_req(http.TestReq.get("/api/v1/projects/payments/pulls?limit=1").header("Cookie", cookie))
+        .json<Vec<PullRequestSummaryDto>>()?
+    assert newest_pull.len() == 1
+    assert newest_pull[0].head_sha == sha_c
+
+    // 8. Analysis tokens cannot read operational status.
+    assert http.call_req(http.TestReq.get("/api/v1/ops/status").bearer(bearer)).status == 403
+}
+
+test "live PostgreSQL 17 suite: roles, ingest, triage, replay, stale-PR fencing, diagnostics, and recovery" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let required = (std.sys.Env.var("REDLINE_REQUIRE_LIVE_DB") ?? "") == "1"
+        let db_url = std.sys.Env.var("REDLINE_TEST_DATABASE_URL") ?? ""
+        let owner_url = std.sys.Env.var("REDLINE_TEST_OWNER_DATABASE_URL") ?? ""
+        if db_url.is_empty() || owner_url.is_empty() {
+            std.sys.Stdio.eprintln("live-suite: skipped (database URLs not set)")
+            assert !required
+        } else {
+            assert is_disposable_db_url(db_url) && is_disposable_db_url(owner_url)
+            run_live_pg_server_suite(db_url, owner_url)?
+            std.sys.Stdio.eprintln("live-suite: completed")
+        }
+    }
+}

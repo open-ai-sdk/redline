@@ -12,33 +12,12 @@ jobs:
   blood-verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
-      BLOOD_VERSION: "0.0.22"
-      BLOOD_COMMIT: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      BLOOD_ARCHIVE_SHA256: "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
-      BLOOD_CPU: "generic"
     steps:
       - name: Checkout Redline
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Verify .blood-version matches pinned SHA and install SHA-256 verified Blood toolchain
-        run: |
-          set -eux
-          grep -Fx "${BLOOD_VERSION}" .blood-version
-          grep -Fx "commit=${BLOOD_COMMIT}" .blood-version
-          grep -Fx "linux-x86_64-sha256=${BLOOD_ARCHIVE_SHA256}" .blood-version
-
-          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          tmp_dir="$(mktemp -d)"
-          curl -fsSL --proto '=https' --tlsv1.2 \
-            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" \
-            -o "${tmp_dir}/${archive}"
-          printf '%s  %s\n' "${BLOOD_ARCHIVE_SHA256}" "${tmp_dir}/${archive}" | sha256sum -c -
-          mkdir -p "${HOME}/.local/blood"
-          tar -xzf "${tmp_dir}/${archive}" -C "${HOME}/.local/blood"
-          rm -rf "${tmp_dir}"
-          printf '%s\n' "${HOME}/.local/blood" >> "${GITHUB_PATH}"
-          "${HOME}/.local/blood/blood" --version
+      - name: Install pinned Blood toolchain
+        uses: ./.github/actions/setup-blood
 
       - name: Fetch locked dependencies, build binaries, and run Blood check, test, architecture fitness, and lint
         run: |
@@ -54,11 +33,52 @@ jobs:
           blood check
           blood lint core/ cli/ server/ spikes/
 
-      - name: Validate Docker Compose configuration
+      - name: Check shell scripts and Compose configuration
         run: |
           set -eux
           sh scripts/setup-dev.sh
           docker compose -f deploy/compose.yaml config >/dev/null
+          REDLINE_SERVER_IMAGE=x REDLINE_WEB_IMAGE=x \
+            docker compose -f deploy/compose.yaml -f deploy/compose.release.yaml config >/dev/null
+          shellcheck scripts/*.sh deploy/db/*.sh
+
+  # Fails when PostgreSQL is unavailable or the suite did not execute; `blood-verify` stays DB-free.
+  live-database:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Redline
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install pinned Blood toolchain
+        uses: ./.github/actions/setup-blood
+
+      - name: Run ingest, triage, replay, and stale-PR suite on disposable PostgreSQL 17
+        run: |
+          set -eu
+          blood pkg fetch
+          sh scripts/test-live-db.sh
+
+  stack-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout Redline
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Build and exercise the Compose stack end to end
+        env:
+          SMOKE_BACKUP_CHECK: "1"
+          SMOKE_REPORT: ${{ runner.temp }}/smoke-report.txt
+        run: sh scripts/smoke-stack.sh
+
+      - name: Keep the list of verified steps
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-report
+          path: ${{ runner.temp }}/smoke-report.txt
+          if-no-files-found: ignore
 
   web-verify:
     runs-on: ubuntu-24.04

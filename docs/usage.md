@@ -10,6 +10,8 @@ redline --help
 redline scan [path] [options]
 redline sbom [path] [--format cyclonedx|spdx] [--output <file>] [--config <file>]
 redline upload --saved <file.json.gz> --url <https://redline.example> --project <key> --branch <name> --commit <sha> [pr-options]
+redline report-failure --kind <scan_failed|artifact_missing|upload_failed> --url <https://redline.example> --project <key> [pr-options]
+redline rules test --rules <file.toml> <fixture>...
 ```
 
 ## Exit Codes
@@ -17,7 +19,7 @@ redline upload --saved <file.json.gz> --url <https://redline.example> --project 
 | Code | Meaning |
 |------|---------|
 | `0` | Success: Quality Gate `passed` (or `partial` when `--fail-on-incomplete` is not set, with a stderr warning) |
-| `1` | Quality Gate `failed` (or `partial` when `--fail-on-incomplete` is set) |
+| `1` | Quality Gate `failed` (or `partial` when `--fail-on-incomplete` is set). For `upload`, the server's gate. For `rules test`, a mismatch |
 | `2` | Usage error, invalid configuration/rules, `--sandbox require` unavailable, file I/O failure, or upload HTTP error |
 
 ## Common Scan Workflows
@@ -40,6 +42,8 @@ redline scan . \
   --coverage build/reports/jacoco/test/jacocoTestReport.xml \
   --coverage coverage/cobertura.xml
 ```
+
+Coverage counts only lines the report measured, in files the report contains. A report that is missing, unreadable, or matches no scanned file produces a warning and no coverage value, so conditions on coverage are skipped instead of failing at 0%.
 
 ### 2. Worker Isolation & Resource Flags
 
@@ -84,11 +88,12 @@ For untrusted fork pull requests on GitHub Actions, **never** expose `REDLINE_TO
    ```
    Uploads `redline-upload.json.gz` as a workflow artifact with **zero secrets**. Note that `--pull-rules` is intentionally forbidden with `--save-upload`; commit repository rules in `redline.toml` / `--rules` so fork PRs evaluate the repository's rules deterministically without server credentials.
 2. **Privileged `workflow_run` job** ([`.github/workflows/redline-upload-pr.yml`](../.github/workflows/redline-upload-pr.yml)):
-   Runs from the base branch's workflow definition **without checking out fork code** and executes:
+   Runs from the base branch's workflow definition on the dedicated uploader runner, **without checking out fork code**, and executes:
    ```sh
    redline upload \
      --saved artifact/redline-upload.json.gz \
      --url "${REDLINE_URL}" \
+     --allow-private-network \
      --project my-service \
      --repository "${GITHUB_REPOSITORY}" \
      --branch "${PR_HEAD_REF}" \
@@ -96,9 +101,15 @@ For untrusted fork pull requests on GitHub Actions, **never** expose `REDLINE_TO
      --pull-request "${PR_NUMBER}" \
      --pull-request-base "${PR_BASE_REF}" \
      --pull-request-head "${PR_HEAD_REF}" \
-     --pull-request-head-sha "${PR_HEAD_SHA}"
+     --pull-request-head-sha "${PR_HEAD_SHA}" \
+     --run-id "${SCAN_RUN_ID}" \
+     --run-attempt "${SCAN_RUN_ATTEMPT}"
    ```
-   `redline upload --saved` overwrites all branch/PR/commit routing metadata from trusted CI event arguments before posting to `POST /api/v1/analyses`.
+   `redline upload --saved` overwrites all branch/PR/commit routing metadata from trusted CI event arguments before posting to `POST /api/v1/uploads`. The run ID lets the server recognize results of an older push. `--allow-private-network` permits a server on a private address; HTTPS and certificate checks stay on, using the system trust store.
+
+   If there is no usable report, the job sends `redline report-failure` instead, and the Check Run shows "No result".
+
+Ready-to-copy callers are in [`examples/github/`](examples/github/); onboarding is described in [pilot.md](pilot.md).
 
 ## `redline.toml` Configuration
 

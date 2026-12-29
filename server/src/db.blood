@@ -4,18 +4,39 @@ namespace redline_server
 
 pub const MIGRATION_ADVISORY_LOCK_KEY: str = "2612240400"
 
-/// Readiness probe service so HTTP route tests can inject healthy/unhealthy DB states while
-/// production `serve` probes live PostgreSQL 17 (`SELECT 1`).
+@derive(Copy, Eq, Show)
+pub enum ReadyState {
+    Ready
+    DbUnavailable
+    /// `redline-server migrate` has not applied every migration this binary ships.
+    SchemaPending
+    /// The database holds a migration this binary does not know or whose checksum differs.
+    SchemaMismatch
+}
+
+pub fn ReadyState.as_str(s: ReadyState) -> str {
+    match s {
+        .Ready => "ready"
+        .DbUnavailable => "db_unavailable"
+        .SchemaPending => "schema_pending"
+        .SchemaMismatch => "schema_mismatch"
+    }
+}
+
+/// Readiness probe service so HTTP route tests can inject DB states while production `serve`
+/// compares the live PostgreSQL 17 schema with the migrations shipped beside the binary.
 pub shareable service ReadinessProbe {
-    fn db_ready() -> bool
+    fn state() -> ReadyState
 }
 
-pub layer ReadinessProbe.Healthy: ReadinessProbe {
-    fn db_ready() -> bool { true }
+pub layer ReadinessProbe.Fixed(ready: ReadyState): ReadinessProbe {
+    fn state() -> ReadyState { ready }
 }
 
-pub layer ReadinessProbe.Unhealthy: ReadinessProbe {
-    fn db_ready() -> bool { false }
+pub struct MigrationFile {
+    pub name: str
+    pub sql: str
+    pub checksum: str
 }
 
 pub fn open_pg_conn(db_url: str) -> Result<pg.Conn, str>
@@ -34,19 +55,38 @@ pub fn open_pg_conn(db_url: str) -> Result<pg.Conn, str>
     }
 }
 
-pub fn ping_postgres_once(db_url: str) -> bool
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let .Ok(conn) = open_pg_conn(db_url) else { return false }
-    let ok = (try conn.simple_query("SELECT 1")).is_ok()
-    conn.close()
-    ok
+/// Compares `schema_migrations` with `expected` (`version -> checksum`).
+pub fn schema_state_pg(
+    mut conn: pg.Conn,
+    expected: Map<str, str>,
+) -> ReadyState needs { std.sys.Net, std.sys.Poll } {
+    let no_params: [pg.Param; 0] = []
+    // `to_regclass` keeps "not migrated yet" distinguishable from a broken connection.
+    let .Ok(reg) = try conn.query("SELECT to_regclass('schema_migrations') IS NOT NULL", no_params, 0, .None) else {
+        return .DbUnavailable
+    }
+    if !cell_bool(reg, 0, 0) { return .SchemaPending }
+    let .Ok(qr) = try conn.query("SELECT version, checksum_hex FROM schema_migrations", no_params, 0, .None) else {
+        return .DbUnavailable
+    }
+    let matched: u64 = 0
+    for r in 0..qr.rows.len() {
+        let version = cell_str(qr, r, 0) ?? ""
+        let checksum = cell_str(qr, r, 1) ?? ""
+        let .Some(want) = expected.lookup(version) else { return .SchemaMismatch }
+        if want != checksum { return .SchemaMismatch }
+        matched += 1
+    }
+    if matched < expected.len() { .SchemaPending } else { .Ready }
 }
 
-pub layer ReadinessProbe.PostgresLive(move db_url: Option<str>): ReadinessProbe
+pub layer ReadinessProbe.PostgresLive(move db_url: str, move expected: Map<str, str>): ReadinessProbe
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    fn db_ready() -> bool {
-        let .Some(url) = db_url else { return false }
-        ping_postgres_once(url)
+    fn state() -> ReadyState {
+        let .Ok(conn) = open_pg_conn(db_url) else { return .DbUnavailable }
+        let st = schema_state_pg(mut conn, expected)
+        conn.close()
+        st
     }
 }
 
@@ -76,6 +116,48 @@ priv fn unlock_migration_lock(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Po
     let _ = (try conn.simple_query("SELECT pg_advisory_unlock($MIGRATION_ADVISORY_LOCK_KEY)")).is_ok()
 }
 
+/// Loads every `*.sql` file in `migrations_dir` in version order with its SHA-256 checksum.
+pub fn load_migration_files(migrations_dir: str) -> Result<Vec<MigrationFile>, str> needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(migrations_dir) {
+        .Ok(es) => es
+        .Err(e) => return .Err("cannot list migrations dir '${e.path}'")
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if (entry.kind is .File) && entry.name.ends_with(".sql") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    if names.is_empty() {
+        return .Err("zero SQL migration files found in '$migrations_dir'")
+    }
+    let out: Vec<MigrationFile> = Vec.with_capacity(names.len())
+    for name in names {
+        let full_p = std.path.join(migrations_dir, name)
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(full_p, 1_048_576) else {
+            return .Err("cannot read migration '$full_p'")
+        }
+        let .Ok(sql) = try bytes.to_str() else {
+            return .Err("migration '$full_p' is not valid UTF-8")
+        }
+        out.push(MigrationFile {
+            name: name.clone()
+            checksum: redline_core.shared.sha256_hex(sql)
+            sql
+        })
+    }
+    .Ok(out)
+}
+
+pub fn expected_schema(files: [MigrationFile]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for f in files {
+        out.insert(f.name.clone(), f.checksum.clone())
+    }
+    out
+}
+
 /// Applies ordered `*.sql` migrations from `migrations_dir` under `pg_advisory_lock`, recording
 /// each file's SHA-256 checksum in `schema_migrations` and failing closed if an already-applied
 /// migration file was modified on disk.
@@ -83,20 +165,7 @@ pub fn run_migrations(
     mut conn: pg.Conn,
     migrations_dir: str,
 ) -> Result<u64, str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    let entries = match try std.sys.Fs.list(migrations_dir) {
-        .Ok(es) => es
-        .Err(e) => return .Err("cannot list migrations dir '${e.path}'")
-    }
-    let sql_files: Vec<str> = []
-    for entry in entries {
-        if (entry.kind is .File) && entry.name.ends_with(".sql") {
-            sql_files.push(entry.name.clone())
-        }
-    }
-    sql_files.sort()
-    if sql_files.is_empty() {
-        return .Err("zero SQL migration files found in '$migrations_dir'")
-    }
+    let files = load_migration_files(migrations_dir)?
 
     if (try conn.simple_query("SELECT pg_advisory_lock($MIGRATION_ADVISORY_LOCK_KEY)")).is_err() {
         return .Err("failed acquiring pg_advisory_lock for migrations")
@@ -115,23 +184,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     }
 
     let applied_count: u64 = 0
-    for fname in sql_files {
-        let full_p = std.path.join(migrations_dir, fname)
-        let bytes = match try std.sys.Fs.read_regular_bounded_nofollow(full_p, 1_048_576) {
-            .Ok(b) => b
-            .Err(_) => {
-                unlock_migration_lock(mut conn)
-                return .Err("cannot read migration '$full_p'")
-            }
-        }
-        let sql_text = match try bytes.to_str() {
-            .Ok(s) => s
-            .Err(_) => {
-                unlock_migration_lock(mut conn)
-                return .Err("migration '$full_p' is not valid UTF-8")
-            }
-        }
-        let checksum = redline_core.shared.sha256_hex(sql_text)
+    for mf in files {
+        let fname = mf.name.clone()
+        let checksum = mf.checksum.clone()
 
         let p_ver: [pg.Param; 1] = [pg.Param.text(fname)]
         let existing_qr = match try conn.query(
@@ -161,10 +216,10 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
             unlock_migration_lock(mut conn)
             return .Err("failed starting migration transaction for '$fname'")
         }
-        if (try conn.simple_query(sql_text)).is_err() {
+        if (try conn.simple_query(mf.sql)) is .Err(e) {
             let _ = (try conn.simple_query("ROLLBACK")).is_ok()
             unlock_migration_lock(mut conn)
-            return .Err("failed executing migration '$fname'")
+            return .Err("failed executing migration '$fname': $e")
         }
         let ins_params: [pg.Param; 2] = [pg.Param.text(fname), pg.Param.text(checksum)]
         if (try conn.exec(

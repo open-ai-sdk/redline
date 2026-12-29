@@ -1,5 +1,5 @@
 {
-  "contractVersion": "1.0.0",
+  "contractVersion": "1.1.0",
   "basePath": "/api/v1",
   "csrf": {
     "headerName": "X-Redline-CSRF",
@@ -15,7 +15,12 @@
     "Category": ["bug", "vulnerability", "code_smell"],
     "IssueStatus": ["open", "confirmed", "accepted", "false_positive", "fixed"],
     "ManualTriageStatus": ["open", "confirmed", "accepted", "false_positive"],
-    "GateState": ["passed", "failed", "partial"],
+    "GateState": ["passed", "failed", "partial", "error"],
+    "ConditionOutcome": ["passed", "violated", "omitted"],
+    "OmittedReason": ["small_change", "coverage_missing", "no_new_coverable_lines", "metric_missing"],
+    "ScanErrorKind": ["scan_failed", "artifact_missing", "upload_failed", "checkout_mismatch"],
+    "IdentityState": ["matched", "mismatched", "unreported"],
+    "CoverageState": ["unknown", "reported", "not_reported", "malformed", "unmatched"],
     "Role": ["admin", "member"],
     "DecorationState": ["pending", "posted", "failed", "not_posted", "superseded"],
     "AdvisoryStatus": ["clean", "vulnerable", "unchecked"],
@@ -33,6 +38,8 @@
     { "method": "POST", "path": "/api/v1/auth/logout", "auth": "session", "csrf": true },
     { "method": "GET", "path": "/api/v1/auth/me", "auth": "member_or_admin" },
     { "method": "POST", "path": "/api/v1/uploads", "auth": "bearer_token_before_gunzip" },
+    { "method": "POST", "path": "/api/v1/scan-failures", "auth": "bearer_token" },
+    { "method": "GET", "path": "/api/v1/ops/status", "auth": "member_or_admin" },
     { "method": "GET", "path": "/api/v1/projects/:key/rules", "auth": "project_token_or_session" },
     { "method": "GET", "path": "/api/v1/projects", "auth": "member_or_admin" },
     { "method": "POST", "path": "/api/v1/projects", "auth": "admin", "csrf": true },
@@ -126,6 +133,7 @@
       "end_col": 44,
       "effort_minutes": 30,
       "is_new": true,
+      "reviewed_as": null,
       "snippet": {
         "start_line": 16,
         "lines": [
@@ -200,7 +208,50 @@
       "incomplete_files": 0,
       "new_issues": 1,
       "decoration_state": "posted",
-      "last_error": null
+      "last_error": null,
+      "is_current": true,
+      "gate": {
+        "state": "failed",
+        "complete": true,
+        "incomplete_files": 0,
+        "worker_crashes": 0,
+        "fail_on_incomplete": false,
+        "conditions": [
+          { "metric": "new_vulnerabilities", "op": "gt", "threshold_scaled_100": 0, "observed_scaled_100": 100, "outcome": "violated", "reason": null },
+          { "metric": "new_coverage", "op": "lt", "threshold_scaled_100": 8000, "observed_scaled_100": null, "outcome": "omitted", "reason": "coverage_missing" }
+        ]
+      },
+      "error_kind": null,
+      "scanner_version": "0.1.0",
+      "profile_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "checkout_sha": "a0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3",
+      "merge_base_sha": "b0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3",
+      "identity_state": "matched",
+      "coverage_state": "not_reported",
+      "coverage_scaled_100": null,
+      "new_coverage_scaled_100": null
+    },
+    "pullRequestScanError": {
+      "analysis_id": 16,
+      "pull_request": 42,
+      "base_branch": "main",
+      "head_sha": "e0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3",
+      "gate_state": "error",
+      "incomplete_files": 0,
+      "new_issues": 0,
+      "decoration_state": "posted",
+      "last_error": null,
+      "is_current": true,
+      "gate": null,
+      "error_kind": "artifact_missing",
+      "scanner_version": null,
+      "profile_sha256": null,
+      "checkout_sha": null,
+      "merge_base_sha": null,
+      "identity_state": "unreported",
+      "coverage_state": "unknown",
+      "coverage_scaled_100": null,
+      "new_coverage_scaled_100": null
     },
     "dependencyItem": {
       "id": 7,

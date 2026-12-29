@@ -1,0 +1,28 @@
+# Copy to .github/workflows/redline-upload.yml on the DEFAULT BRANCH of the scanned repository.
+# `workflow_run` always uses the default branch's version, so a pull request cannot change this job.
+# It never checks out code and runs only on the dedicated uploader runner (docs/pilot.md).
+name: Redline Upload
+
+on:
+  workflow_run:
+    workflows: ["Redline Scan"]
+    types: [completed]
+
+permissions:
+  actions: read
+  pull-requests: read
+
+jobs:
+  redline:
+    # Must be a copy owned by this repository's organization: GitHub gives workflows of other owners
+    # no access to self-hosted runners.
+    uses: REPLACE_WITH_ORG/redline-workflows/.github/workflows/redline-upload-pr.yml@REPLACE_WITH_COMMIT_OF_YOUR_COPY
+    with:
+      project: REPLACE_WITH_PROJECT_KEY
+      server-url: https://redline.internal:8443
+      redline-binary-url: https://github.com/open-ai-sdk/redline/releases/download/REPLACE_WITH_TAG/redline-linux-x86_64
+      redline-binary-sha256: REPLACE_WITH_CLI_SHA256
+      # Organization runner group that is restricted to exactly the workflow above.
+      runner-group: redline-uploader
+    secrets:
+      REDLINE_TOKEN: ${{ secrets.REDLINE_TOKEN }}
